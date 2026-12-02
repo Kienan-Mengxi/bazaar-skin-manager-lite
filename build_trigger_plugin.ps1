@@ -1,0 +1,59 @@
+$ErrorActionPreference = "Stop"
+$root = [IO.Path]::GetFullPath((Split-Path -Parent $MyInvocation.MyCommand.Path))
+$csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+if (-not (Test-Path -LiteralPath $csc)) {
+    throw "csc.exe not found: $csc"
+}
+
+$managed = "D:\Steam\steamapps\common\The Bazaar\TheBazaar_Data\Managed"
+$unityCore = Join-Path $managed "UnityEngine.CoreModule.dll"
+$unityEngine = Join-Path $managed "UnityEngine.dll"
+foreach ($f in @($unityCore, $unityEngine)) {
+    if (-not (Test-Path -LiteralPath $f)) {
+        throw "Missing Unity reference DLL: $f"
+    }
+}
+
+$bepZip = Join-Path $root "resources\bepinex\BepInEx_win_x64_5.4.23.5.zip"
+$tmp = Join-Path $root "build\bepinex-refs"
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
+New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::ExtractToDirectory($bepZip, $tmp)
+
+$bepDll = Join-Path $tmp "BepInEx\core\BepInEx.dll"
+$harmonyDll = Join-Path $tmp "BepInEx\core\0Harmony.dll"
+$src = Join-Path $root "src\BazaarSpineTrigger\BazaarSpineTrigger.cs"
+$outDll = Join-Path $root "resources\runtime\BazaarSpineTrigger.dll"
+
+$mscorlib = Join-Path $managed "mscorlib.dll"
+$netstandard = Join-Path $managed "netstandard.dll"
+$sysDll = Join-Path $managed "System.dll"
+$sysCoreDll = Join-Path $managed "System.Core.dll"
+
+& $csc `
+    /nologo `
+    /noconfig `
+    /nostdlib `
+    /target:library `
+    /optimize+ `
+    /out:"$outDll" `
+    /r:"$mscorlib" `
+    /r:"$netstandard" `
+    /r:"$sysDll" `
+    /r:"$sysCoreDll" `
+    /r:"$bepDll" `
+    /r:"$harmonyDll" `
+    /r:"$unityEngine" `
+    /r:"$unityCore" `
+    "$src"
+
+if ($LASTEXITCODE -ne 0) {
+    throw "csc.exe compilation failed with exit code $LASTEXITCODE"
+}
+
+Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
+$info = Get-Item -LiteralPath $outDll
+$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $outDll).Hash.ToLowerInvariant()
+Write-Host "Compiled: $outDll ($($info.Length) bytes)"
+Write-Host "SHA256: $hash"

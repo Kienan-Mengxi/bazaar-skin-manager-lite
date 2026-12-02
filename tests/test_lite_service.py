@@ -1,0 +1,942 @@
+#!/usr/bin/env python3
+"""Automated tests for BazaarSkinLite custom hero retargeting, exclusivity, and UI."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import wave
+import zipfile
+from pathlib import Path
+
+LITE_ROOT = Path(__file__).resolve().parents[1]
+WORKSPACE_ROOT = LITE_ROOT.parent
+if str(LITE_ROOT) not in sys.path:
+    sys.path.insert(0, str(LITE_ROOT))
+if str(LITE_ROOT / "core") not in sys.path:
+    sys.path.insert(0, str(LITE_ROOT / "core"))
+
+from PIL import Image
+
+from core.bazaar_skin_manager import validate_pack
+from core.lite_service import LiteSkinService
+from core.mod_studio_core import StudioWorkspace, _retarget_audio_manifest_payload
+from core.paths import (
+    adapters_dir,
+    audio_route_catalog_path,
+    bepinex_archive_path,
+    data_root,
+    runtime_dll_path,
+    spine_converter_path,
+)
+
+
+def _find_sample_spine_zip(prefer: str = "ines") -> Path | None:
+    out_dir = WORKSPACE_ROOT / "output"
+    if not out_dir.is_dir():
+        return None
+    zips = sorted(out_dir.rglob("*.zip"))
+    for zp in zips:
+        if prefer.casefold() in zp.name.casefold():
+            return zp
+    return zips[0] if zips else None
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _make_dummy_wav_bytes() -> bytes:
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+        path = Path(tf.name)
+    try:
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(22050)
+            wf.writeframes(b"\x00\x00" * 2205)
+        return path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def _make_dummy_png_bytes(size: tuple[int, int] = (256, 256)) -> bytes:
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        path = Path(tf.name)
+    try:
+        img = Image.new("RGBA", size, (40, 110, 220, 255))
+        img.save(path, format="PNG")
+        return path.read_bytes()
+    finally:
+        path.unlink(missing_ok=True)
+
+
+class LiteSkinServiceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._prev_env = os.environ.get("BAZAAR_SKIN_LITE_DATA_DIR")
+        os.environ["BAZAAR_SKIN_LITE_DATA_DIR"] = self._tmp.name
+        self.service = LiteSkinService()
+
+    def tearDown(self) -> None:
+        if self._prev_env is None:
+            os.environ.pop("BAZAAR_SKIN_LITE_DATA_DIR", None)
+        else:
+            os.environ["BAZAAR_SKIN_LITE_DATA_DIR"] = self._prev_env
+        self._tmp.cleanup()
+
+    def test_bundled_resources_and_eight_hero_options(self) -> None:
+        self.assertTrue(runtime_dll_path().is_file())
+        self.assertTrue(bepinex_archive_path().is_file())
+        self.assertTrue(spine_converter_path().is_file())
+        self.assertTrue(audio_route_catalog_path().is_file())
+        self.assertTrue(adapters_dir().is_dir())
+
+        options = self.service.hero_options()
+        self.assertEqual(len(options), 8)
+        heroes = {o.hero for o in options}
+        self.assertEqual(
+            heroes,
+            {"Mak", "Vanessa", "Pygmalien", "Dooley", "Jules", "Stelle", "Karnok", "Hero8"},
+        )
+        self.assertEqual(data_root(), Path(self._tmp.name).resolve())
+
+    def test_import_spine_pack_and_retarget_to_another_hero(self) -> None:
+        archive = _find_sample_spine_zip("ines")
+        if archive is None:
+            self.skipTest("Sample all-in-one ZIP not present")
+
+        # Import Vanessa Spine pack directly targeting Mak's initial skin
+        info, replaced = self.service.import_zip(archive, target_adapter_id="mak-default")
+        self.assertIsNone(replaced)
+        self.assertEqual(info.source_hero, "Vanessa")
+        self.assertEqual(info.assigned_adapter_id, "mak-default")
+        self.assertEqual(info.assigned_hero, "Mak")
+        self.assertTrue(info.has_spine)
+        self.assertTrue(info.enabled)
+        self.assertGreaterEqual(info.visual_slot_count, 3)
+
+        # Simulate cross-hero materialization and verify Spine request targets mak-default!
+        ws_orig = StudioWorkspace.load(info.workspace_dir)
+        mak_adapter = self.service._registry.find_by_id("mak-default")
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "retargeted"
+            shutil.copytree(ws_orig.directory, dst)
+            ws_mak = StudioWorkspace.load(dst)
+            ws_mak.state["target"] = dict(mak_adapter.payload["target"])
+            audio = ws_mak.audio_manifest()
+            if audio:
+                remapped = _retarget_audio_manifest_payload(audio, ws_mak.state["target"])
+                ws_mak.audio_manifest_path().write_text(
+                    json.dumps(remapped, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8",
+                )
+            ws_mak.save()
+            ws_mak.build_pack()
+            self.assertEqual(validate_pack(ws_mak.directory), [])
+            req = ws_mak._spine_request(ws_mak.directory)
+            self.assertIsNotNone(req)
+            self.assertEqual(req["adapter_id"], "mak-default")
+
+    def test_strict_one_skin_per_hero_and_reassignment(self) -> None:
+        all_in_one = _find_sample_spine_zip("ines")
+        static_only = _find_sample_spine_zip("mlynar")
+        if all_in_one is None or static_only is None or all_in_one == static_only:
+            self.skipTest("Two distinct sample ZIPs not present")
+
+        # Assign p1 to Mak, then assign p2 to Mak -> p1 must be bumped off Mak
+        p1, rep1 = self.service.import_zip(all_in_one, target_adapter_id="mak-default")
+        self.assertIsNone(rep1)
+        p2, rep2 = self.service.import_zip(static_only, target_adapter_id="mak-default")
+        self.assertEqual(rep2, p1.name)
+
+        packs = {p.pack_id: p for p in self.service.list_packs()}
+        self.assertIsNone(packs[p1.pack_id].assigned_adapter_id)
+        self.assertEqual(packs[p2.pack_id].assigned_adapter_id, "mak-default")
+
+        # Assign p1 to Pygmalien -> both p1 (Pygmalien) and p2 (Mak) active simultaneously!
+        rep3 = self.service.assign_pack(p1.pack_id, "pygmalien-default")
+        self.assertIsNone(rep3)
+        packs = {p.pack_id: p for p in self.service.list_packs()}
+        self.assertEqual(packs[p1.pack_id].assigned_adapter_id, "pygmalien-default")
+        self.assertEqual(packs[p2.pack_id].assigned_adapter_id, "mak-default")
+
+        # Attempting to move p1 onto Mak while p2 occupies Mak must be rejected without
+        # altering either pack's existing assignment!
+        with self.assertRaisesRegex(ValueError, "一名角色只能安装一个皮肤"):
+            self.service.assign_pack(p1.pack_id, "mak-default")
+        packs = {p.pack_id: p for p in self.service.list_packs()}
+        self.assertEqual(packs[p1.pack_id].assigned_adapter_id, "pygmalien-default")
+        self.assertEqual(packs[p2.pack_id].assigned_adapter_id, "mak-default")
+
+        # Once p2 is unassigned from Mak, p1 can switch to Mak cleanly
+        self.service.assign_pack(p2.pack_id, None)
+        self.service.assign_pack(p1.pack_id, "mak-default")
+        packs = {p.pack_id: p for p in self.service.list_packs()}
+        self.assertEqual(packs[p1.pack_id].assigned_adapter_id, "mak-default")
+        self.assertIsNone(packs[p2.pack_id].assigned_adapter_id)
+
+        # Unassign p1
+        self.service.assign_pack(p1.pack_id, None)
+        packs = {p.pack_id: p for p in self.service.list_packs()}
+        self.assertIsNone(packs[p1.pack_id].assigned_adapter_id)
+
+    def test_import_audio_pack_and_cross_hero_retarget(self) -> None:
+        catalog = json.loads(audio_route_catalog_path().read_text(encoding="utf-8"))
+        mak_entry = next(
+            h for h in catalog["heroes"] if str(h.get("hero")).casefold() == "mak"
+        )
+        first_route = mak_entry["routes"][0]
+
+        wav_bytes = _make_dummy_wav_bytes()
+        wav_sha = _sha256_bytes(wav_bytes)
+        png_bytes = _make_dummy_png_bytes((256, 256))
+        audio_manifest = {
+            "schema_version": 1,
+            "pack_id": "test.mak.audio",
+            "target": {"game": "the-bazaar", "hero": "Mak", "skin": "Skin_MAK_01/A"},
+            "fallback": "original",
+            "routes": [
+                {
+                    "logical_slot": first_route["logical_slot"],
+                    "event_guid": first_route["event_guid"],
+                    "event_path": first_route["event_path"],
+                    "selectors": first_route.get("selectors") or [],
+                    "variants": [
+                        {
+                            "file": "audio/test_line.wav",
+                            "sha256": wav_sha,
+                            "weight": 1,
+                        }
+                    ],
+                }
+            ],
+        }
+        audio_manifest_bytes = json.dumps(audio_manifest, indent=2).encode("utf-8")
+
+        mak_adapter = json.loads(
+            (adapters_dir() / "mak-default.json").read_text(encoding="utf-8")
+        )
+        portrait_slot = dict(
+            next(
+                s
+                for s in mak_adapter["visual_replacements"]
+                if s["slot"] == "portrait_small"
+            )
+        )
+        portrait_slot["file"] = "assets/portrait_small.png"
+
+        mod_json = {
+            "schema_version": 1,
+            "id": "test.mak.audio",
+            "name": "Mak Voice Test",
+            "version": "1.0.0",
+            "enabled": True,
+            "target": dict(mak_adapter["target"]),
+            "adapter": {
+                "id": mak_adapter["id"],
+                "version": mak_adapter["adapter_version"],
+            },
+            "visual_replacements": [portrait_slot],
+            "audio_manifest": "audio-manifest.json",
+        }
+        asset_index = {
+            "schema_version": 1,
+            "files": {
+                "assets/portrait_small.png": {
+                    "sha256": _sha256_bytes(png_bytes),
+                    "bytes": len(png_bytes),
+                },
+                "audio-manifest.json": {
+                    "sha256": _sha256_bytes(audio_manifest_bytes),
+                    "bytes": len(audio_manifest_bytes),
+                },
+                "audio/test_line.wav": {
+                    "sha256": wav_sha,
+                    "bytes": len(wav_bytes),
+                },
+            },
+        }
+
+        zip_path = Path(self._tmp.name) / "mak_audio_pack.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("mod.json", json.dumps(mod_json, indent=2))
+            zf.writestr("asset-index.json", json.dumps(asset_index, indent=2))
+            zf.writestr("assets/portrait_small.png", png_bytes)
+            zf.writestr("audio-manifest.json", audio_manifest_bytes)
+            zf.writestr("audio/test_line.wav", wav_bytes)
+
+        # Assign Mak audio pack to Vanessa!
+        info, _ = self.service.import_zip(zip_path, target_adapter_id="vanessa-default")
+        self.assertEqual(info.assigned_hero, "Vanessa")
+        self.assertEqual(info.audio_route_count, 1)
+
+        vanessa_adapter = self.service._registry.find_by_id("vanessa-default")
+        remapped = _retarget_audio_manifest_payload(
+            audio_manifest, vanessa_adapter.payload["target"]
+        )
+        self.assertEqual(remapped["target"]["hero"], "Vanessa")
+        self.assertGreaterEqual(len(remapped["routes"]), 1)
+
+    def test_import_non_default_community_pack_retargeted_to_dooley(self) -> None:
+        png_bytes = _make_dummy_png_bytes((256, 256))
+        mod_json = {
+            "schema_version": 1,
+            "id": "community.vanessa.17a.custom",
+            "name": "Community Skin 17A",
+            "version": "1.0.0",
+            "target": {
+                "game": "the-bazaar",
+                "hero": "Vanessa",
+                "skin": "Skin_VAN_17/A",
+                "skin_name_contains": "VAN_17a",
+            },
+            "visual_replacements": [
+                {
+                    "slot": "portrait_small",
+                    "match_names": ["Skin_VAN_17a_Portrait"],
+                    "file": "assets/portrait_small.png",
+                }
+            ],
+        }
+        asset_index = {
+            "schema_version": 1,
+            "files": {
+                "assets/portrait_small.png": {
+                    "sha256": _sha256_bytes(png_bytes),
+                    "bytes": len(png_bytes),
+                }
+            },
+        }
+        zip_path = Path(self._tmp.name) / "non_default_community.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("mod.json", json.dumps(mod_json, indent=2))
+            zf.writestr("asset-index.json", json.dumps(asset_index, indent=2))
+            zf.writestr("assets/portrait_small.png", png_bytes)
+
+        info, _ = self.service.import_zip(zip_path, target_adapter_id="dooley-default")
+        self.assertEqual(info.assigned_adapter_id, "dooley-default")
+        self.assertEqual(info.assigned_hero, "Dooley")
+        self.assertEqual(validate_pack(info.workspace_dir), [])
+
+    def test_arched_portrait_clipping_geometry(self) -> None:
+        from core.portrait_frame import apply_arched_portrait_mask, clip_portrait_file_in_place
+
+        solid = Image.new("RGBA", (1024, 1024), (200, 120, 80, 255))
+        clipped = apply_arched_portrait_mask(solid)
+        # Above arch peak & top-left/top-right shoulder corners must be transparent
+        self.assertEqual(clipped.getpixel((512, 100))[3], 0)
+        self.assertEqual(clipped.getpixel((100, 180))[3], 0)
+        self.assertEqual(clipped.getpixel((924, 180))[3], 0)
+        # Side & bottom outer borders must be transparent
+        self.assertEqual(clipped.getpixel((30, 512))[3], 0)
+        self.assertEqual(clipped.getpixel((990, 512))[3], 0)
+        self.assertEqual(clipped.getpixel((512, 980))[3], 0)
+        # Inside arch peak, middle, and lower body must remain opaque
+        self.assertEqual(clipped.getpixel((512, 220))[3], 255)
+        self.assertEqual(clipped.getpixel((512, 512))[3], 255)
+        self.assertEqual(clipped.getpixel((200, 400))[3], 255)
+        self.assertEqual(clipped.getpixel((824, 400))[3], 255)
+
+        # Verify file-level clip + build_pack + validate_pack on real pack
+        archive = _find_sample_spine_zip("ines")
+        if archive is not None:
+            info, _ = self.service.import_zip(archive, target_adapter_id="vanessa-default")
+            ws = StudioWorkspace.load(info.workspace_dir)
+            pg = ws.visual_path("portrait_gameplay")
+            self.assertIsNotNone(pg)
+            self.assertTrue(clip_portrait_file_in_place(pg))
+            ws.build_pack()
+            self.assertEqual(validate_pack(ws.directory), [])
+
+    def test_spine_compatibility_mode_allows_new_bundle_hash(self) -> None:
+        from unittest.mock import patch
+        from core.bazaar_skin_manager import GameInstall
+        import core.spine_manager_core as smc
+
+        archive = _find_sample_spine_zip("ines")
+        if archive is None:
+            self.skipTest("Sample all-in-one ZIP not present")
+
+        info, _ = self.service.import_zip(archive, target_adapter_id="vanessa-default")
+        ws = StudioWorkspace.load(info.workspace_dir)
+        req = ws._spine_request(ws.directory)
+        self.assertIsNotNone(req)
+
+        # Build a fake game dir with a brand-new (unlisted) bundle hash
+        fake_game_dir = Path(self._tmp.name) / "fake_game"
+        bundle_path = (
+            fake_game_dir
+            / "TheBazaar_Data"
+            / "StreamingAssets"
+            / "aa"
+            / "StandaloneWindows64"
+            / "skin_van_01_assets_all.bundle"
+        )
+        bundle_path.parent.mkdir(parents=True, exist_ok=True)
+        bundle_path.write_bytes(b"new-game-build-1.0.13175-bundle-bytes")
+        game = GameInstall(
+            game_dir=fake_game_dir,
+            manifest=None,
+            build_id="99999999",
+            complete=True,
+        )
+
+        staging = Path(self._tmp.name) / "staging"
+        staging.mkdir()
+
+        captured_export_dirs: list[Path | None] = []
+
+        def _fake_patch_bundle(
+            source, output, package, bundle_target, placement, orig_export_dir=None
+        ):
+            captured_export_dirs.append(orig_export_dir)
+            output.write_bytes(b"patched-spine-bundle")
+            return {
+                "source_crc32": 0x11223344,
+                "output_crc32": 0x55667788,
+                "automatic_scale": 1.0,
+                "final_scale": 0.85,
+                "output_sha256": _sha256_bytes(b"patched-spine-bundle"),
+            }
+
+        with (
+            patch.object(smc, "_resolve_contract_prefix", return_value="Skin_VAN_01a"),
+            patch.object(smc, "patch_bundle", side_effect=_fake_patch_bundle),
+        ):
+            combined, normalized = smc.prepare_spine_native_patches(
+                [req], game, staging, []
+            )
+        self.assertEqual(len(combined), 1)
+        self.assertEqual(len(normalized), 1)
+        self.assertEqual(len(captured_export_dirs), 1)
+        self.assertIsNotNone(captured_export_dirs[0])
+        self.assertEqual(captured_export_dirs[0].name, "_orig_spine")
+        self.assertEqual(combined[0]["mode"], "spine_bundle")
+        self.assertEqual(
+            combined[0]["original_sha256"],
+            _sha256_bytes(b"new-game-build-1.0.13175-bundle-bytes"),
+        )
+
+    def test_catalog_patch_zero_crc_bundle_size(self) -> None:
+        import struct
+        from core.bazaar_skin_manager import GameInstall, prepare_native_catalog_patch
+
+        fake_game_dir = Path(self._tmp.name) / "fake_game_cat"
+        aa_dir = fake_game_dir / "TheBazaar_Data" / "StreamingAssets" / "aa"
+        aa_dir.mkdir(parents=True, exist_ok=True)
+        bname = b"skin_van_01_assets_all.bundle"
+        hash_bytes = b"9d024220188ca676564bfdb378b52d79"
+        orig_size = 17565764
+        new_size = 24000000
+        # Build synthetic catalog.bin matching build 26592248 zero-CRC layout
+        prefix = b"\x00" * 32
+        hash_off = len(prefix) + len(bname) + 4
+        cat_bytes = (
+            prefix
+            + bname
+            + struct.pack("<I", len(hash_bytes))
+            + hash_bytes
+            + struct.pack("<4I", 0x00031401, hash_off, 0, orig_size)
+            + b"\x00" * 32
+        )
+        (aa_dir / "catalog.bin").write_bytes(cat_bytes)
+
+        game = GameInstall(
+            game_dir=fake_game_dir,
+            manifest=None,
+            build_id="26592248",
+            complete=True,
+        )
+        staging = Path(self._tmp.name) / "cat_staging"
+        staging.mkdir()
+        prepared = [
+            {
+                "target": str(aa_dir / "StandaloneWindows64" / "skin_van_01_assets_all.bundle"),
+                "staged": str(staging / "patched.bundle"),
+                "original_crc32": "4ed798d1",
+                "patched_crc32": "12345678",
+                "original_size": orig_size,
+                "patched_size": new_size,
+            }
+        ]
+        result = prepare_native_catalog_patch(prepared, game, staging)
+        self.assertIsNotNone(result)
+        self.assertEqual(result["entries"][0]["mode"], "zero_crc_bundle_size")
+        patched_cat = Path(result["staged"]).read_bytes()
+        off = result["entries"][0]["offset"]
+        self.assertEqual(struct.unpack_from("<I", patched_cat, off)[0], new_size)
+        self.assertEqual(struct.unpack_from("<I", patched_cat, off - 4)[0], 0)
+
+    def test_save_skin_placement_and_spine_preview(self) -> None:
+        from core.portrait_frame import render_portrait_preview_with_frame
+
+        archive = _find_sample_spine_zip("ines")
+        if archive is None:
+            self.skipTest("Sample all-in-one ZIP not present")
+
+        info, _ = self.service.import_zip(archive, target_adapter_id="vanessa-default")
+        initial = self.service.get_skin_placement(info.pack_id)
+        self.assertTrue(initial["has_spine"])
+        self.assertTrue(initial["has_portrait"])
+        orig_x = initial["spine"]["root_x_offset"]
+        orig_y = initial["spine"]["root_y_offset"]
+        orig_s = initial["spine"]["scale_multiplier"]
+
+        updated = self.service.save_skin_placement(
+            info.pack_id,
+            spine={
+                "animation": "Idle",
+                "pvp_animation": "Interact,Special",
+                "root_x_offset": 42.5,
+                "root_y_offset": 120.0,
+                "scale_multiplier": 1.15,
+            },
+            portrait={
+                "offset_x": 60.0,
+                "offset_y": -40.0,
+                "scale": 1.25,
+            },
+        )
+        self.assertEqual(updated["spine"]["animation"], "Idle")
+        self.assertEqual(updated["spine"]["pvp_animation"], "Interact,Special")
+        self.assertEqual(updated["spine"]["root_x_offset"], 42.5)
+        self.assertEqual(updated["spine"]["root_y_offset"], 120.0)
+        self.assertEqual(updated["spine"]["scale_multiplier"], 1.15)
+        # Default placement preserved for reset button
+        self.assertEqual(updated["spine_default"]["root_x_offset"], orig_x)
+        self.assertEqual(updated["spine_default"]["root_y_offset"], orig_y)
+        self.assertEqual(updated["spine_default"]["scale_multiplier"], orig_s)
+        self.assertEqual(updated["portrait"]["offset_x"], 60.0)
+        self.assertEqual(updated["portrait"]["offset_y"], -40.0)
+        self.assertEqual(updated["portrait"]["scale"], 1.25)
+
+        # Verify updated placement + pvp_animation propagates into Spine request
+        ws = StudioWorkspace.load(info.workspace_dir)
+        req = ws._spine_request(ws.directory)
+        self.assertIsNotNone(req)
+        self.assertEqual(req["placement"]["animation"], "Idle")
+        self.assertEqual(req["pvp_animation"], "Interact,Special")
+        self.assertEqual(req["target"]["prefix"], "Skin_VAN_01a")
+        self.assertEqual(req["placement"]["root_x_offset"], 42.5)
+        self.assertEqual(req["placement"]["root_y_offset"], 120.0)
+        self.assertEqual(req["placement"]["scale_multiplier"], 1.15)
+
+        # Verify sync_spine_trigger_plugin installs DLL + cfg and cleans up when empty
+        from core.bazaar_skin_manager import GameInstall, sync_spine_trigger_plugin
+
+        fake_game_dir = Path(self._tmp.name) / "fake_game_trigger"
+        fake_game_dir.mkdir(parents=True, exist_ok=True)
+        fake_game = GameInstall(
+            game_dir=fake_game_dir, manifest=None, build_id="26592248", complete=True
+        )
+        rec = sync_spine_trigger_plugin(fake_game, [req])
+        self.assertIsNotNone(rec)
+        dll_p = Path(rec["plugin"])
+        cfg_p = Path(rec["config"])
+        self.assertTrue(dll_p.is_file())
+        self.assertTrue(cfg_p.is_file())
+        self.assertIn("Skin_VAN_01a=Interact,Special", cfg_p.read_text(encoding="utf-8"))
+        # Clearing rules removes DLL and cfg cleanly
+        self.assertIsNone(sync_spine_trigger_plugin(fake_game, []))
+        self.assertFalse(dll_p.is_file())
+        self.assertFalse(cfg_p.is_file())
+
+        # Verify pvp_player_only=True installs plugin + @pvp_player_only=1 + @orig_dir
+        # even when no PvP intro animation is configured
+        req_no_pvp = dict(req)
+        req_no_pvp["pvp_animation"] = ""
+        rec_only = sync_spine_trigger_plugin(
+            fake_game, [req_no_pvp], pvp_player_only=True
+        )
+        self.assertIsNotNone(rec_only)
+        self.assertTrue(Path(rec_only["plugin"]).is_file())
+        cfg_text = Path(rec_only["config"]).read_text(encoding="utf-8")
+        self.assertIn("@pvp_player_only=1", cfg_text)
+        self.assertIn("@orig_dir=", cfg_text)
+        # Turning pvp_player_only back off with no PvP rules removes plugin & cfg
+        self.assertIsNone(
+            sync_spine_trigger_plugin(fake_game, [req_no_pvp], pvp_player_only=False)
+        )
+        self.assertFalse(Path(rec_only["plugin"]).is_file())
+        self.assertFalse(Path(rec_only["config"]).is_file())
+
+        # Verify Spine offline pose preview & portrait preview render cleanly
+        ctx = self.service.prepare_spine_preview(info.pack_id)
+        self.assertGreater(ctx["pose"].image.width, 100)
+        self.assertGreater(ctx["pose"].image.height, 100)
+        self.assertIn("idle", ctx["animations"])
+        with Image.open(updated["portrait_path"]) as pim:
+            prev = render_portrait_preview_with_frame(
+                pim, offset_x=60.0, offset_y=-40.0, scale=1.25, preview_size=320
+            )
+            self.assertEqual(prev.size, (320, 320))
+
+    def test_pvp_player_only_setting_persists(self) -> None:
+        self.assertFalse(self.service.pvp_player_only)
+        self.service.set_pvp_player_only(True)
+        self.assertTrue(self.service.pvp_player_only)
+        reloaded = LiteSkinService()
+        self.assertTrue(reloaded.pvp_player_only)
+        reloaded.set_pvp_player_only(False)
+        self.assertFalse(LiteSkinService().pvp_player_only)
+
+    def test_spine_runtime_and_live_gl_preview_on_mlynar(self) -> None:
+        from core.spine_gl_renderer import SpineGLRenderer
+
+        archive = _find_sample_spine_zip("mlynar")
+        if archive is None:
+            self.skipTest("Mlynar sample ZIP not present")
+
+        info, _ = self.service.import_zip(archive, target_adapter_id="stelle-default")
+        ctx = self.service.prepare_spine_preview(info.pack_id, render_static_pose=False)
+        rt = ctx["runtime"]
+        self.assertIn("Idle", rt.animation_names)
+        # Idle hides off-screen setup slots (331+ null attachments & 279 alpha=0)
+        fr0 = rt.evaluate_frame("Idle", 0.0, loop=True)
+        fr1 = rt.evaluate_frame("Idle", 1.5, loop=True)
+        self.assertGreater(len(fr0.draw_items), 100)
+        self.assertLess(len(fr0.draw_items), 450)
+        self.assertGreater(len(fr1.draw_items), 100)
+
+        glr = SpineGLRenderer(rt, preloaded_pages=ctx.get("page_images"))
+        try:
+            img = glr.render_viewport(
+                fr0,
+                320,
+                180,
+                root_screen_x=160.0,
+                root_screen_y=150.0,
+                pixels_per_spine_unit=0.1,
+            )
+            self.assertEqual(img.size, (320, 180))
+        finally:
+            glr.close()
+
+    def test_skin_voice_library_discovery_customization_and_retarget(self) -> None:
+        # Build a skin pack ZIP carrying default routed voices + extra unmapped voices
+        # (including a 44100 Hz stereo WAV) + voice-library.json metadata
+        catalog = json.loads(audio_route_catalog_path().read_text(encoding="utf-8"))
+        van_entry = next(
+            h for h in catalog["heroes"] if str(h.get("hero")).casefold() == "vanessa"
+        )
+        idle_route = next(r for r in van_entry["routes"] if r["logical_slot"] == "Idle.default")
+
+        wav_mono = _make_dummy_wav_bytes()
+        wav_mono_sha = _sha256_bytes(wav_mono)
+
+        # Create a 44100 Hz stereo 16-bit PCM WAV to test auto-normalization
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tf:
+            stereo_path = Path(tf.name)
+        try:
+            with wave.open(str(stereo_path), "wb") as wf:
+                wf.setnchannels(2)
+                wf.setsampwidth(2)
+                wf.setframerate(44100)
+                wf.writeframes(b"\x10\x00\x20\x00" * 4410)
+            wav_stereo = stereo_path.read_bytes()
+        finally:
+            stereo_path.unlink(missing_ok=True)
+
+        png_bytes = _make_dummy_png_bytes((256, 256))
+        audio_manifest = {
+            "schema_version": 1,
+            "enabled": True,
+            "target": {"game": "The Bazaar", "hero": "Vanessa", "steam_build": "25135007"},
+            "fallback": "original",
+            "audio_format": catalog["audio_format"],
+            "playback": catalog["playback"],
+            "routes": [
+                {
+                    "logical_slot": idle_route["logical_slot"],
+                    "category": idle_route["category"],
+                    "event_guid": idle_route["event_guid"],
+                    "event_path": idle_route["event_path"],
+                    "selectors": idle_route.get("selectors") or [],
+                    "variants": [
+                        {
+                            "file": "audio/Idle.default-01.wav",
+                            "sha256": wav_mono_sha,
+                            "weight": 1,
+                        }
+                    ],
+                }
+            ],
+        }
+        am_bytes = json.dumps(audio_manifest, indent=2).encode("utf-8")
+        van_adapter = json.loads(
+            (adapters_dir() / "vanessa-default.json").read_text(encoding="utf-8")
+        )
+        portrait_slot = dict(
+            next(
+                s for s in van_adapter["visual_replacements"] if s["slot"] == "portrait_small"
+            )
+        )
+        portrait_slot["file"] = "assets/portrait_small.png"
+        mod_json = {
+            "schema_version": 1,
+            "id": "test.vanessa.fullvoices",
+            "name": "Vanessa Full Voice Library",
+            "version": "1.0.0",
+            "enabled": True,
+            "target": dict(van_adapter["target"]),
+            "adapter": {
+                "id": van_adapter["id"],
+                "version": van_adapter["adapter_version"],
+            },
+            "visual_replacements": [portrait_slot],
+            "audio_manifest": "audio-manifest.json",
+        }
+        asset_index = {
+            "schema_version": 1,
+            "files": {
+                "assets/portrait_small.png": {
+                    "sha256": _sha256_bytes(png_bytes),
+                    "bytes": len(png_bytes),
+                },
+                "audio-manifest.json": {
+                    "sha256": _sha256_bytes(am_bytes),
+                    "bytes": len(am_bytes),
+                },
+                "audio/Idle.default-01.wav": {
+                    "sha256": wav_mono_sha,
+                    "bytes": len(wav_mono),
+                },
+            },
+        }
+        voice_lib_meta = {
+            "voices": [
+                {
+                    "file": "voices/CN_001_assistant.wav",
+                    "title": "任命助理",
+                    "text": "博士，今天的工作安排好了吗？",
+                },
+                {
+                    "file": "voices/CN_002_stereo.wav",
+                    "title": "作战中 1（立体声）",
+                    "text": "交给我吧。",
+                },
+            ]
+        }
+
+        zip_path = Path(self._tmp.name) / "full_voice_pack.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            zf.writestr("mod.json", json.dumps(mod_json, indent=2))
+            zf.writestr("asset-index.json", json.dumps(asset_index, indent=2))
+            zf.writestr("assets/portrait_small.png", png_bytes)
+            zf.writestr("audio-manifest.json", am_bytes)
+            zf.writestr("audio/Idle.default-01.wav", wav_mono)
+            zf.writestr("voices/CN_001_assistant.wav", wav_mono)
+            zf.writestr("voices/CN_002_stereo.wav", wav_stereo)
+            zf.writestr("voice-library.json", json.dumps(voice_lib_meta, ensure_ascii=False, indent=2))
+
+        info, _ = self.service.import_zip(zip_path, target_adapter_id="mak-default")
+        self.assertEqual(info.voice_file_count, 3)
+        self.assertEqual(info.audio_route_count, 1)
+
+        vdata = self.service.get_skin_voices(info.pack_id)
+        self.assertEqual(len(vdata["voices"]), 3)
+        self.assertGreaterEqual(len(vdata["slots"]), 19)
+        by_file = {v.file: v for v in vdata["voices"]}
+        self.assertEqual(by_file["voices/CN_001_assistant.wav"].title, "任命助理")
+        self.assertEqual(by_file["voices/CN_002_stereo.wav"].title, "作战中 1（立体声）")
+
+        # Customize: clear Idle.default, bind 2 voices (including 44.1kHz stereo) to PvP_Intro.Left
+        updated = self.service.save_skin_voices(
+            info.pack_id,
+            {
+                "Idle.default": [],
+                "PvP_Intro.Left": [
+                    "voices/CN_001_assistant.wav",
+                    "voices/CN_002_stereo.wav",
+                ],
+            },
+        )
+        slots_by_id = {s["logical_slot"]: s for s in updated["slots"]}
+        self.assertEqual(slots_by_id["Idle.default"]["assigned_files"], [])
+        self.assertEqual(
+            slots_by_id["Idle.default"]["default_files"], ["audio/Idle.default-01.wav"]
+        )
+        self.assertEqual(
+            slots_by_id["PvP_Intro.Left"]["assigned_files"],
+            ["voices/CN_001_assistant.wav", "voices/CN_002_stereo.wav"],
+        )
+
+        # Verify built pack passes strict validation and normalized WAV is 22050Hz mono 16-bit
+        ws = StudioWorkspace.load(info.workspace_dir)
+        self.assertEqual(validate_pack(ws.directory), [])
+        manifest = ws.audio_manifest()
+        pvp_route = next(r for r in manifest["routes"] if r["logical_slot"] == "PvP_Intro.Left")
+        self.assertEqual(len(pvp_route["variants"]), 2)
+        norm_rel = pvp_route["variants"][1]["file"]
+        with wave.open(str(ws.directory / norm_rel), "rb") as wf:
+            self.assertEqual(wf.getnchannels(), 1)
+            self.assertEqual(wf.getsampwidth(), 2)
+            self.assertEqual(wf.getframerate(), 22050)
+
+        # Verify cross-hero retargeting to Mak preserves custom PvP_Intro.Left bindings
+        mak_adapter = self.service._registry.find_by_id("mak-default")
+        remapped = _retarget_audio_manifest_payload(manifest, mak_adapter.payload["target"])
+        self.assertEqual(remapped["target"]["hero"], "Mak")
+        mak_pvp = next(r for r in remapped["routes"] if r["logical_slot"] == "PvP_Intro.Left")
+        self.assertEqual(len(mak_pvp["variants"]), 2)
+        self.assertIn("Mak", mak_pvp["event_path"])
+
+    def test_deploy_packs_single_and_multi_selection(self) -> None:
+        from unittest.mock import patch
+        from core.bazaar_skin_manager import GameInstall
+        import core.lite_service as ls
+
+        ines = _find_sample_spine_zip("ines")
+        mlynar = _find_sample_spine_zip("mlynar")
+        if ines is None or mlynar is None or ines == mlynar:
+            self.skipTest("Two distinct sample ZIPs not present")
+
+        p1, _ = self.service.import_zip(ines, target_adapter_id="vanessa-default")
+        p2, _ = self.service.import_zip(mlynar, target_adapter_id="mak-default")
+
+        fake_game = GameInstall(
+            game_dir=Path(self._tmp.name) / "fake_game",
+            manifest=None,
+            build_id="26592248",
+            complete=True,
+        )
+        captured_calls: list[list[str]] = []
+
+        def _fake_deploy_assignments(assignments, game_dir=None, *, pvp_player_only=False):
+            captured_calls.append([str(ws.state["pack"]["id"]) for ws, _ in assignments])
+            return {
+                "bepinex": {"installed_by_manager": False, "version": "5.4.23.5"},
+                "packs": [
+                    {
+                        "id": ws.state["pack"]["id"],
+                        "source_pack": ws.state["pack"],
+                        "target": target,
+                    }
+                    for ws, target in assignments
+                ],
+                "deployment_warnings": [],
+            }
+
+        with (
+            patch.object(ls, "is_game_running", return_value=False),
+            patch.object(self.service, "resolve_game", return_value=fake_game),
+            patch.object(
+                ls.StudioWorkspace, "deploy_assignments", side_effect=_fake_deploy_assignments
+            ),
+        ):
+            # Single pack install only deploys p2
+            res_single = self.service.deploy_packs([p2.pack_id])
+            self.assertEqual(len(res_single.deployed_packs), 1)
+            self.assertEqual(captured_calls[-1], [p2.pack_id])
+
+            # Multi-pack install deploys both p1 and p2 together
+            res_multi = self.service.deploy_packs([p1.pack_id, p2.pack_id])
+            self.assertEqual(len(res_multi.deployed_packs), 2)
+            self.assertEqual(captured_calls[-1], [p1.pack_id, p2.pack_id])
+
+            # Empty list raises clear error
+            with self.assertRaises(RuntimeError):
+                self.service.deploy_packs([])
+
+            # Unassigned pack raises clear error
+            self.service.assign_pack(p2.pack_id, None)
+            with self.assertRaises(RuntimeError):
+                self.service.deploy_packs([p2.pack_id])
+
+    def test_ui_smoke_custom_target_dropdown(self) -> None:
+        import app as lite_app
+
+        window = lite_app.BazaarSkinLiteApp()
+        try:
+            window.withdraw()
+            window.update_idletasks()
+            self.assertFalse(hasattr(window, "import_target_menu"))
+            self.assertEqual(window.list_rule_hint.cget("text"), "一名角色只能安装一个皮肤")
+            self.assertTrue(hasattr(window, "pvp_player_only_switch"))
+            self.assertFalse(window.pvp_player_only_var.get())
+            window.pvp_player_only_var.set(True)
+            window._on_pvp_player_only_toggled()
+            self.assertTrue(window.service.pvp_player_only)
+            window.pvp_player_only_var.set(False)
+            window._on_pvp_player_only_toggled()
+            self.assertFalse(window.service.pvp_player_only)
+            archive = _find_sample_spine_zip("ines")
+            if archive is not None:
+                # Default import leaves pack unassigned until user picks a hero in list
+                info, _ = window.service.import_zip(archive)
+                self.assertIsNone(info.assigned_adapter_id)
+                window.refresh_all()
+                window.update_idletasks()
+                self.assertEqual(len(window.packs), 1)
+                self.assertIsNone(window.packs[0].assigned_hero)
+                # Assign via per-card dropdown callback to Mak -> updates in-place (zero rebuild/flicker)
+                prev_card = window._pack_row_ui[window.packs[0].pack_id]["card"]
+                mak_label = window._adapter_to_label["mak-default"]
+                window._assign_pack_target(window.packs[0], mak_label)
+                window.update_idletasks()
+                self.assertIs(window._pack_row_ui[window.packs[0].pack_id]["card"], prev_card)
+                self.assertEqual(window.packs[0].assigned_hero, "Mak")
+                self.assertIn(window.packs[0].pack_id, window.selected_pack_ids)
+
+                # Test multi-select checkbox & select-all toggle
+                window._on_pack_checked(window.packs[0].pack_id, False)
+                self.assertNotIn(window.packs[0].pack_id, window.selected_pack_ids)
+                window.select_all_var.set(True)
+                window._on_toggle_select_all()
+                self.assertIn(window.packs[0].pack_id, window.selected_pack_ids)
+
+                # Smoke test unified SkinSettingsDialog (立绘调整 + 语音调整 -> single save)
+                saved_flag = []
+                placement = window.service.get_skin_placement(window.packs[0].pack_id)
+                vdata = window.service.get_skin_voices(window.packs[0].pack_id)
+                dlg = lite_app.SkinSettingsDialog(
+                    window,
+                    window.service,
+                    window.packs[0],
+                    placement,
+                    vdata,
+                    on_saved=lambda: saved_flag.append(True),
+                )
+                dlg.withdraw()
+                dlg.update_idletasks()
+                dlg._rebuild_pvp_choices(["Idle", "Interact", "Special", "idle"])
+                dlg._on_slider_x(35.0)
+                dlg._on_slider_y(-20.0)
+                dlg._on_slider_scale(1.1)
+                dlg._on_pvp_anim_changed("随机 (Interact / Special)")
+                dlg._switch_tab(lite_app.SkinSettingsDialog.TAB_PORTRAIT)
+                dlg._on_slider_x(25.0)
+                dlg._on_slider_scale(1.2)
+                first_voice = None
+                if vdata["voices"]:
+                    dlg._switch_section(lite_app.SkinSettingsDialog.SECTION_VOICE)
+                    dlg._select_slot("PvP_Intro.Right")
+                    first_voice = vdata["voices"][0].file
+                    dlg._on_voice_toggled(first_voice, True)
+                dlg._save_and_close()
+                self.assertEqual(saved_flag, [True])
+                reloaded = window.service.get_skin_placement(window.packs[0].pack_id)
+                self.assertEqual(reloaded["spine"]["root_x_offset"], 35.0)
+                self.assertEqual(reloaded["spine"]["root_y_offset"], -20.0)
+                self.assertEqual(reloaded["spine"]["scale_multiplier"], 1.1)
+                self.assertEqual(reloaded["spine"]["pvp_animation"], "Interact,Special")
+                self.assertEqual(reloaded["portrait"]["offset_x"], 25.0)
+                self.assertEqual(reloaded["portrait"]["scale"], 1.2)
+                if first_voice is not None:
+                    v_reloaded = window.service.get_skin_voices(window.packs[0].pack_id)
+                    pvp_r = next(
+                        s for s in v_reloaded["slots"] if s["logical_slot"] == "PvP_Intro.Right"
+                    )
+                    self.assertIn(first_voice, pvp_r["assigned_files"])
+        finally:
+            window.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

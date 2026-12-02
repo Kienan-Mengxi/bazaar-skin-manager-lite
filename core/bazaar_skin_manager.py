@@ -1,0 +1,2677 @@
+#!/usr/bin/env python3
+"""Reversible runtime and external skin-pack manager for The Bazaar."""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zipfile
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Iterable
+
+
+from paths import (
+    adapters_dir as _lite_adapters_dir,
+    bepinex_archive_path as _lite_bepinex_archive_path,
+    bundle_root as _lite_bundle_root,
+    manager_root as _lite_manager_root,
+    mods_root as _lite_mods_root,
+    runtime_dll_path as _lite_runtime_dll_path,
+    runtime_metadata_path as _lite_runtime_metadata_path,
+    spine_trigger_dll_path as _lite_spine_trigger_dll_path,
+)
+
+
+APP_ID = "1617400"
+MANAGER_VERSION = "1.5.7-lite"
+PROJECT_ROOT = _lite_bundle_root()
+DEFAULT_RUNTIME = _lite_runtime_dll_path()
+DEFAULT_RUNTIME_METADATA = _lite_runtime_metadata_path()
+DEFAULT_SPINE_TRIGGER_DLL = _lite_spine_trigger_dll_path()
+SPINE_TRIGGER_CONFIG_FILENAME = "bazaar-spine-triggers.cfg"
+PRELOAD_TEXTURE_MODE = "preload_unity_texture2d"
+RUNTIME_CONFIG_FILENAME = "bazaar-skin-manager.the-bazaar.runtime.cfg"
+BEPINEX_VERSION = "5.4.23.5"
+BEPINEX_ARCHIVE_FILENAME = f"BepInEx_win_x64_{BEPINEX_VERSION}.zip"
+DEFAULT_BEPINEX_ARCHIVE = _lite_bepinex_archive_path()
+BEPINEX_ARCHIVE_SHA256 = (
+    "82f9878551030f54657792c0740d9d51a09500eeae1fba21106b0c441e6732c4"
+)
+BEPINEX_CORE_SHA256 = (
+    "8255b28902886085c578b9e427d3073c97002db85176d2090cdeda90ef14ce70"
+)
+BEPINEX_REQUIRED_PATHS = (
+    "doorstop_config.ini",
+    "winhttp.dll",
+    "BepInEx/core/BepInEx.dll",
+    "BepInEx/core/BepInEx.Preloader.dll",
+)
+
+
+def _load_bundle_patcher():
+    try:
+        from unity_bundle_texture_patch import patch_texture_bundle_many
+
+        return patch_texture_bundle_many
+    except ModuleNotFoundError:
+        module_path = Path(__file__).resolve().with_name(
+            "unity_bundle_texture_patch.py"
+        )
+        if not module_path.is_file():
+            raise
+        specification = importlib.util.spec_from_file_location(
+            "unity_bundle_texture_patch",
+            module_path,
+        )
+        if specification is None or specification.loader is None:
+            raise RuntimeError(f"Cannot load Unity bundle patcher: {module_path}")
+        module = importlib.util.module_from_spec(specification)
+        sys.modules[specification.name] = module
+        specification.loader.exec_module(module)
+        return module.patch_texture_bundle_many
+
+
+def _load_adapter_registry():
+    from adapter_registry import AdapterRegistry
+
+    return AdapterRegistry.load(_lite_adapters_dir())
+
+
+def sync_spine_trigger_plugin(
+    game: "GameInstall",
+    spine_requests: list[dict],
+    *,
+    pvp_player_only: bool = False,
+) -> dict | None:
+    """Install or remove the lightweight PvP Spine animation & opponent-restore plugin."""
+    plugin_dest = (
+        game.game_dir
+        / "BepInEx"
+        / "plugins"
+        / "BazaarSkinManagerRuntime"
+        / DEFAULT_SPINE_TRIGGER_DLL.name
+    )
+    config_dest = (
+        game.game_dir / "BepInEx" / "config" / SPINE_TRIGGER_CONFIG_FILENAME
+    )
+    rules: dict[str, str] = {}
+    active_prefixes: set[str] = set()
+    for item in spine_requests or []:
+        target = item.get("target") or {}
+        prefix = str(target.get("prefix") or "").strip()
+        if not prefix:
+            for b in item.get("bundles") or []:
+                if b.get("prefix"):
+                    prefix = str(b["prefix"]).strip()
+                    break
+        if prefix:
+            active_prefixes.add(prefix)
+        pvp_anim = str(item.get("pvp_animation") or "").strip()
+        if prefix and pvp_anim and pvp_anim != "idle":
+            rules[prefix] = pvp_anim
+
+    need_plugin = bool(rules) or (pvp_player_only and bool(active_prefixes))
+    if not need_plugin:
+        if plugin_dest.is_file():
+            plugin_dest.unlink()
+        if config_dest.is_file():
+            config_dest.unlink()
+        return None
+
+    if not DEFAULT_SPINE_TRIGGER_DLL.is_file():
+        return None
+
+    orig_dir = (mods_root() / "_orig_spine").resolve()
+    plugin_dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(DEFAULT_SPINE_TRIGGER_DLL, plugin_dest)
+    lines = [
+        "# BazaarSpineTrigger runtime config",
+        f"@pvp_player_only={'1' if pvp_player_only else '0'}",
+        f"@orig_dir={orig_dir}",
+    ]
+    for prefix in sorted(rules):
+        lines.append(f"{prefix}={rules[prefix]}")
+    atomic_write_text(config_dest, "\n".join(lines) + "\n")
+    return {
+        "plugin": str(plugin_dest),
+        "config": str(config_dest),
+        "orig_dir": str(orig_dir),
+        "pvp_player_only": bool(pvp_player_only),
+        "rules": rules,
+    }
+
+
+def configure_runtime_mods_root(game: "GameInstall") -> Path:
+    """Persist the manager-owned pack root for the Unity/BepInEx runtime.
+
+    Unity's implementation of SpecialFolder.LocalApplicationData is not
+    reliable enough to serve as an implicit cross-process contract. Preserve
+    all existing BepInEx settings and update only General.ModsRoot.
+    """
+    config_path = (
+        game.game_dir / "BepInEx" / "config" / RUNTIME_CONFIG_FILENAME
+    )
+    root_value = str(mods_root().resolve())
+    if config_path.is_file():
+        text = config_path.read_text(encoding="utf-8-sig")
+        pattern = re.compile(r"(?m)^ModsRoot\s*=.*$")
+        if pattern.search(text):
+            text = pattern.sub(
+                lambda _match: f"ModsRoot = {root_value}",
+                text,
+                count=1,
+            )
+        else:
+            separator = "" if text.endswith(("\n", "\r")) else "\n"
+            text += f"{separator}\n[General]\nModsRoot = {root_value}\n"
+    else:
+        text = (
+            "[General]\n\n"
+            "Enabled = true\n"
+            f"ModsRoot = {root_value}\n"
+            "UiRescanSeconds = 2\n"
+        )
+    atomic_write_text(config_path, text)
+    return config_path
+
+
+@dataclass
+class GameInstall:
+    game_dir: Path
+    manifest: Path | None
+    build_id: str | None
+    complete: bool
+
+
+def game_is_complete(game_dir: Path) -> bool:
+    return (
+        (game_dir / "TheBazaar.exe").is_file()
+        and (game_dir / "TheBazaar_Data").is_dir()
+    )
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def runtime_release_info(runtime: Path) -> dict:
+    digest = sha256_file(runtime)
+    metadata_path = runtime.with_name("runtime-build.json")
+    if not metadata_path.is_file() and runtime.resolve() == DEFAULT_RUNTIME.resolve():
+        metadata_path = DEFAULT_RUNTIME_METADATA
+
+    version = None
+    if metadata_path.is_file():
+        payload = json.loads(metadata_path.read_text(encoding="utf-8-sig"))
+        expected_hash = payload.get("sha256")
+        if expected_hash and expected_hash.casefold() != digest.casefold():
+            raise RuntimeError(
+                "runtime metadata SHA-256 does not match the selected DLL"
+            )
+        version = payload.get("version")
+
+    return {
+        "version": version,
+        "source_path": str(runtime.resolve()),
+        "sha256": digest,
+    }
+
+
+def local_app_data() -> Path:
+    value = os.environ.get("LOCALAPPDATA")
+    if value:
+        return Path(value)
+    return Path.home() / "AppData" / "Local"
+
+
+def mods_root() -> Path:
+    return _lite_mods_root()
+
+
+def manager_root() -> Path:
+    return _lite_manager_root()
+
+
+def bepinex_bootstrap_record_path() -> Path:
+    return manager_root() / "bepinex-bootstrap.json"
+
+
+def _doorstop_targets_bepinex(config_path: Path) -> bool:
+    if not config_path.is_file():
+        return False
+    try:
+        text = config_path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return False
+    enabled = re.search(r"(?im)^\s*enabled\s*=\s*true\s*$", text) is not None
+    target = re.search(
+        r"(?im)^\s*target_?assembly\s*=\s*BepInEx[\\/]core[\\/]"
+        r"BepInEx\.Preloader\.dll\s*$",
+        text,
+    ) is not None
+    return enabled and target
+
+
+def bepinex_status(game_dir: Path) -> dict:
+    """Describe the shared BepInEx 5 bootstrap needed by our runtime."""
+    game_dir = Path(game_dir).resolve()
+    missing = [
+        relative
+        for relative in BEPINEX_REQUIRED_PATHS
+        if not (game_dir / Path(relative)).is_file()
+    ]
+    doorstop_config = game_dir / "doorstop_config.ini"
+    doorstop_ready = _doorstop_targets_bepinex(doorstop_config)
+    core = game_dir / "BepInEx" / "core" / "BepInEx.dll"
+    core_sha256 = sha256_file(core) if core.is_file() else None
+    detected_version = (
+        BEPINEX_VERSION
+        if core_sha256 and core_sha256.casefold() == BEPINEX_CORE_SHA256
+        else None
+    )
+    issues = [f"missing {relative}" for relative in missing]
+    if doorstop_config.is_file() and not doorstop_ready:
+        issues.append(
+            "doorstop_config.ini does not enable the BepInEx 5 preloader"
+        )
+    return {
+        "ready": not missing and doorstop_ready,
+        "version": detected_version,
+        "bootstrap_version": BEPINEX_VERSION,
+        "core_sha256": core_sha256,
+        "game_dir": str(game_dir),
+        "missing": missing,
+        "doorstop_ready": doorstop_ready,
+        "issues": issues,
+    }
+
+
+def _safe_bepinex_archive_entries(archive: zipfile.ZipFile) -> list[zipfile.ZipInfo]:
+    entries: list[zipfile.ZipInfo] = []
+    names: set[str] = set()
+    for entry in archive.infolist():
+        normalized = entry.filename.replace("\\", "/")
+        parts = Path(normalized).parts
+        if (
+            not normalized
+            or normalized.startswith("/")
+            or re.match(r"^[A-Za-z]:", normalized)
+            or ".." in parts
+        ):
+            raise RuntimeError(f"unsafe path in bundled BepInEx archive: {entry.filename}")
+        if entry.is_dir():
+            continue
+        if normalized.casefold() in names:
+            raise RuntimeError(
+                f"duplicate path in bundled BepInEx archive: {entry.filename}"
+            )
+        names.add(normalized.casefold())
+        entries.append(entry)
+    missing = [
+        relative
+        for relative in BEPINEX_REQUIRED_PATHS
+        if relative.casefold() not in names
+    ]
+    if missing:
+        raise RuntimeError(
+            "bundled BepInEx archive is incomplete: " + ", ".join(missing)
+        )
+    return entries
+
+
+def ensure_bepinex(
+    game_dir: Path,
+    archive_path: Path = DEFAULT_BEPINEX_ARCHIVE,
+) -> dict:
+    """Install the pinned official BepInEx 5 payload when it is absent.
+
+    Existing files and third-party plugins are never overwritten. The deploy
+    confirmation already authorizes writing the selected game installation;
+    BepInEx is a shared loader installed as part of that transaction rather
+    than an undeclared dependency on BazaarPlusPlus.
+    """
+    game_dir = Path(game_dir).resolve()
+    before = bepinex_status(game_dir)
+    if before["ready"]:
+        return {
+            **before,
+            "installed": False,
+            "source": "existing",
+            "created_files": [],
+        }
+    archive_path = Path(archive_path).resolve()
+    if not archive_path.is_file():
+        raise RuntimeError(
+            "BepInEx is required and the Skin Manager bootstrap payload is missing: "
+            f"{archive_path}"
+        )
+    digest = sha256_file(archive_path)
+    if digest.casefold() != BEPINEX_ARCHIVE_SHA256:
+        raise RuntimeError(
+            "Bundled BepInEx SHA-256 verification failed; reinstall Skin Manager."
+        )
+
+    created: list[dict] = []
+    with zipfile.ZipFile(archive_path, "r") as archive:
+        entries = _safe_bepinex_archive_entries(archive)
+        with tempfile.TemporaryDirectory() as temp:
+            staging = Path(temp)
+            for entry in entries:
+                relative = Path(entry.filename.replace("\\", "/"))
+                staged = staging / relative
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                with archive.open(entry, "r") as source, staged.open("wb") as target:
+                    shutil.copyfileobj(source, target)
+            conflicts: list[str] = []
+            for entry in entries:
+                relative = Path(entry.filename.replace("\\", "/"))
+                relative_text = relative.as_posix()
+                target = game_dir / relative
+                if not target.is_file():
+                    continue
+                is_loader_file = relative_text in {
+                    "doorstop_config.ini",
+                    "winhttp.dll",
+                } or relative_text.startswith("BepInEx/core/")
+                if (
+                    is_loader_file
+                    and sha256_file(target) != sha256_file(staging / relative)
+                ):
+                    conflicts.append(relative_text)
+            if conflicts:
+                raise RuntimeError(
+                    "The selected game has a partial BepInEx installation with "
+                    "conflicting loader files. Skin Manager did not overwrite it. "
+                    "Back up or remove that incomplete loader, then deploy again. "
+                    "Conflicts: "
+                    + ", ".join(conflicts)
+                )
+            for entry in entries:
+                relative = Path(entry.filename.replace("\\", "/"))
+                target = game_dir / relative
+                if target.exists():
+                    continue
+                staged = staging / relative
+                atomic_copy_file(staged, target)
+                created.append(
+                    {
+                        "path": str(target),
+                        "relative_path": relative.as_posix(),
+                        "sha256": sha256_file(target),
+                    }
+                )
+
+    after = bepinex_status(game_dir)
+    if not after["ready"]:
+        for item in reversed(created):
+            Path(item["path"]).unlink(missing_ok=True)
+        raise RuntimeError(
+            "BepInEx bootstrap could not repair the selected game installation: "
+            + "; ".join(after["issues"])
+        )
+    record = {
+        "schema_version": 1,
+        "manager_version": MANAGER_VERSION,
+        "bepinex_version": BEPINEX_VERSION,
+        "archive": {
+            "filename": BEPINEX_ARCHIVE_FILENAME,
+            "sha256": digest,
+            "source": (
+                "https://github.com/BepInEx/BepInEx/releases/download/"
+                f"v{BEPINEX_VERSION}/{BEPINEX_ARCHIVE_FILENAME}"
+            ),
+        },
+        "game_dir": str(game_dir),
+        "created_files": created,
+    }
+    atomic_write_text(bepinex_bootstrap_record_path(), serialized_json(record))
+    return {
+        **after,
+        "installed": bool(created),
+        "source": "skin-manager-bootstrap",
+        "archive_sha256": digest,
+        "created_files": created,
+    }
+
+
+def runtime_compatibility_path() -> Path:
+    return manager_root() / "runtime-compatibility.json"
+
+
+def logical_drive_roots() -> list[Path]:
+    """Return mounted Windows drive roots without requiring WMI or PowerShell."""
+    if sys.platform != "win32":
+        return []
+    try:
+        import ctypes
+
+        mask = ctypes.windll.kernel32.GetLogicalDrives()
+    except (AttributeError, OSError):
+        return []
+    return [
+        Path(f"{chr(ord('A') + index)}:\\")
+        for index in range(26)
+        if mask & (1 << index)
+    ]
+
+
+def common_steam_locations(
+    drive_roots: Iterable[Path] | None = None,
+) -> list[Path]:
+    """Enumerate conventional Steam roots on every mounted drive."""
+    locations: list[Path] = []
+    for drive in drive_roots if drive_roots is not None else logical_drive_roots():
+        locations.extend(
+            [
+                drive / "SteamLibrary",
+                drive / "Steam",
+                drive / "Program Files (x86)" / "Steam",
+                drive / "Program Files" / "Steam",
+            ]
+        )
+    return locations
+
+
+def steam_roots() -> list[Path]:
+    roots: list[Path] = []
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            for hive, key_path in (
+                (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam"),
+            ):
+                try:
+                    with winreg.OpenKey(hive, key_path) as key:
+                        for name in ("SteamPath", "InstallPath"):
+                            try:
+                                roots.append(Path(winreg.QueryValueEx(key, name)[0]))
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+        except ImportError:
+            pass
+
+    roots.extend(common_steam_locations())
+    # Retain these paths when running detection in a non-Windows test host.
+    roots.extend(
+        (Path(r"C:\Program Files (x86)\Steam"), Path(r"C:\Program Files\Steam"))
+    )
+
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        key = str(root).casefold()
+        if key not in seen:
+            seen.add(key)
+            unique.append(root)
+    return unique
+
+
+def find_steam_executable(roots: Iterable[Path] | None = None) -> Path | None:
+    for root in roots if roots is not None else steam_roots():
+        executable = root / "steam.exe"
+        if executable.is_file():
+            return executable.resolve()
+    return None
+
+
+def parse_libraryfolders(text: str) -> list[Path]:
+    libraries: list[Path] = []
+    for match in re.finditer(r'"path"\s*"([^"]+)"', text, re.IGNORECASE):
+        libraries.append(Path(match.group(1).replace(r"\\", "\\")))
+    return libraries
+
+
+def parse_manifest(text: str) -> tuple[str | None, str | None]:
+    install_match = re.search(r'"installdir"\s*"([^"]+)"', text, re.IGNORECASE)
+    build_match = re.search(r'"buildid"\s*"([^"]+)"', text, re.IGNORECASE)
+    return (
+        install_match.group(1) if install_match else None,
+        build_match.group(1) if build_match else None,
+    )
+
+
+def library_roots(roots: Iterable[Path] | None = None) -> list[Path]:
+    result: list[Path] = []
+    for steam_root in roots or steam_roots():
+        result.append(steam_root)
+        vdf = steam_root / "steamapps" / "libraryfolders.vdf"
+        if vdf.is_file():
+            result.extend(parse_libraryfolders(vdf.read_text(encoding="utf-8", errors="replace")))
+
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for root in result:
+        key = str(root).casefold()
+        if key not in seen:
+            seen.add(key)
+            unique.append(root)
+    return unique
+
+
+def detect_installs(roots: Iterable[Path] | None = None) -> list[GameInstall]:
+    installs: list[GameInstall] = []
+    for library in library_roots(roots):
+        manifest = library / "steamapps" / f"appmanifest_{APP_ID}.acf"
+        build_id = None
+        if manifest.is_file():
+            text = manifest.read_text(encoding="utf-8", errors="replace")
+            install_dir, build_id = parse_manifest(text)
+            if not install_dir:
+                continue
+            game_dir = library / "steamapps" / "common" / install_dir
+            manifest_value: Path | None = manifest
+        else:
+            # Steam can retain app 1617400 in libraryfolders.vdf while its
+            # appmanifest is temporarily absent. Keep the known directory as
+            # an incomplete candidate so diagnostics explain the real state.
+            game_dir = library / "steamapps" / "common" / "The Bazaar"
+            if not game_dir.exists():
+                continue
+            manifest_value = None
+        installs.append(
+            GameInstall(
+                game_dir=game_dir,
+                manifest=manifest_value,
+                build_id=build_id,
+                complete=game_is_complete(game_dir),
+            )
+        )
+
+    unique: list[GameInstall] = []
+    seen: set[str] = set()
+    for install in installs:
+        key = str(install.game_dir.resolve()).casefold()
+        if key not in seen:
+            seen.add(key)
+            unique.append(install)
+    return unique
+
+
+def explicit_install(game_dir: Path) -> GameInstall:
+    game_dir = game_dir.resolve()
+    steamapps = game_dir.parent.parent
+    manifest = steamapps / f"appmanifest_{APP_ID}.acf"
+    build_id = None
+    if manifest.is_file():
+        _, build_id = parse_manifest(
+            manifest.read_text(encoding="utf-8", errors="replace")
+        )
+    return GameInstall(
+        game_dir=game_dir,
+        manifest=manifest if manifest.is_file() else None,
+        build_id=build_id,
+        complete=game_is_complete(game_dir),
+    )
+
+
+def recorded_install(record: dict) -> GameInstall:
+    """Rehydrate an install record without discarding Steam build metadata."""
+    game_record = record.get("game") or {}
+    game_dir = Path(game_record["game_dir"]).resolve()
+
+    for detected in detect_installs():
+        if detected.game_dir.resolve() == game_dir:
+            return detected
+
+    manifest_value = game_record.get("manifest")
+    manifest = Path(manifest_value) if manifest_value else None
+    build_id = game_record.get("build_id")
+    if manifest and manifest.is_file():
+        _, current_build_id = parse_manifest(
+            manifest.read_text(encoding="utf-8", errors="replace")
+        )
+        build_id = current_build_id
+
+    return GameInstall(
+        game_dir=game_dir,
+        manifest=manifest if manifest and manifest.is_file() else None,
+        build_id=build_id,
+        complete=game_is_complete(game_dir),
+    )
+
+
+def validate_pack(pack_dir: Path) -> list[str]:
+    errors: list[str] = []
+    manifest_path = pack_dir / "mod.json"
+    if not manifest_path.is_file():
+        return [f"missing {manifest_path}"]
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("schema_version") != 1:
+        errors.append("schema_version must be 1")
+    if not manifest.get("id"):
+        errors.append("id is required")
+    target = manifest.get("target") or {}
+    registry = _load_adapter_registry()
+    adapter = registry.find(str(target.get("hero") or ""), str(target.get("skin") or ""))
+    if adapter is None:
+        errors.append(
+            "no verified adapter for target: "
+            f"{target.get('hero')} / {target.get('skin')}; "
+            "update Skin Manager or choose a target supported by this build"
+        )
+    elif target.get("skin_name_contains") != adapter.skin_name_contains:
+        errors.append(
+            "target.skin_name_contains does not match verified adapter"
+        )
+    adapter_claim = manifest.get("adapter")
+    if adapter_claim and adapter:
+        if adapter_claim.get("id") != adapter.adapter_id:
+            errors.append("manifest adapter.id does not match target adapter")
+        if adapter_claim.get("version") != adapter.adapter_version:
+            errors.append("manifest adapter.version does not match target adapter")
+
+    verified_visuals = {
+        item["slot"]: item
+        for item in ((adapter.payload.get("visual_replacements") or []) if adapter else [])
+    }
+
+    pack_prefix = pack_dir.resolve()
+    native_targets: dict[tuple[str, ...], tuple[str, tuple[str, ...]]] = {}
+    native_assets: dict[tuple[tuple[str, ...], str], str] = {}
+    for replacement in manifest.get("visual_replacements", []):
+        slot = replacement.get("slot")
+        verified = verified_visuals.get(slot)
+        # A missing target adapter already produces the actionable error above.
+        # Do not turn that single compatibility problem into one misleading
+        # "slot is not declared" error for every asset in the pack.
+        if adapter_claim and adapter is not None and verified is None:
+            errors.append(f"slot is not declared by verified adapter: {slot}")
+        elif adapter_claim and adapter is not None and verified is not None:
+            for field in (
+                "direct_only",
+                "match_mode",
+                "match_names",
+                "pixels_per_unit",
+                "scale_multiplier",
+                "additional_deployments",
+            ):
+                if replacement.get(field) != verified.get(field):
+                    errors.append(
+                        f"slot {slot} field {field} does not match verified adapter"
+                    )
+            if replacement.get("deployment") != verified.get("deployment"):
+                errors.append(
+                    f"slot {slot} deployment does not match verified adapter"
+                )
+        relative = replacement.get("file", "")
+        asset = (pack_dir / relative).resolve()
+        try:
+            asset.relative_to(pack_prefix)
+        except ValueError:
+            errors.append(f"asset escapes pack: {relative}")
+            continue
+        if not asset.is_file():
+            errors.append(f"missing asset: {relative}")
+        if not replacement.get("match_names") and not replacement.get("direct_only"):
+            errors.append(f"missing match_names for {replacement.get('slot')}")
+        deployments: list[dict] = []
+        primary_deployment = replacement.get("deployment")
+        if primary_deployment:
+            deployments.append(primary_deployment)
+        additional = replacement.get("additional_deployments")
+        if additional is not None and not isinstance(additional, list):
+            errors.append(f"additional_deployments must be a list for {slot}")
+        elif additional:
+            deployments.extend(additional)
+
+        for deployment_index, deployment in enumerate(deployments):
+            label = (
+                slot
+                if deployment_index == 0
+                else f"{slot} additional deployment {deployment_index}"
+            )
+            if not isinstance(deployment, dict):
+                errors.append(f"native patch deployment is invalid for {label}")
+                continue
+            if deployment.get("mode") != PRELOAD_TEXTURE_MODE:
+                errors.append(f"unsupported deployment mode for {label}")
+                continue
+            deployment_targets = native_patch_target_candidates(deployment)
+            declared_candidates = deployment.get("target_candidates")
+            if declared_candidates is not None and (
+                not isinstance(declared_candidates, list)
+                or not declared_candidates
+            ):
+                errors.append(
+                    f"native patch target_candidates is invalid for {label}"
+                )
+            for deployment_target in deployment_targets:
+                target_parts = Path(deployment_target).parts
+                if (
+                    Path(deployment_target).is_absolute()
+                    or ".." in target_parts
+                    or ":" in deployment_target
+                ):
+                    errors.append(
+                        f"unsafe native patch target for {label}: {deployment_target}"
+                    )
+            if not deployment_targets:
+                errors.append(f"native patch target is missing for {label}")
+            target_key = tuple(value.casefold() for value in deployment_targets)
+            if not deployment.get("asset_name"):
+                errors.append(f"native patch asset_name is required for {label}")
+            if not deployment.get("unity_version"):
+                errors.append(f"native patch unity_version is required for {label}")
+            size = deployment.get("target_size")
+            if (
+                not isinstance(size, list)
+                or len(size) != 2
+                or any(not isinstance(value, int) or value <= 0 for value in size)
+            ):
+                errors.append(f"native patch target_size is invalid for {label}")
+            supported = deployment.get("supported_original_sha256")
+            if (
+                not isinstance(supported, list)
+                or not supported
+                or any(
+                    not isinstance(value, str)
+                    or not re.fullmatch(r"[0-9a-fA-F]{64}", value)
+                    for value in supported
+                )
+            ):
+                errors.append(
+                    "native patch supported_original_sha256 is invalid for "
+                    f"{label}"
+                )
+            elif deployment_targets:
+                signature = (
+                    str(deployment.get("unity_version")),
+                    tuple(sorted(value.casefold() for value in supported)),
+                )
+                previous_signature = native_targets.get(target_key)
+                if (
+                    previous_signature is not None
+                    and previous_signature != signature
+                ):
+                    errors.append(
+                        "inconsistent native patch target contract: "
+                        f"{deployment_targets[0]}"
+                    )
+                native_targets[target_key] = signature
+
+                asset_key = (
+                    target_key,
+                    str(deployment.get("asset_name")).casefold(),
+                )
+                asset_hash = sha256_file(asset) if asset.is_file() else ""
+                previous_hash = native_assets.get(asset_key)
+                if previous_hash is not None and previous_hash != asset_hash:
+                    errors.append(
+                        f"conflicting native patch images for "
+                        f"{deployment.get('asset_name')}"
+                    )
+                native_assets[asset_key] = asset_hash
+
+    audio_manifest_relative = manifest.get("audio_manifest")
+    if audio_manifest_relative:
+        audio_manifest_path = (pack_dir / audio_manifest_relative).resolve()
+        try:
+            audio_manifest_path.relative_to(pack_prefix)
+        except ValueError:
+            errors.append(f"audio manifest escapes pack: {audio_manifest_relative}")
+        else:
+            if not audio_manifest_path.is_file():
+                errors.append(f"missing audio manifest: {audio_manifest_relative}")
+            else:
+                try:
+                    audio_manifest = json.loads(
+                        audio_manifest_path.read_text(encoding="utf-8")
+                    )
+                except (OSError, UnicodeError, json.JSONDecodeError) as exception:
+                    errors.append(f"invalid audio manifest: {exception}")
+                else:
+                    if audio_manifest.get("schema_version") != 1:
+                        errors.append("audio schema_version must be 1")
+                    if audio_manifest.get("fallback") != "original":
+                        errors.append("audio fallback must be original")
+                    audio_target = audio_manifest.get("target") or {}
+                    if audio_target.get("hero") != target.get("hero"):
+                        errors.append("audio target.hero must match pack target.hero")
+                    # Exact FMOD GUID/selectors fail open to original audio at
+                    # runtime.  A stale informational Steam build must not
+                    # invalidate an otherwise well-formed community pack.
+                    identities: set[tuple] = set()
+                    for route in audio_manifest.get("routes") or []:
+                        selectors = tuple(
+                            (
+                                selector.get("parameter"),
+                                selector.get("label"),
+                            )
+                            for selector in route.get("selectors") or []
+                        )
+                        identity = (route.get("event_guid"), selectors)
+                        if identity in identities:
+                            errors.append(
+                                "duplicate audio route identity: "
+                                f"{route.get('logical_slot')}"
+                            )
+                        identities.add(identity)
+                        if not route.get("variants"):
+                            errors.append(
+                                "audio route has no variants: "
+                                f"{route.get('logical_slot')}"
+                            )
+                        for variant in route.get("variants") or []:
+                            relative = variant.get("file", "")
+                            asset = (pack_dir / relative).resolve()
+                            try:
+                                asset.relative_to(pack_prefix)
+                            except ValueError:
+                                errors.append(f"audio asset escapes pack: {relative}")
+                                continue
+                            if not asset.is_file():
+                                errors.append(f"missing audio asset: {relative}")
+                            elif sha256_file(asset) != variant.get("sha256"):
+                                errors.append(f"audio hash mismatch: {relative}")
+
+    index_path = pack_dir / "asset-index.json"
+    if not index_path.is_file():
+        errors.append("missing asset-index.json")
+    else:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        for relative, expected in (index.get("files") or {}).items():
+            asset = (pack_dir / relative).resolve()
+            try:
+                asset.relative_to(pack_prefix)
+            except ValueError:
+                errors.append(f"indexed asset escapes pack: {relative}")
+                continue
+            if not asset.is_file():
+                errors.append(f"missing indexed asset: {relative}")
+            elif sha256_file(asset) != expected.get("sha256"):
+                errors.append(f"hash mismatch: {relative}")
+    return errors
+
+
+def fingerprint(install: GameInstall) -> dict:
+    result = {
+        "app_id": APP_ID,
+        "game_dir": str(install.game_dir),
+        "build_id": install.build_id,
+        "complete": install.complete,
+        "files": {},
+    }
+    candidates = [
+        install.game_dir / "TheBazaar.exe",
+        install.game_dir / "TheBazaar_Data" / "Managed" / "TheBazaarRuntime.dll",
+        install.game_dir / "TheBazaar_Data" / "StreamingAssets" / "aa" / "catalog.hash",
+    ]
+    for path in candidates:
+        if path.is_file():
+            result["files"][str(path.relative_to(install.game_dir))] = sha256_file(path)
+    return result
+
+
+def runtime_compatibility_payload(install: GameInstall) -> dict:
+    current = fingerprint(install)
+    files = current.get("files") or {}
+    if "TheBazaar.exe" not in files:
+        raise RuntimeError(
+            "TheBazaar.exe is missing; cannot authorize runtime startup"
+        )
+    return {
+        "schema_version": 1,
+        "app_id": APP_ID,
+        "game_dir": str(install.game_dir.resolve()),
+        "build_id": install.build_id,
+        "files": [
+            {
+                "path": relative.replace("\\", "/"),
+                "sha256": digest,
+            }
+            for relative, digest in sorted(files.items())
+        ],
+    }
+
+
+def runtime_compatibility_errors(
+    payload: dict,
+    install: GameInstall,
+) -> list[str]:
+    errors: list[str] = []
+    if payload.get("schema_version") != 1:
+        errors.append("unsupported runtime compatibility schema")
+    if payload.get("app_id") != APP_ID:
+        errors.append("runtime compatibility app_id mismatch")
+    try:
+        recorded_game_dir = Path(payload.get("game_dir", "")).resolve()
+    except (OSError, TypeError):
+        recorded_game_dir = Path()
+    if str(recorded_game_dir).casefold() != str(
+        install.game_dir.resolve()
+    ).casefold():
+        errors.append("runtime compatibility game directory mismatch")
+    if payload.get("build_id") != install.build_id:
+        errors.append("runtime compatibility Steam build mismatch")
+
+    recorded_files: dict[str, str] = {}
+    for item in payload.get("files") or []:
+        if not isinstance(item, dict):
+            errors.append("malformed runtime compatibility file entry")
+            continue
+        relative = str(item.get("path", "")).replace("\\", "/")
+        digest = item.get("sha256")
+        if not relative or not isinstance(digest, str):
+            errors.append("malformed runtime compatibility file entry")
+            continue
+        if relative in recorded_files:
+            errors.append(f"duplicate runtime compatibility file: {relative}")
+            continue
+        recorded_files[relative] = digest
+
+    current_files = {
+        relative.replace("\\", "/"): digest
+        for relative, digest in (fingerprint(install).get("files") or {}).items()
+    }
+    if "TheBazaar.exe" not in recorded_files:
+        errors.append("runtime compatibility record lacks TheBazaar.exe")
+    if recorded_files != current_files:
+        errors.append("runtime compatibility file fingerprint mismatch")
+    return errors
+
+
+def serialized_json(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        newline="\n",
+        dir=path.parent,
+        delete=False,
+    ) as stream:
+        stream.write(text)
+        temporary = Path(stream.name)
+    os.replace(temporary, path)
+
+
+def atomic_copy_tree(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+        staged = Path(temp) / destination.name
+        shutil.copytree(source, staged)
+        if destination.exists():
+            shutil.rmtree(destination)
+        shutil.move(str(staged), str(destination))
+
+
+def atomic_copy_file(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        dir=destination.parent,
+        delete=False,
+    ) as stream:
+        temporary = Path(stream.name)
+    try:
+        shutil.copy2(source, temporary)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def native_patch_specs(pack: Path) -> list[dict]:
+    manifest = json.loads((pack / "mod.json").read_text(encoding="utf-8"))
+    specs: list[dict] = []
+    for replacement in manifest.get("visual_replacements") or []:
+        deployments = []
+        if replacement.get("deployment"):
+            deployments.append(replacement["deployment"])
+        deployments.extend(replacement.get("additional_deployments") or [])
+        for deployment in deployments:
+            if deployment.get("mode") != PRELOAD_TEXTURE_MODE:
+                continue
+            spec = dict(replacement)
+            spec["deployment"] = deployment
+            spec.pop("additional_deployments", None)
+            specs.append(spec)
+    return specs
+
+
+def native_patch_target_candidates(deployment: dict) -> tuple[str, ...]:
+    """Return ordered bundle paths for one deployment contract.
+
+    Addressables may rename a bundle while retaining the exact Texture2D
+    contract. Adapters keep the historical ``target`` for old packs and can
+    add ``target_candidates`` in newest-first order. Resolution uses files
+    that actually exist, so the same adapter supports both layouts.
+    """
+
+    raw = deployment.get("target_candidates")
+    values = list(raw) if isinstance(raw, list) else []
+    primary = str(deployment.get("target") or "").strip()
+    if primary:
+        values.append(primary)
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        normalized = str(value or "").replace("\\", "/").strip()
+        key = normalized.casefold()
+        if normalized and key not in seen:
+            seen.add(key)
+            result.append(normalized)
+    return tuple(result)
+
+
+def native_patch_target(game: GameInstall, deployment: dict) -> Path:
+    game_root = game.game_dir.resolve()
+    resolved: list[Path] = []
+    for relative in native_patch_target_candidates(deployment):
+        target = (game.game_dir / relative.replace("/", os.sep)).resolve()
+        try:
+            target.relative_to(game_root)
+        except ValueError as error:
+            raise RuntimeError(
+                f"Native patch target escapes the game directory: {relative}"
+            ) from error
+        resolved.append(target)
+    if not resolved:
+        raise RuntimeError("Native patch deployment has no bundle target.")
+    return next((target for target in resolved if target.is_file()), resolved[0])
+
+
+def addressables_catalog_path(game: GameInstall) -> Path:
+    return (
+        game.game_dir
+        / "TheBazaar_Data"
+        / "StreamingAssets"
+        / "aa"
+        / "catalog.bin"
+    )
+
+
+def existing_install_record() -> dict | None:
+    path = manager_root() / "install-manifest.json"
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+
+
+def _spine_module():
+    """Load the optional Spine compiler only when a deployment needs it."""
+    import spine_manager_core
+
+    return spine_manager_core
+
+
+def spine_patch_plan_issues(requests: list[dict], game: GameInstall) -> list[str]:
+    if not requests:
+        return []
+    return _spine_module().spine_patch_plan_issues(requests, game)
+
+
+def native_patch_plan_issues(pack: Path, game: GameInstall) -> list[str]:
+    issues: list[str] = []
+    current_record = existing_install_record() or {}
+    recorded_by_target = {
+        str(item.get("target", "")).casefold(): item
+        for item in current_record.get("native_patches") or []
+    }
+    grouped: dict[str, list[dict]] = {}
+    for replacement in native_patch_specs(pack):
+        deployment = replacement["deployment"]
+        target = native_patch_target(game, deployment)
+        grouped.setdefault(str(target).casefold(), []).append(replacement)
+    if grouped and not addressables_catalog_path(game).is_file():
+        issues.append(
+            "Addressables catalog is missing for deploy-time bundle "
+            f"replacement: {addressables_catalog_path(game)}"
+        )
+    for replacements in grouped.values():
+        replacement = replacements[0]
+        slot_names = ", ".join(item["slot"] for item in replacements)
+        deployment = replacement["deployment"]
+        target = native_patch_target(game, deployment)
+        if not target.is_file():
+            issues.append(
+                f"native patch target is missing for {slot_names}: {target}"
+            )
+            continue
+        current_hash = sha256_file(target)
+        supported = {
+            value.casefold()
+            for value in deployment["supported_original_sha256"]
+        }
+        if current_hash.casefold() in supported:
+            continue
+        recorded = recorded_by_target.get(str(target).casefold())
+        backup = Path(recorded.get("backup", "")) if recorded else None
+        if (
+            recorded
+            and current_hash == recorded.get("patched_sha256")
+            and backup is not None
+            and backup.is_file()
+            and sha256_file(backup) == recorded.get("original_sha256")
+        ):
+            continue
+        issues.append(
+            f"native patch target hash is unsupported for {slot_names}: "
+            f"{current_hash}"
+        )
+    return issues
+
+
+def _remove_managed_path(path: Path, removed: list[str]) -> None:
+    if path.is_file():
+        path.unlink()
+        removed.append(str(path))
+    elif path.is_dir():
+        shutil.rmtree(path)
+        removed.append(str(path))
+
+
+def catalog_references_bundle_crc(
+    catalog_bytes: bytes,
+    bundle_name: str,
+    crc32: str,
+) -> bool:
+    """Return whether one catalog entry binds a bundle to the given CRC."""
+    if not re.fullmatch(r"[0-9a-fA-F]{8}", str(crc32 or "")):
+        return False
+    encoded_name = bundle_name.encode("utf-8")
+    name_positions = [
+        match.start()
+        for match in re.finditer(re.escape(encoded_name), catalog_bytes)
+    ]
+    if len(name_positions) != 1:
+        return False
+    search_start = name_positions[0] + len(encoded_name)
+    search_end = min(len(catalog_bytes), search_start + 128)
+    encoded_crc = struct.pack("<I", int(crc32, 16))
+    return catalog_bytes.find(encoded_crc, search_start, search_end) >= 0
+
+
+def reconcile_catalog_reset_bundles(game: GameInstall) -> list[str]:
+    """Restore verified originals when Steam resets only the catalog.
+
+    Steam can publish a new catalog while leaving locally modified, otherwise
+    unchanged bundles in place. The new catalog then requests each original
+    bundle CRC and Unity rejects the still-patched files. Restore only when the
+    live file is exactly our recorded patch, its backup is verified, and the
+    current catalog explicitly references that backup's recorded CRC.
+    """
+    record_path = manager_root() / "install-manifest.json"
+    if not record_path.is_file():
+        return []
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    catalog_patch = record.get("native_catalog_patch")
+    native_records = list(record.get("native_patches") or [])
+    if not catalog_patch or not native_records:
+        return []
+    catalog = Path(catalog_patch["target"])
+    if not catalog.is_file():
+        return []
+    catalog_hash = sha256_file(catalog)
+    if catalog_hash in {
+        catalog_patch.get("original_sha256"),
+        catalog_patch.get("patched_sha256"),
+    }:
+        return []
+    catalog_bytes = catalog.read_bytes()
+    restore_records: list[dict] = []
+    for item in native_records:
+        target = Path(item["target"])
+        backup = Path(item["backup"])
+        if not target.is_file():
+            # Steam may remove or rename one old target.  That target cannot
+            # be repaired, but it must not prevent recovery of the remaining
+            # exact Manager patches.
+            continue
+        current_hash = sha256_file(target)
+        if current_hash == item.get("original_sha256"):
+            continue
+        elif current_hash == item.get("patched_sha256"):
+            if (
+                not backup.is_file()
+                or sha256_file(backup) != item.get("original_sha256")
+            ):
+                continue
+            if catalog_references_bundle_crc(
+                catalog_bytes,
+                target.name,
+                str(item.get("original_crc32") or ""),
+            ):
+                restore_records.append(item)
+        else:
+            # Preserve Steam-updated or externally changed files. Recovery is
+            # intentionally per target instead of all-or-nothing.
+            continue
+    if not restore_records:
+        return []
+
+    restored: list[str] = []
+    with tempfile.TemporaryDirectory() as temp:
+        rollback: list[tuple[Path, Path]] = []
+        try:
+            for index, item in enumerate(restore_records):
+                target = Path(item["target"])
+                backup = Path(item["backup"])
+                patched_copy = Path(temp) / f"{index}-{target.name}"
+                atomic_copy_file(target, patched_copy)
+                rollback.append((target, patched_copy))
+                atomic_copy_file(backup, target)
+                if sha256_file(target) != item.get("original_sha256"):
+                    raise RuntimeError(
+                        f"Native catalog-reset recovery failed: {target}"
+                    )
+                restored.append(str(target))
+        except Exception:
+            for target, patched_copy in reversed(rollback):
+                if patched_copy.is_file():
+                    atomic_copy_file(patched_copy, target)
+            raise
+    return restored
+
+
+def retire_rebased_deployment(
+    game: GameInstall,
+    _replacement_packs: list[Path],
+) -> list[str]:
+    """Retire a transaction that Steam has completely reset to verified files.
+
+    Steam may replace both Manager-patched bundles and ``catalog.bin`` during
+    an update or file verification.  Restoring the old backups over those new
+    official files would be wrong, while the ordinary uninstall correctly
+    refuses to discard an ambiguous mixed transaction.  Redeployment may
+    retire the stale record only when none of the old patched files (including
+    the catalog) remains live. Current Steam or externally supplied bytes are
+    preserved instead of being overwritten with an obsolete backup.
+    """
+
+    record_path = manager_root() / "install-manifest.json"
+    if not record_path.is_file():
+        return []
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    previous = record.get("game_fingerprint") or {}
+    current = fingerprint(game)
+    if (
+        previous.get("build_id") == current.get("build_id")
+        and (previous.get("files") or {}) == (current.get("files") or {})
+    ):
+        return []
+
+    native_records = list(record.get("native_patches") or [])
+    if not native_records:
+        return []
+
+    rebased = False
+    for item in native_records:
+        target = Path(item["target"])
+        if not target.is_file():
+            rebased = True
+            continue
+        current_hash = sha256_file(target).casefold()
+        if current_hash == str(item.get("patched_sha256") or "").casefold():
+            # At least one Manager patch remains live, so this is not a fully
+            # rebased transaction. Per-target catalog recovery gets the first
+            # chance to remove eligible residual patches.
+            return []
+        # Once no live file equals our recorded patch, preserve whatever Steam
+        # or another tool supplied.  Requiring the new bytes to appear in an
+        # already-published whitelist would turn every content update into an
+        # artificial outage.
+        rebased = True
+
+    catalog_patch = record.get("native_catalog_patch")
+    if catalog_patch:
+        catalog = Path(catalog_patch["target"])
+        if not catalog.is_file():
+            return []
+        catalog_hash = sha256_file(catalog).casefold()
+        if catalog_hash == str(catalog_patch.get("patched_sha256") or "").casefold():
+            return []
+        rebased = True
+    if not rebased:
+        return []
+
+    removed: list[str] = []
+    # Preserve live game bundles/catalog. Only stale Manager-owned payloads,
+    # backups and authorization records are retired before the fresh install.
+    for item in native_records:
+        _remove_managed_path(Path(item["backup"]), removed)
+    if catalog_patch:
+        _remove_managed_path(Path(catalog_patch["backup"]), removed)
+    pack_entries = record.get("packs") or (
+        [record["pack"]] if record.get("pack") else []
+    )
+    for entry in [
+        record.get("plugin"),
+        record.get("runtime_compatibility"),
+        *pack_entries,
+    ]:
+        if entry and entry.get("path"):
+            _remove_managed_path(Path(entry["path"]), removed)
+    record_path.unlink()
+    removed.append(str(record_path))
+    compatibility = runtime_compatibility_path()
+    if compatibility.is_file():
+        _remove_managed_path(compatibility, removed)
+    return removed
+
+
+def prepare_native_patches_many(
+    packs: list[Path],
+    game: GameInstall,
+    staging: Path,
+    excluded_slots_by_pack: dict[str, set[str]] | None = None,
+) -> list[dict]:
+    patch_texture_bundle_many = _load_bundle_patcher()
+    prepared: list[dict] = []
+    grouped: dict[str, list[dict]] = {}
+    for pack in packs:
+        excluded_slots = (excluded_slots_by_pack or {}).get(
+            str(pack.resolve()).casefold(), set()
+        )
+        for replacement in native_patch_specs(pack):
+            if str(replacement.get("slot") or "") in excluded_slots:
+                continue
+            target = native_patch_target(game, replacement["deployment"])
+            item = dict(replacement)
+            item["_pack"] = pack
+            grouped.setdefault(str(target).casefold(), []).append(item)
+
+    for replacements in grouped.values():
+        replacement = replacements[0]
+        slots = [item["slot"] for item in replacements]
+        deployment = replacement["deployment"]
+        for item in replacements[1:]:
+            other = item["deployment"]
+            if (
+                other.get("unity_version") != deployment.get("unity_version")
+                or other.get("supported_original_sha256")
+                != deployment.get("supported_original_sha256")
+            ):
+                raise RuntimeError(
+                    "Conflicting native deployment contracts for "
+                    f"{Path(deployment['target']).name}."
+                )
+        target = native_patch_target(game, deployment)
+        if not target.is_file():
+            raise RuntimeError(
+                f"Native patch target is missing for {', '.join(slots)}: "
+                f"{target}"
+            )
+        original_sha256 = sha256_file(target)
+        # A hash outside the published evidence set enters compatibility mode.
+        # The patcher below remains strict about the exact bundle path,
+        # Texture2D name, type, dimensions, save round-trip and catalog CRC.
+        # Those structural checks are sufficient to attempt a content-only
+        # update without making the whole utility unavailable.
+
+        output = staging / f"native-patch-{len(prepared):02d}.bundle"
+        texture_replacements = []
+        for item in replacements:
+            item_deployment = item["deployment"]
+            texture_replacements.append(
+                {
+                    "replacement_image": (
+                        Path(item["_pack"]) / item["file"]
+                    ).resolve(),
+                    "asset_name": item_deployment["asset_name"],
+                    "target_size": tuple(
+                        int(value)
+                        for value in item_deployment["target_size"]
+                    ),
+                }
+            )
+        result = patch_texture_bundle_many(
+            target,
+            output,
+            texture_replacements,
+            unity_version=deployment["unity_version"],
+        )
+        source_crc32 = str(result.get("source_crc32") or "").casefold()
+        output_crc32 = str(result.get("output_crc32") or "").casefold()
+        if not re.fullmatch(r"[0-9a-f]{8}", source_crc32):
+            raise RuntimeError(
+                f"Bundle patcher did not return a valid source CRC for "
+                f"{target.name}."
+            )
+        if not re.fullmatch(r"[0-9a-f]{8}", output_crc32):
+            raise RuntimeError(
+                f"Bundle patcher did not return a valid output CRC for "
+                f"{target.name}."
+            )
+        backup = (
+            manager_root()
+            / "native-backups"
+            / original_sha256
+            / target.name
+        )
+        prepared.append(
+            {
+                "slot": slots[0],
+                "slots": slots,
+                "target": str(target),
+                "backup": str(backup),
+                "original_sha256": original_sha256,
+                "patched_sha256": result["output_sha256"],
+                "original_crc32": source_crc32,
+                "patched_crc32": output_crc32,
+                "original_size": target.stat().st_size,
+                "patched_size": output.stat().st_size,
+                "staged": str(output),
+                "asset_names": [
+                    item["deployment"]["asset_name"]
+                    for item in replacements
+                ],
+                "mode": PRELOAD_TEXTURE_MODE,
+            }
+        )
+    return prepared
+
+
+def prepare_native_patches(
+    pack: Path,
+    game: GameInstall,
+    staging: Path,
+) -> list[dict]:
+    return prepare_native_patches_many([pack], game, staging)
+
+
+def prepare_native_catalog_patch(
+    prepared_patches: list[dict],
+    game: GameInstall,
+    staging: Path,
+) -> dict | None:
+    if not prepared_patches:
+        return None
+    catalog = addressables_catalog_path(game)
+    if not catalog.is_file():
+        raise RuntimeError(f"Addressables catalog is missing: {catalog}")
+
+    original = catalog.read_bytes()
+    patched = bytearray(original)
+    entries: list[dict] = []
+    for item in prepared_patches:
+        bundle_name = Path(item["target"]).name
+        encoded_name = bundle_name.encode("utf-8")
+        name_positions = [
+            match.start()
+            for match in re.finditer(re.escape(encoded_name), original)
+        ]
+        if len(name_positions) != 1:
+            raise RuntimeError(
+                f"Expected exactly one catalog entry for {bundle_name}; "
+                f"found {len(name_positions)}."
+            )
+        search_start = name_positions[0] + len(encoded_name)
+        search_end = min(len(original), search_start + 128)
+        original_crc = int(item["original_crc32"], 16)
+        patched_crc = int(item["patched_crc32"], 16)
+        encoded_crc = struct.pack("<I", original_crc)
+        crc_positions = []
+        cursor = search_start
+        while True:
+            position = original.find(encoded_crc, cursor, search_end)
+            if position < 0:
+                break
+            crc_positions.append(position)
+            cursor = position + 1
+        if len(crc_positions) == 1:
+            crc_position = crc_positions[0]
+            patched[crc_position : crc_position + 4] = struct.pack(
+                "<I",
+                patched_crc,
+            )
+            entries.append(
+                {
+                    "bundle": bundle_name,
+                    "offset": crc_position,
+                    "original_crc32": item["original_crc32"],
+                    "patched_crc32": item["patched_crc32"],
+                }
+            )
+        elif len(crc_positions) == 0:
+            # Build 26592248+ (1.0.13175+) sets m_Crc = 0 for local Addressables
+            # bundles (disabling Unity CRC checks). Verify the exact
+            # AssetBundleRequestOptions layout:
+            #   [u32 hash_len][hash bytes][u32 type_off][u32 hash_off][u32 crc=0][u32 bundle_size]
+            # and update m_BundleSize to match the patched bundle on disk.
+            original_size = int(
+                item.get("original_size")
+                or Path(item["target"]).stat().st_size
+            )
+            patched_size = int(
+                item.get("patched_size")
+                or Path(item["staged"]).stat().st_size
+            )
+            size_offset: int | None = None
+            if search_start + 4 <= len(original):
+                hash_len = struct.unpack_from("<I", original, search_start)[0]
+                options_offset = search_start + 4 + hash_len
+                if (
+                    1 <= hash_len <= 128
+                    and options_offset + 16 <= len(original)
+                ):
+                    _type_off, _hash_off, crc_val, size_val = struct.unpack_from(
+                        "<4I", original, options_offset
+                    )
+                    if crc_val == 0 and size_val == original_size:
+                        size_offset = options_offset + 12
+            if size_offset is None:
+                raise RuntimeError(
+                    f"Expected one CRC field near catalog entry {bundle_name}; "
+                    f"found 0."
+                )
+            patched[size_offset : size_offset + 4] = struct.pack(
+                "<I",
+                patched_size,
+            )
+            entries.append(
+                {
+                    "bundle": bundle_name,
+                    "offset": size_offset,
+                    "mode": "zero_crc_bundle_size",
+                    "original_size": original_size,
+                    "patched_size": patched_size,
+                }
+            )
+        else:
+            raise RuntimeError(
+                f"Expected one CRC field near catalog entry {bundle_name}; "
+                f"found {len(crc_positions)}."
+            )
+
+    staged = staging / "catalog.bin"
+    staged.write_bytes(patched)
+    original_sha256 = hashlib.sha256(original).hexdigest()
+    patched_sha256 = hashlib.sha256(patched).hexdigest()
+    backup = (
+        manager_root()
+        / "native-backups"
+        / original_sha256
+        / "catalog.bin"
+    )
+    return {
+        "target": str(catalog),
+        "backup": str(backup),
+        "original_sha256": original_sha256,
+        "patched_sha256": patched_sha256,
+        "staged": str(staged),
+        "entries": entries,
+    }
+
+
+def apply_native_patches(prepared: list[dict]) -> list[dict]:
+    applied: list[dict] = []
+    try:
+        for item in prepared:
+            target = Path(item["target"])
+            backup = Path(item["backup"])
+            staged = Path(item["staged"])
+            if backup.is_file():
+                if sha256_file(backup) != item["original_sha256"]:
+                    raise RuntimeError(
+                        f"Native backup hash mismatch: {backup}"
+                    )
+            else:
+                atomic_copy_file(target, backup)
+            if sha256_file(backup) != item["original_sha256"]:
+                raise RuntimeError(
+                    f"Native backup verification failed: {backup}"
+                )
+            atomic_copy_file(staged, target)
+            if sha256_file(target) != item["patched_sha256"]:
+                raise RuntimeError(
+                    f"Native patch verification failed: {target}"
+                )
+            applied.append(item)
+    except Exception:
+        for item in reversed(applied):
+            backup = Path(item["backup"])
+            target = Path(item["target"])
+            if backup.is_file():
+                atomic_copy_file(backup, target)
+        raise
+    return [
+        {key: value for key, value in item.items() if key != "staged"}
+        for item in applied
+    ]
+
+
+def apply_native_catalog_patch(prepared: dict | None) -> dict | None:
+    if prepared is None:
+        return None
+    target = Path(prepared["target"])
+    backup = Path(prepared["backup"])
+    staged = Path(prepared["staged"])
+    if backup.is_file():
+        if sha256_file(backup) != prepared["original_sha256"]:
+            raise RuntimeError(
+                f"Addressables catalog backup hash mismatch: {backup}"
+            )
+    else:
+        atomic_copy_file(target, backup)
+    if sha256_file(backup) != prepared["original_sha256"]:
+        raise RuntimeError(
+            f"Addressables catalog backup verification failed: {backup}"
+        )
+    try:
+        atomic_copy_file(staged, target)
+        if sha256_file(target) != prepared["patched_sha256"]:
+            raise RuntimeError(
+                f"Addressables catalog patch verification failed: {target}"
+            )
+    except Exception:
+        atomic_copy_file(backup, target)
+        raise
+    return {
+        key: value
+        for key, value in prepared.items()
+        if key != "staged"
+    }
+
+
+def _pack_identity(pack: Path) -> tuple[dict, tuple[str, str]]:
+    manifest = json.loads((pack / "mod.json").read_text(encoding="utf-8"))
+    target = manifest.get("target") or {}
+    identity = (
+        str(target.get("hero") or "").casefold(),
+        str(target.get("skin_name_contains") or "").casefold(),
+    )
+    return manifest, identity
+
+
+def install_many(
+    runtime: Path,
+    packs: list[Path],
+    game: GameInstall,
+    spine_requests: list[dict] | None = None,
+    *,
+    pvp_player_only: bool = False,
+) -> dict:
+    if not game.complete:
+        raise RuntimeError(f"incomplete game installation: {game.game_dir}")
+    if not runtime.is_file():
+        raise RuntimeError(f"runtime DLL not built: {runtime}")
+    previous_record = existing_install_record() or {}
+    deployment_warnings: list[str] = []
+    compatibility_notes: list[str] = []
+    if spine_requests is None:
+        spine_requests = list(previous_record.get("spine_replacements") or [])
+    else:
+        spine_requests = list(spine_requests)
+    if not packs and not spine_requests:
+        raise RuntimeError("at least one skin pack or Spine replacement is required")
+    resolved_packs = [Path(pack).resolve() for pack in packs]
+    manifests: list[dict] = []
+    pack_ids: set[str] = set()
+    targets: set[tuple[str, str]] = set()
+    for pack in resolved_packs:
+        errors = validate_pack(pack)
+        if errors:
+            raise RuntimeError(
+                f"invalid pack {pack}: " + "; ".join(errors)
+            )
+        manifest, identity = _pack_identity(pack)
+        pack_id = str(manifest["id"]).casefold()
+        if pack_id in pack_ids:
+            raise RuntimeError(f"duplicate skin pack id: {manifest['id']}")
+        if identity in targets:
+            raise RuntimeError(
+                "duplicate enabled skin target: "
+                f"{manifest['target']['hero']} / "
+                f"{manifest['target']['skin_name_contains']}"
+            )
+        pack_ids.add(pack_id)
+        targets.add(identity)
+        manifests.append(manifest)
+
+    native_issues: list[str] = []
+    for pack in resolved_packs:
+        native_issues.extend(native_patch_plan_issues(pack, game))
+    native_issues.extend(spine_patch_plan_issues(spine_requests, game))
+    if native_issues:
+        compatibility_notes.extend(
+            "Compatibility probe: " + issue for issue in native_issues
+        )
+
+    suppressed_by_adapter: dict[str, set[str]] = {}
+    for request in spine_requests:
+        adapter_id = str(request.get("adapter_id") or "")
+        slots = {
+            str(slot)
+            for slot in request.get("suppress_visual_slots") or []
+            if str(slot)
+        }
+        if adapter_id and slots:
+            suppressed_by_adapter.setdefault(adapter_id, set()).update(slots)
+    excluded_slots_by_pack: dict[str, set[str]] = {}
+    for pack, manifest in zip(resolved_packs, manifests):
+        adapter_id = str((manifest.get("adapter") or {}).get("id") or "")
+        slots = suppressed_by_adapter.get(adapter_id)
+        if slots:
+            excluded_slots_by_pack[str(pack.resolve()).casefold()] = set(slots)
+
+    bepinex = ensure_bepinex(game.game_dir)
+
+    preserved_transaction: dict | None = None
+    if (manager_root() / "install-manifest.json").is_file():
+        try:
+            reconcile_catalog_reset_bundles(game)
+            retire_rebased_deployment(game, resolved_packs)
+        except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as error:
+            deployment_warnings.append(
+                "Pre-deployment recovery could not be completed; the existing "
+                "transaction will be preserved where necessary: " + str(error)
+            )
+        if (manager_root() / "install-manifest.json").is_file():
+            try:
+                uninstall()
+            except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as error:
+                preserved_transaction = existing_install_record() or previous_record
+                deployment_warnings.append(
+                    "Previous native transaction was kept because some game "
+                    "files changed independently. Runtime-safe replacements "
+                    "continue; preload slots keep their current images: "
+                    + str(error)
+                )
+
+    compatibility_path = runtime_compatibility_path()
+    if compatibility_path.exists():
+        compatibility_path.unlink()
+
+    plugin_dir = game.game_dir / "BepInEx" / "plugins" / "BazaarSkinManagerRuntime"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    plugin_dest = plugin_dir / runtime.name
+    shutil.copy2(runtime, plugin_dest)
+
+    pack_records: list[dict] = []
+    pack_destinations: list[Path] = []
+    try:
+        for pack, manifest in zip(resolved_packs, manifests):
+            pack_dest = mods_root() / manifest["id"]
+            atomic_copy_tree(pack, pack_dest)
+            pack_destinations.append(pack_dest)
+            pack_records.append(
+                {
+                    "path": str(pack_dest),
+                    "id": manifest["id"],
+                    "version": manifest["version"],
+                    "target": manifest.get("target"),
+                    "source_pack": manifest.get("source_pack"),
+                    "manifest_sha256": sha256_file(pack / "mod.json"),
+                }
+            )
+        if preserved_transaction is not None:
+            active_destinations = {
+                str(path.resolve()).casefold() for path in pack_destinations
+            }
+            for old_entry in preserved_transaction.get("packs") or []:
+                old_path = Path(str(old_entry.get("path") or ""))
+                if (
+                    old_path.is_dir()
+                    and str(old_path.resolve()).casefold()
+                    not in active_destinations
+                ):
+                    shutil.rmtree(old_path)
+        runtime_config = configure_runtime_mods_root(game)
+    except Exception:
+        if plugin_dest.is_file():
+            plugin_dest.unlink()
+        for pack_dest in pack_destinations:
+            if pack_dest.is_dir():
+                shutil.rmtree(pack_dest)
+        raise
+
+    applied_native_patches: list[dict] = []
+    applied_catalog_patch: dict | None = None
+    normalized_spine_requests: list[dict] = []
+    try:
+        if preserved_transaction is not None:
+            applied_native_patches = list(
+                preserved_transaction.get("native_patches") or []
+            )
+            applied_catalog_patch = preserved_transaction.get(
+                "native_catalog_patch"
+            )
+            normalized_spine_requests = list(
+                preserved_transaction.get("spine_replacements") or []
+            )
+        else:
+            with tempfile.TemporaryDirectory() as temp:
+                staging = Path(temp)
+                try:
+                    prepared = prepare_native_patches_many(
+                        resolved_packs,
+                        game,
+                        staging,
+                        excluded_slots_by_pack=excluded_slots_by_pack,
+                    )
+                except Exception as error:
+                    prepared = []
+                    deployment_warnings.append(
+                        "Native image slots kept their originals because the "
+                        "current game structure could not be patched: "
+                        + str(error)
+                    )
+                if spine_requests:
+                    visual_prepared = copy.deepcopy(prepared)
+                    try:
+                        prepared, normalized_spine_requests = (
+                            _spine_module().prepare_spine_native_patches(
+                                spine_requests,
+                                game,
+                                staging,
+                                prepared,
+                            )
+                        )
+                    except Exception as error:
+                        prepared = visual_prepared
+                        if excluded_slots_by_pack:
+                            try:
+                                prepared = prepare_native_patches_many(
+                                    resolved_packs,
+                                    game,
+                                    staging,
+                                )
+                            except Exception as fallback_error:
+                                deployment_warnings.append(
+                                    "Static visual fallback could not be "
+                                    "prepared; remaining compatible slots "
+                                    "continue: " + str(fallback_error)
+                                )
+                        normalized_spine_requests = []
+                        deployment_warnings.append(
+                            "Spine slots kept their current visuals; other "
+                            "skin features continue: " + str(error)
+                        )
+                try:
+                    prepared_catalog = prepare_native_catalog_patch(
+                        prepared,
+                        game,
+                        staging,
+                    )
+                except Exception as error:
+                    prepared = []
+                    prepared_catalog = None
+                    normalized_spine_requests = []
+                    deployment_warnings.append(
+                        "Prepared native slots were skipped because the "
+                        "Addressables catalog contract changed: " + str(error)
+                    )
+                applied_native_patches = apply_native_patches(prepared)
+                applied_catalog_patch = apply_native_catalog_patch(
+                    prepared_catalog
+                )
+
+        requested_spine_adapters = {
+            str(item.get("adapter_id") or "") for item in spine_requests
+        }
+        successful_spine_adapters = {
+            str(item.get("adapter_id") or "")
+            for item in normalized_spine_requests
+        }
+        for pack_dest, pack_record, manifest in zip(
+            pack_destinations, pack_records, manifests
+        ):
+            adapter_id = str((manifest.get("adapter") or {}).get("id") or "")
+            if adapter_id not in requested_spine_adapters:
+                continue
+            installed_manifest_path = pack_dest / "mod.json"
+            installed_manifest = json.loads(
+                installed_manifest_path.read_text(encoding="utf-8")
+            )
+            animation = installed_manifest.get("animation") or {}
+            animation["runtime_ready"] = adapter_id in successful_spine_adapters
+            animation["suppress_visual_slots"] = sorted(
+                suppressed_by_adapter.get(adapter_id, set())
+            )
+            installed_manifest["animation"] = animation
+            atomic_write_text(
+                installed_manifest_path,
+                serialized_json(installed_manifest),
+            )
+            pack_record["manifest_sha256"] = sha256_file(
+                installed_manifest_path
+            )
+
+        spine_trigger_record = sync_spine_trigger_plugin(
+            game,
+            normalized_spine_requests,
+            pvp_player_only=pvp_player_only,
+        )
+
+        compatibility = runtime_compatibility_payload(game)
+        compatibility_text = serialized_json(compatibility)
+        compatibility_sha256 = hashlib.sha256(
+            compatibility_text.encode("utf-8")
+        ).hexdigest()
+        runtime_release = runtime_release_info(runtime)
+        record = {
+            "schema_version": 4,
+            "manager": {
+                "version": MANAGER_VERSION,
+            },
+            "bepinex": {
+                "version": bepinex.get("version"),
+                "source": bepinex.get("source"),
+                "installed_by_manager": bool(bepinex.get("installed")),
+                "archive_sha256": bepinex.get("archive_sha256"),
+            },
+            "game": asdict(game),
+            "game_fingerprint": fingerprint(game),
+            "plugin": {
+                "path": str(plugin_dest),
+                "sha256": sha256_file(plugin_dest),
+            },
+            "spine_trigger": spine_trigger_record,
+            "runtime": {
+                "version": runtime_release["version"],
+                "path": str(plugin_dest),
+                "source_path": runtime_release["source_path"],
+                "sha256": runtime_release["sha256"],
+            },
+            "packs": pack_records,
+            # Compatibility alias for 1.0.x integrations. Multi-pack aware
+            # callers must use ``packs``.
+            "pack": pack_records[0] if pack_records else None,
+            "spine_replacements": normalized_spine_requests,
+            "runtime_compatibility": {
+                "path": str(compatibility_path),
+                "sha256": compatibility_sha256,
+            },
+            "runtime_config": {
+                "path": str(runtime_config),
+                "mods_root": str(mods_root().resolve()),
+            },
+            "native_patches": applied_native_patches,
+            "native_catalog_patch": applied_catalog_patch,
+            "deployment_warnings": deployment_warnings,
+            "compatibility_notes": compatibility_notes,
+        }
+    except Exception:
+        if applied_catalog_patch and preserved_transaction is None:
+            backup = Path(applied_catalog_patch["backup"])
+            target = Path(applied_catalog_patch["target"])
+            if backup.is_file():
+                atomic_copy_file(backup, target)
+        for item in reversed(
+            applied_native_patches if preserved_transaction is None else []
+        ):
+            backup = Path(item["backup"])
+            target = Path(item["target"])
+            if backup.is_file():
+                atomic_copy_file(backup, target)
+        if plugin_dest.is_file():
+            plugin_dest.unlink()
+        for pack_dest in pack_destinations:
+            if pack_dest.is_dir():
+                shutil.rmtree(pack_dest)
+        raise
+
+    record["game"]["game_dir"] = str(record["game"]["game_dir"])
+    record["game"]["manifest"] = (
+        str(record["game"]["manifest"]) if record["game"]["manifest"] else None
+    )
+    manager_root().mkdir(parents=True, exist_ok=True)
+    atomic_write_text(
+        manager_root() / "install-manifest.json",
+        serialized_json(record),
+    )
+    atomic_write_text(compatibility_path, compatibility_text)
+    return record
+
+
+def install(runtime: Path, pack: Path, game: GameInstall) -> dict:
+    """Backward-compatible single-pack entry point."""
+    return install_many(runtime, [pack], game)
+
+
+def plan_install(runtime: Path, pack: Path, game: GameInstall) -> dict:
+    issues: list[str] = []
+    if not game.complete:
+        missing = [
+            str(path)
+            for path in (
+                game.game_dir / "TheBazaar.exe",
+                game.game_dir / "TheBazaar_Data",
+            )
+            if not path.exists()
+        ]
+        issues.append("incomplete game installation; missing: " + ", ".join(missing))
+    if not runtime.is_file():
+        issues.append(f"runtime DLL not built: {runtime}")
+    pack_errors = validate_pack(pack)
+    issues.extend(f"invalid pack: {error}" for error in pack_errors)
+    if game.complete and not pack_errors:
+        issues.extend(native_patch_plan_issues(pack, game))
+    bepinex = bepinex_status(game.game_dir)
+    bootstrap_available = (
+        DEFAULT_BEPINEX_ARCHIVE.is_file()
+        and sha256_file(DEFAULT_BEPINEX_ARCHIVE).casefold()
+        == BEPINEX_ARCHIVE_SHA256
+    )
+    if not bepinex["ready"] and not bootstrap_available:
+        issues.append(
+            "BepInEx is missing and the verified Skin Manager bootstrap payload "
+            "is unavailable; reinstall Skin Manager"
+        )
+
+    manifest = None
+    manifest_path = pack / "mod.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    pack_id = (manifest or {}).get("id", "external.skin.pack")
+    return {
+        "ready": not issues,
+        "issues": issues,
+        "game": asdict(game),
+        "source_runtime": str(runtime),
+        "source_pack": str(pack),
+        "bepinex": {
+            **bepinex,
+            "bootstrap_available": bootstrap_available,
+            "action": "none" if bepinex["ready"] else "install_or_repair",
+        },
+        "compatibility_fingerprint": (
+            runtime_compatibility_payload(game)
+            if game.complete
+            else None
+        ),
+        "destinations": {
+            "plugin": str(
+                game.game_dir
+                / "BepInEx"
+                / "plugins"
+                / "BazaarSkinManagerRuntime"
+                / runtime.name
+            ),
+            "pack": str(mods_root() / pack_id),
+            "record": str(manager_root() / "install-manifest.json"),
+            "runtime_compatibility": str(runtime_compatibility_path()),
+            "native_patches": list(
+                dict.fromkeys(
+                    str(native_patch_target(game, item["deployment"]))
+                    for item in native_patch_specs(pack)
+                )
+            )
+            if game.complete and not pack_errors
+            else [],
+            "addressables_catalog": (
+                str(addressables_catalog_path(game))
+                if (
+                    game.complete
+                    and not pack_errors
+                    and native_patch_specs(pack)
+                )
+                else None
+            ),
+        },
+    }
+
+
+def plan_uninstall() -> dict:
+    record_path = manager_root() / "install-manifest.json"
+    if not record_path.is_file():
+        compatibility = runtime_compatibility_path()
+        return {
+            "installed": compatibility.is_file(),
+            "record": str(record_path),
+            "targets": [str(compatibility)] if compatibility.is_file() else [],
+        }
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    pack_entries = record.get("packs") or (
+        [record["pack"]] if record.get("pack") else []
+    )
+    targets = [
+        entry["path"]
+        for entry in (
+            record.get("plugin"),
+            record.get("runtime_compatibility"),
+        )
+        if entry and entry.get("path")
+    ]
+    targets.extend(
+        entry["path"] for entry in pack_entries if entry.get("path")
+    )
+    targets.extend(
+        item["target"]
+        for item in record.get("native_patches") or []
+        if item.get("target")
+    )
+    return {
+        "installed": True,
+        "record": str(record_path),
+        "targets": targets,
+    }
+
+
+def installation_diagnostics() -> dict:
+    record_path = manager_root() / "install-manifest.json"
+    if not record_path.is_file():
+        return {
+            "installed": False,
+            "healthy": False,
+            "reason": "manager install record not found",
+        }
+
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    game = recorded_install(record)
+    game_dir = game.game_dir
+    current = fingerprint(game)
+    previous = record.get("game_fingerprint") or {}
+    plugin = Path(record["plugin"]["path"])
+    pack_entries = record.get("packs") or (
+        [record["pack"]] if record.get("pack") else []
+    )
+    packs = [Path(entry["path"]) for entry in pack_entries]
+    plugin_hash_matches = (
+        plugin.is_file() and sha256_file(plugin) == record["plugin"].get("sha256")
+    )
+    previous_files = previous.get("files") or {}
+    current_files = current.get("files") or {}
+    update_detected = (
+        previous.get("build_id") != current.get("build_id")
+        or previous_files != current_files
+    )
+    compatibility_entry = record.get("runtime_compatibility") or {}
+    compatibility = Path(
+        compatibility_entry.get("path") or runtime_compatibility_path()
+    )
+    compatibility_hash_matches = (
+        compatibility.is_file()
+        and sha256_file(compatibility)
+        == compatibility_entry.get("sha256")
+    )
+    compatibility_errors: list[str] = []
+    if compatibility.is_file():
+        try:
+            compatibility_payload = json.loads(
+                compatibility.read_text(encoding="utf-8")
+            )
+            compatibility_errors = runtime_compatibility_errors(
+                compatibility_payload,
+                game,
+            )
+        except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
+            compatibility_errors = [
+                f"runtime compatibility record is malformed: {error}"
+            ]
+    else:
+        compatibility_errors = ["runtime compatibility record is missing"]
+    native_patches = record.get("native_patches") or []
+    native_targets_patched = all(
+        Path(item["target"]).is_file()
+        and sha256_file(Path(item["target"])) == item.get("patched_sha256")
+        for item in native_patches
+    )
+    native_backups_valid = all(
+        Path(item["backup"]).is_file()
+        and sha256_file(Path(item["backup"])) == item.get("original_sha256")
+        for item in native_patches
+    )
+    catalog_patch = record.get("native_catalog_patch")
+    catalog_target_patched = (
+        not catalog_patch
+        or (
+            Path(catalog_patch["target"]).is_file()
+            and sha256_file(Path(catalog_patch["target"]))
+            == catalog_patch.get("patched_sha256")
+        )
+    )
+    catalog_backup_valid = (
+        not catalog_patch
+        or (
+            Path(catalog_patch["backup"]).is_file()
+            and sha256_file(Path(catalog_patch["backup"]))
+            == catalog_patch.get("original_sha256")
+        )
+    )
+    spine_replacements = record.get("spine_replacements") or []
+    managed_payload_present = bool(pack_entries or spine_replacements)
+    checks = {
+        "game_complete": game.complete,
+        "bepinex_present": bepinex_status(game_dir)["ready"],
+        "plugin_present": plugin.is_file(),
+        "plugin_hash_matches": plugin_hash_matches,
+        "packs_present": managed_payload_present and all(
+            pack.is_dir() for pack in packs
+        ),
+        "packs_valid": managed_payload_present and all(
+            pack.is_dir() and not validate_pack(pack) for pack in packs
+        ),
+        "runtime_compatibility_present": compatibility.is_file(),
+        "runtime_compatibility_hash_matches": compatibility_hash_matches,
+        "runtime_compatibility_matches_current": not compatibility_errors,
+        "native_patch_targets_patched": native_targets_patched,
+        "native_patch_backups_valid": native_backups_valid,
+        "addressables_catalog_patched": catalog_target_patched,
+        "addressables_catalog_backup_valid": catalog_backup_valid,
+        "game_update_detected": update_detected,
+    }
+    # Keep the original single-pack diagnostic keys for callers from 1.0.x.
+    checks["pack_present"] = checks["packs_present"]
+    checks["pack_valid"] = checks["packs_valid"]
+    positive_checks = {
+        key: value
+        for key, value in checks.items()
+        if key != "game_update_detected"
+    }
+    deployment_warnings = list(record.get("deployment_warnings") or [])
+    healthy = (
+        all(positive_checks.values())
+        and not update_detected
+        and not deployment_warnings
+    )
+    operational = all(
+        checks[key]
+        for key in (
+            "game_complete",
+            "bepinex_present",
+            "plugin_present",
+            "packs_present",
+            "packs_valid",
+        )
+    )
+    update_required = (
+        update_detected
+        or not checks["runtime_compatibility_matches_current"]
+    )
+    return {
+        "installed": True,
+        "healthy": healthy,
+        "operational": operational,
+        "components": {
+            "manager": record.get("manager") or {"version": None},
+            "bepinex": {
+                **(record.get("bepinex") or {}),
+                **bepinex_status(game_dir),
+            },
+            "runtime": record.get("runtime") or {
+                "version": None,
+                "path": record["plugin"].get("path"),
+                "sha256": record["plugin"].get("sha256"),
+            },
+            "packs": [
+                {
+                    "id": entry.get("id"),
+                    "version": entry.get("version"),
+                    "target": entry.get("target"),
+                    "source_pack": entry.get("source_pack"),
+                    "manifest_sha256": entry.get("manifest_sha256"),
+                }
+                for entry in pack_entries
+            ],
+            "spine_replacements": spine_replacements,
+            "pack": {
+                "id": pack_entries[0].get("id") if pack_entries else None,
+                "version": (
+                    pack_entries[0].get("version") if pack_entries else None
+                ),
+                "manifest_sha256": (
+                    pack_entries[0].get("manifest_sha256")
+                    if pack_entries
+                    else None
+                ),
+            },
+        },
+        "state": (
+            "healthy"
+            if healthy
+            else "degraded"
+            if operational
+            else "update_required"
+            if update_required
+            else "repair_required"
+        ),
+        "update_required": update_required,
+        "checks": checks,
+        "compatibility_errors": compatibility_errors,
+        "deployment_warnings": deployment_warnings,
+        "compatibility_notes": list(record.get("compatibility_notes") or []),
+        "previous_fingerprint": previous,
+        "current_fingerprint": current,
+        "repair_command": (
+            "python tools/bazaar_skin_manager.py plan-install"
+            if update_required
+            else "python tools/bazaar_skin_manager.py install"
+            if not healthy
+            else None
+        ),
+        "action_required": (
+            "Game files differ from the last verified fingerprint. Runtime "
+            "and structurally compatible slots continue in best-effort mode; "
+            "re-deploy to refresh the compatibility evidence when convenient."
+            if update_required
+            else "Repair the owned runtime/pack files with install."
+            if not healthy
+            else None
+        ),
+    }
+
+
+def uninstall() -> list[str]:
+    record_path = manager_root() / "install-manifest.json"
+    if not record_path.is_file():
+        compatibility = runtime_compatibility_path()
+        if compatibility.is_file():
+            compatibility.unlink()
+            return [str(compatibility)]
+        return []
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    # Recover every file whose provenance is still exact. Independently
+    # changed files are preserved instead of turning cancellation into a hard
+    # stop; their verified backups are retained in a detached recovery report.
+    native_restore_issues: list[str] = []
+    native_records = []
+    catalog_patch = record.get("native_catalog_patch")
+    if catalog_patch:
+        native_records.append(("Addressables catalog", catalog_patch))
+    native_records.extend(
+        (f"native bundle {Path(item['target']).name}", item)
+        for item in reversed(record.get("native_patches") or [])
+    )
+    for label, item in native_records:
+        target = Path(item["target"])
+        backup = Path(item["backup"])
+        current_hash = sha256_file(target) if target.is_file() else None
+        original_hash = item.get("original_sha256")
+        patched_hash = item.get("patched_sha256")
+        backup_valid = (
+            backup.is_file() and sha256_file(backup) == original_hash
+        )
+        if current_hash == original_hash:
+            continue
+        if current_hash == patched_hash or current_hash is None:
+            if not backup_valid:
+                native_restore_issues.append(
+                    f"{label}: verified original backup is missing"
+                )
+            continue
+        native_restore_issues.append(
+            f"{label}: file changed outside Skin Manager"
+        )
+    removed: list[str] = []
+    retained_backups: list[str] = []
+    if catalog_patch:
+        target = Path(catalog_patch["target"])
+        backup = Path(catalog_patch["backup"])
+        current_hash = sha256_file(target) if target.is_file() else None
+        if (
+            backup.is_file()
+            and sha256_file(backup) == catalog_patch.get("original_sha256")
+            and (
+                current_hash is None
+                or current_hash == catalog_patch.get("patched_sha256")
+            )
+        ):
+            atomic_copy_file(backup, target)
+            removed.append(str(target))
+        if backup.is_file():
+            backup_valid = (
+                sha256_file(backup) == catalog_patch.get("original_sha256")
+            )
+            if current_hash == catalog_patch.get("original_sha256") or (
+                backup_valid
+                and current_hash in {None, catalog_patch.get("patched_sha256")}
+            ):
+                backup.unlink()
+                removed.append(str(backup))
+            else:
+                retained_backups.append(str(backup))
+    for item in reversed(record.get("native_patches") or []):
+        target = Path(item["target"])
+        backup = Path(item["backup"])
+        current_hash = sha256_file(target) if target.is_file() else None
+        if (
+            backup.is_file()
+            and sha256_file(backup) == item.get("original_sha256")
+            and (
+                current_hash is None
+                or current_hash == item.get("patched_sha256")
+            )
+        ):
+            atomic_copy_file(backup, target)
+            removed.append(str(target))
+        if backup.is_file():
+            backup_valid = sha256_file(backup) == item.get("original_sha256")
+            if current_hash == item.get("original_sha256") or (
+                backup_valid
+                and current_hash in {None, item.get("patched_sha256")}
+            ):
+                backup.unlink()
+                removed.append(str(backup))
+            else:
+                retained_backups.append(str(backup))
+    pack_entries = record.get("packs") or (
+        [record["pack"]] if record.get("pack") else []
+    )
+    spine_trigger = record.get("spine_trigger") or {}
+    trigger_cleanup_entries = [
+        {"path": spine_trigger.get("plugin")},
+        {"path": spine_trigger.get("config")},
+        {"path": spine_trigger.get("orig_dir")},
+    ]
+    for entry in (
+        [record.get("plugin"), record.get("runtime_compatibility")]
+        + trigger_cleanup_entries
+        + pack_entries
+    ):
+        if not entry or not entry.get("path"):
+            continue
+        path = Path(entry["path"])
+        if path.is_file():
+            path.unlink()
+            removed.append(str(path))
+        elif path.is_dir():
+            shutil.rmtree(path)
+            removed.append(str(path))
+    record_path.unlink()
+    compatibility = runtime_compatibility_path()
+    if compatibility.is_file() and str(compatibility) not in removed:
+        compatibility.unlink()
+        removed.append(str(compatibility))
+    warning_path = manager_root() / "last-uninstall-warnings.json"
+    if native_restore_issues:
+        atomic_write_text(
+            warning_path,
+            serialized_json(
+                {
+                    "schema_version": 1,
+                    "message": (
+                        "Cancellation completed in best-effort mode. Files "
+                        "changed outside Skin Manager were preserved."
+                    ),
+                    "warnings": native_restore_issues,
+                    "retained_backups": retained_backups,
+                }
+            ),
+        )
+        removed.append(str(warning_path))
+    elif warning_path.is_file():
+        warning_path.unlink()
+    return removed
+
+
+def choose_install(args: argparse.Namespace) -> GameInstall:
+    if args.game_dir:
+        return explicit_install(args.game_dir)
+    installs = detect_installs()
+    if not installs:
+        raise RuntimeError("Steam appmanifest_1617400.acf was not found")
+    complete = [item for item in installs if item.complete]
+    return complete[0] if complete else installs[0]
+
+
+def choose_pack(args: argparse.Namespace) -> Path:
+    if args.pack is None:
+        raise ValueError(
+            "--pack is required for validate-pack, plan-install, and install."
+        )
+    return args.pack.resolve()
+
+
+def preferred_game_install(game_dir: Path | None = None) -> GameInstall:
+    if game_dir is not None:
+        selected = explicit_install(game_dir)
+        if not selected.complete:
+            raise RuntimeError(f"Incomplete game installation: {selected.game_dir}")
+        return selected
+
+    record_path = manager_root() / "install-manifest.json"
+    if record_path.is_file():
+        try:
+            selected = recorded_install(
+                json.loads(record_path.read_text(encoding="utf-8"))
+            )
+            if selected.complete:
+                return selected
+        except (OSError, KeyError, ValueError, json.JSONDecodeError):
+            pass
+
+    complete = [item for item in detect_installs() if item.complete]
+    if not complete:
+        raise RuntimeError(
+            "No complete Steam installation of The Bazaar was detected."
+        )
+    return complete[0]
+
+
+def launch_game(game_dir: Path | None = None) -> dict:
+    """Start The Bazaar through Steam so Steam authentication is preserved."""
+    selected = preferred_game_install(game_dir)
+    recovered: list[str] = []
+    recovery_warning = None
+    try:
+        recovered = reconcile_catalog_reset_bundles(selected)
+    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as error:
+        # Launch availability wins: an unsuccessful repair attempt never
+        # prevents Steam from starting the game. Runtime hooks independently
+        # fall back to original assets when a route no longer matches.
+        recovery_warning = str(error)
+    steam = find_steam_executable()
+    if steam:
+        command = [str(steam), "-applaunch", APP_ID]
+        subprocess.Popen(command, cwd=str(steam.parent))
+        return {
+            "launched": True,
+            "method": "steam_executable",
+            "game_dir": str(selected.game_dir),
+            "command": command,
+            "recovered_native_targets": recovered,
+            "recovery_warning": recovery_warning,
+        }
+
+    if sys.platform != "win32" or not hasattr(os, "startfile"):
+        raise RuntimeError(
+            "Steam was not found. Start Steam once or select the game through Steam."
+        )
+    uri = f"steam://rungameid/{APP_ID}"
+    os.startfile(uri)
+    return {
+        "launched": True,
+        "method": "steam_protocol",
+        "game_dir": str(selected.game_dir),
+        "uri": uri,
+        "recovered_native_targets": recovered,
+        "recovery_warning": recovery_warning,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--game-dir", type=Path)
+    parser.add_argument("--runtime", type=Path, default=DEFAULT_RUNTIME)
+    parser.add_argument("--pack", type=Path)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("detect")
+    subparsers.add_parser("validate-pack")
+    subparsers.add_parser("status")
+    subparsers.add_parser("doctor")
+    subparsers.add_parser("fingerprint")
+    subparsers.add_parser("plan-install")
+    subparsers.add_parser("install")
+    subparsers.add_parser("plan-uninstall")
+    subparsers.add_parser("uninstall")
+    subparsers.add_parser("launch")
+    args = parser.parse_args()
+
+    try:
+        if args.command == "detect":
+            print(json.dumps([asdict(item) for item in detect_installs()], default=str, indent=2))
+        elif args.command == "validate-pack":
+            errors = validate_pack(choose_pack(args))
+            print(json.dumps({"valid": not errors, "errors": errors}, indent=2))
+            return 1 if errors else 0
+        elif args.command == "status":
+            record = manager_root() / "install-manifest.json"
+            payload = {
+                "installed": record.is_file(),
+                "record": (
+                    json.loads(record.read_text(encoding="utf-8"))
+                    if record.is_file()
+                    else None
+                ),
+                "detected": [asdict(item) for item in detect_installs()],
+            }
+            print(json.dumps(payload, default=str, indent=2))
+        elif args.command == "doctor":
+            print(json.dumps(installation_diagnostics(), default=str, indent=2))
+        elif args.command == "fingerprint":
+            print(json.dumps(fingerprint(choose_install(args)), indent=2))
+        elif args.command == "plan-install":
+            print(
+                json.dumps(
+                    plan_install(
+                        args.runtime.resolve(),
+                        choose_pack(args),
+                        choose_install(args),
+                    ),
+                    default=str,
+                    indent=2,
+                )
+            )
+        elif args.command == "install":
+            print(
+                json.dumps(
+                    install(args.runtime.resolve(), choose_pack(args), choose_install(args)),
+                    indent=2,
+                )
+            )
+        elif args.command == "plan-uninstall":
+            print(json.dumps(plan_uninstall(), indent=2))
+        elif args.command == "uninstall":
+            print(json.dumps({"removed": uninstall()}, indent=2))
+        elif args.command == "launch":
+            print(
+                json.dumps(
+                    launch_game(args.game_dir.resolve() if args.game_dir else None),
+                    indent=2,
+                )
+            )
+    except (OSError, RuntimeError, ValueError, json.JSONDecodeError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

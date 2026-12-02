@@ -1,0 +1,901 @@
+{
+  "schema_version": 1,
+  "id": "dooley-default",
+  "adapter_version": 14,
+  "supported_builds": [
+    "24001960",
+    "24570932",
+    "24720155",
+    "25135007"
+  ],
+  "target": {
+    "game": "the-bazaar",
+    "hero": "Dooley",
+    "skin": "Skin_DOO_01/A",
+    "skin_name_contains": "DOO_01a"
+  },
+  "visual_replacements": [
+    {
+      "slot": "portrait_gameplay",
+      "pixels_per_unit": 256,
+      "match_mode": "exact",
+      "match_names": [
+        "Skin_DOO_01a_Portrait"
+      ]
+    },
+    {
+      "slot": "portrait_background",
+      "direct_only": true,
+      "match_mode": "exact",
+      "match_names": []
+    },
+    {
+      "slot": "portrait_small",
+      "match_mode": "exact",
+      "match_names": [
+        "Skin_DOO_01a_Portrait"
+      ]
+    },
+    {
+      "slot": "store_image",
+      "match_names": [
+        "Skin_DOO_01a_StoreImage"
+      ],
+      "deployment": {
+        "mode": "preload_unity_texture2d",
+        "target": "TheBazaar_Data/StreamingAssets/aa/StandaloneWindows64/skin_doo_01_assets_all.bundle",
+        "asset_name": "Skin_DOO_01a_StoreImage",
+        "unity_version": "6000.3.11f1",
+        "target_size": [
+          2048,
+          2048
+        ],
+        "supported_original_sha256": [
+          "d6ed77d564f6918487e5a1863d79106e37ce93eede1fedf72875d0b64ed5a843",
+          "bbd784478e9c380cf98d81da8bb6d5c5baa3f6cda4727c26020ee694c35b1f85",
+          "19c6ee901de46046838658384881b6e354a37c2c25a2d29bbda6e951d113fadc"
+        ]
+      }
+    },
+    {
+      "slot": "marketplace_list",
+      "match_names": [
+        "Skin_DOO_01a_StoreImage"
+      ],
+      "deployment": {
+        "mode": "preload_unity_texture2d",
+        "target": "TheBazaar_Data/StreamingAssets/aa/StandaloneWindows64/skin_doo_01_assets_all.bundle",
+        "asset_name": "Skin_DOO_01a_StoreImage",
+        "unity_version": "6000.3.11f1",
+        "target_size": [
+          2048,
+          2048
+        ],
+        "supported_original_sha256": [
+          "d6ed77d564f6918487e5a1863d79106e37ce93eede1fedf72875d0b64ed5a843",
+          "bbd784478e9c380cf98d81da8bb6d5c5baa3f6cda4727c26020ee694c35b1f85",
+          "19c6ee901de46046838658384881b6e354a37c2c25a2d29bbda6e951d113fadc"
+        ]
+      }
+    },
+    {
+      "slot": "marketplace_details",
+      "match_names": [
+        "Skin_DOO_01a_StoreImage"
+      ],
+      "deployment": {
+        "mode": "preload_unity_texture2d",
+        "target": "TheBazaar_Data/StreamingAssets/aa/StandaloneWindows64/skin_doo_01_assets_all.bundle",
+        "asset_name": "Skin_DOO_01a_StoreImage",
+        "unity_version": "6000.3.11f1",
+        "target_size": [
+          2048,
+          2048
+        ],
+        "supported_original_sha256": [
+          "d6ed77d564f6918487e5a1863d79106e37ce93eede1fedf72875d0b64ed5a843",
+          "bbd784478e9c380cf98d81da8bb6d5c5baa3f6cda4727c26020ee694c35b1f85",
+          "19c6ee901de46046838658384881b6e354a37c2c25a2d29bbda6e951d113fadc"
+        ]
+      }
+    },
+    {
+      "slot": "collection_list",
+      "match_names": [
+        "Skin_DOO_01a_PreviewCollection_TUI"
+      ],
+      "deployment": {
+        "mode": "preload_unity_texture2d",
+        "target": "TheBazaar_Data/StreamingAssets/aa/StandaloneWindows64/skin_doo_01_assets_all.bundle",
+        "asset_name": "Skin_DOO_01a_PreviewCollection_TUI",
+        "unity_version": "6000.3.11f1",
+        "target_size": [
+          512,
+          512
+        ],
+        "supported_original_sha256": [
+          "d6ed77d564f6918487e5a1863d79106e37ce93eede1fedf72875d0b64ed5a843",
+          "bbd784478e9c380cf98d81da8bb6d5c5baa3f6cda4727c26020ee694c35b1f85",
+          "19c6ee901de46046838658384881b6e354a37c2c25a2d29bbda6e951d113fadc"
+        ]
+      }
+    },
+    {
+      "slot": "collection_details",
+      "direct_only": true,
+      "match_mode": "exact",
+      "match_names": [
+        "Skin_DOO_01a_Base_P",
+        "Skin_DOO_01a_P"
+      ]
+    },
+    {
+      "slot": "daily_weekly",
+      "match_names": [
+        "Skin_DOO_01a_PreviewCollection_TUI"
+      ],
+      "deployment": {
+        "mode": "preload_unity_texture2d",
+        "target": "TheBazaar_Data/StreamingAssets/aa/StandaloneWindows64/skin_doo_01_assets_all.bundle",
+        "asset_name": "Skin_DOO_01a_PreviewCollection_TUI",
+        "unity_version": "6000.3.11f1",
+        "target_size": [
+          512,
+          512
+        ],
+        "supported_original_sha256": [
+          "d6ed77d564f6918487e5a1863d79106e37ce93eede1fedf72875d0b64ed5a843",
+          "bbd784478e9c380cf98d81da8bb6d5c5baa3f6cda4727c26020ee694c35b1f85",
+          "19c6ee901de46046838658384881b6e354a37c2c25a2d29bbda6e951d113fadc"
+        ]
+      }
+    },
+    {
+      "slot": "hero_select",
+      "direct_only": true,
+      "match_mode": "exact",
+      "match_names": [],
+      "deployment": {
+        "mode": "preload_unity_texture2d",
+        "target": "TheBazaar_Data/StreamingAssets/aa/StandaloneWindows64/defaultlocalgroup_assets_assets_thebazaar_art_mainmenu_heroselect_hero_button_dooley.png.bundle",
+        "asset_name": "Dooley",
+        "unity_version": "6000.3.11f1",
+        "target_size": [
+          256,
+          256
+        ],
+        "supported_original_sha256": [
+          "0be504cabb2b01487dbeae8a24faf6c0c302e32f0cea6ea30dea5092d846b739",
+          "b213b483da36657d08a3b63cef667caea526bb1536c32a6959f94c77031462f5",
+          "749c1d6fe6b0843afc5fc3cc40a5aac720d5224c1da445e82f7da8a04d0bb5e6"
+        ]
+      }
+    },
+    {
+      "slot": "hero_icon_small",
+      "pixels_per_unit": 100,
+      "match_mode": "exact",
+      "match_names": [
+        "Icon_FlatRough_DOO_TUI"
+      ],
+      "deployment": {
+        "mode": "preload_unity_texture2d",
+        "target": "TheBazaar_Data/StreamingAssets/aa/StandaloneWindows64/defaultlocalgroup_assets_assets_thebazaar_art_ui_icons_heros_rough_icon_flatrough_doo_tui.png.bundle",
+        "asset_name": "Icon_FlatRough_DOO_TUI",
+        "unity_version": "6000.3.11f1",
+        "target_size": [
+          256,
+          256
+        ],
+        "supported_original_sha256": [
+          "543d0fb67fda5d258d45fd4ab978b6104db614541ebe581472f29c61178ef1e8",
+          "9df636dff9de708dc49c9f54304fe905118abca92fa4e90fffef9a7a554fc50a"
+        ],
+        "target_candidates": [
+          "TheBazaar_Data/StreamingAssets/aa/StandaloneWindows64/defaultlocalgroup_assets_icon_flatrough_doo_tui.bundle",
+          "TheBazaar_Data/StreamingAssets/aa/StandaloneWindows64/defaultlocalgroup_assets_assets_thebazaar_art_ui_icons_heros_rough_icon_flatrough_doo_tui.png.bundle"
+        ]
+      }
+    },
+    {
+      "slot": "standing_overlay",
+      "scale_multiplier": 1.5,
+      "direct_only": true,
+      "match_mode": "exact",
+      "match_names": [
+        "Skin_DOO_01a_Base_P",
+        "Skin_DOO_01a_UI_Base_P",
+        "Skin_DOO_01a_SE_P",
+        "Skin_DOO_01a_SkeletonData"
+      ]
+    }
+  ],
+  "audio_template_ref": "hero-standard-v1",
+  "authoring_recipe": {
+    "id": "deterministic-raster-v1",
+    "version": 2,
+    "inputs": {
+      "character": {
+        "required": true,
+        "accepted_extensions": [
+          ".png",
+          ".jpg",
+          ".jpeg",
+          ".webp"
+        ]
+      },
+      "background": {
+        "required": true,
+        "accepted_extensions": [
+          ".png",
+          ".jpg",
+          ".jpeg",
+          ".webp",
+          ".bmp"
+        ]
+      },
+      "small_icon": {
+        "required": true,
+        "accepted_extensions": [
+          ".png",
+          ".jpg",
+          ".jpeg",
+          ".webp"
+        ]
+      },
+      "small_icon_source": {
+        "optional": true,
+        "semantic": "optional authoring source used to derive the final small icon",
+        "accepted_extensions": [
+          ".png",
+          ".jpg",
+          ".jpeg",
+          ".webp",
+          ".bmp"
+        ]
+      },
+      "standing_prop": {
+        "optional": true,
+        "semantic": "transparent prop placed behind the central standing character",
+        "accepted_extensions": [
+          ".png",
+          ".webp"
+        ]
+      }
+    },
+    "foreground": {
+      "input": "character",
+      "remove_background": {
+        "method": "edge_connected",
+        "tolerance": 34,
+        "feather": 90
+      },
+      "transparent_lassos": {
+        "method": "authored-coordinate-lasso",
+        "coordinate_space": [
+          1182,
+          1330
+        ],
+        "polygons": [
+          [
+            [
+              1027,
+              641
+            ],
+            [
+              1052,
+              638
+            ],
+            [
+              1050,
+              653
+            ],
+            [
+              1041,
+              668
+            ],
+            [
+              1026,
+              673
+            ],
+            [
+              1014,
+              666
+            ]
+          ]
+        ]
+      },
+      "cast_shadow_lasso": {
+        "method": "authored-coordinate-lasso",
+        "coordinate_space": [
+          1182,
+          1330
+        ],
+        "polygons": [
+          [
+            [
+              895,
+              390
+            ],
+            [
+              940,
+              395
+            ],
+            [
+              940,
+              360
+            ],
+            [
+              950,
+              330
+            ],
+            [
+              975,
+              300
+            ],
+            [
+              1025,
+              290
+            ],
+            [
+              1025,
+              320
+            ],
+            [
+              1035,
+              310
+            ],
+            [
+              1045,
+              350
+            ],
+            [
+              1060,
+              375
+            ],
+            [
+              1050,
+              400
+            ],
+            [
+              1070,
+              410
+            ],
+            [
+              1055,
+              445
+            ],
+            [
+              1045,
+              480
+            ],
+            [
+              1028,
+              465
+            ],
+            [
+              1010,
+              470
+            ],
+            [
+              990,
+              458
+            ],
+            [
+              970,
+              448
+            ],
+            [
+              945,
+              435
+            ],
+            [
+              920,
+              428
+            ],
+            [
+              895,
+              415
+            ]
+          ],
+          [
+            [
+              1015,
+              430
+            ],
+            [
+              1050,
+              440
+            ],
+            [
+              1080,
+              475
+            ],
+            [
+              1100,
+              520
+            ],
+            [
+              1110,
+              570
+            ],
+            [
+              1110,
+              620
+            ],
+            [
+              1095,
+              670
+            ],
+            [
+              1070,
+              700
+            ],
+            [
+              1055,
+              705
+            ],
+            [
+              1050,
+              760
+            ],
+            [
+              1045,
+              850
+            ],
+            [
+              1038,
+              950
+            ],
+            [
+              1020,
+              1010
+            ],
+            [
+              1000,
+              1070
+            ],
+            [
+              980,
+              1130
+            ],
+            [
+              970,
+              1205
+            ],
+            [
+              930,
+              1210
+            ],
+            [
+              890,
+              1190
+            ],
+            [
+              850,
+              1150
+            ],
+            [
+              840,
+              1100
+            ],
+            [
+              870,
+              1085
+            ],
+            [
+              925,
+              1075
+            ],
+            [
+              955,
+              1055
+            ],
+            [
+              980,
+              1015
+            ],
+            [
+              1000,
+              960
+            ],
+            [
+              1013,
+              900
+            ],
+            [
+              1020,
+              840
+            ],
+            [
+              1025,
+              770
+            ],
+            [
+              1033,
+              710
+            ],
+            [
+              1045,
+              685
+            ],
+            [
+              1063,
+              675
+            ],
+            [
+              1077,
+              650
+            ],
+            [
+              1085,
+              615
+            ],
+            [
+              1085,
+              575
+            ],
+            [
+              1075,
+              535
+            ],
+            [
+              1060,
+              492
+            ],
+            [
+              1038,
+              465
+            ]
+          ]
+        ]
+      }
+    },
+    "outputs": {
+      "portrait_gameplay": {
+        "depends_on": [
+          "character"
+        ],
+        "layers": [
+          {
+            "input": "character",
+            "fit": "alpha_contain",
+            "clip_mask": {
+              "type": "open_top_inner_frame",
+              "reference_size": [
+                1024,
+                1024
+              ],
+              "inner_bounds": [
+                59,
+                0,
+                965,
+                942
+              ],
+              "bottom_corner_radius": 18
+            }
+          }
+        ],
+        "size": [
+          1024,
+          1024
+        ],
+        "fit": "alpha_contain",
+        "target_alpha_bounds": [
+          66,
+          49,
+          974,
+          938
+        ],
+        "anchor": [
+          0.5,
+          1.0
+        ],
+        "minimum_alpha_coverage": 0.1,
+        "maximum_alpha_coverage": 0.82,
+        "minimum_transparent_border": 0.5
+      },
+      "portrait_background": {
+        "depends_on": [
+          "background"
+        ],
+        "layers": [
+          {
+            "input": "background",
+            "fit": "cover"
+          }
+        ],
+        "size": [
+          1024,
+          1024
+        ],
+        "minimum_alpha_coverage": 0.99,
+        "maximum_alpha_coverage": 1.0,
+        "minimum_transparent_border": 0.0
+      },
+      "portrait_small": {
+        "alias_of": "collection_list",
+        "depends_on": [
+          "background",
+          "character"
+        ]
+      },
+      "store_image": {
+        "depends_on": [
+          "background",
+          "character"
+        ],
+        "layers": [
+          {
+            "input": "background",
+            "fit": "cover"
+          },
+          {
+            "input": "character_shadow",
+            "fit": "alpha_contain"
+          },
+          {
+            "input": "character",
+            "fit": "alpha_contain"
+          }
+        ],
+        "size": [
+          2048,
+          2048
+        ],
+        "fit": "alpha_contain",
+        "target_alpha_bounds": [
+          171,
+          344,
+          1804,
+          1914
+        ],
+        "anchor": [
+          0.5,
+          1.0
+        ],
+        "minimum_alpha_coverage": 0.99,
+        "maximum_alpha_coverage": 1.0,
+        "minimum_transparent_border": 0.0
+      },
+      "marketplace_list": {
+        "alias_of": "store_image",
+        "depends_on": [
+          "background",
+          "character"
+        ]
+      },
+      "marketplace_details": {
+        "alias_of": "store_image",
+        "depends_on": [
+          "background",
+          "character"
+        ]
+      },
+      "collection_list": {
+        "depends_on": [
+          "background",
+          "character"
+        ],
+        "layers": [
+          {
+            "input": "background",
+            "fit": "cover"
+          },
+          {
+            "input": "character_shadow",
+            "fit": "alpha_contain"
+          },
+          {
+            "input": "character",
+            "fit": "alpha_contain"
+          }
+        ],
+        "size": [
+          512,
+          512
+        ],
+        "fit": "alpha_contain",
+        "target_alpha_bounds": [
+          18,
+          12,
+          494,
+          500
+        ],
+        "anchor": [
+          0.5,
+          1.0
+        ],
+        "minimum_alpha_coverage": 0.99,
+        "maximum_alpha_coverage": 1.0,
+        "minimum_transparent_border": 0.0
+      },
+      "standing_overlay": {
+        "depends_on": [
+          "character",
+          "standing_prop"
+        ],
+        "layers": [
+          {
+            "input": "character",
+            "fit": "alpha_contain",
+            "when_input_present": {
+              "standing_prop": {
+                "target_alpha_bounds": [
+                  10,
+                  215,
+                  790,
+                  1391
+                ],
+                "anchor": [
+                  0.5,
+                  1.0
+                ]
+              }
+            }
+          },
+          {
+            "input": "standing_prop",
+            "optional": true,
+            "fit": "alpha_contain",
+            "flip_x": true,
+            "target_alpha_bounds": [
+              498,
+              374,
+              1041,
+              1395
+            ],
+            "anchor": [
+              0.0,
+              1.0
+            ]
+          }
+        ],
+        "size": [
+          1086,
+          1448
+        ],
+        "fit": "alpha_contain",
+        "target_alpha_bounds": [
+          12,
+          12,
+          1074,
+          1436
+        ],
+        "anchor": [
+          0.5,
+          1.0
+        ],
+        "minimum_alpha_coverage": 0.1,
+        "maximum_alpha_coverage": 0.98,
+        "minimum_transparent_border": 0.65
+      },
+      "collection_details": {
+        "depends_on": [
+          "background",
+          "character"
+        ],
+        "layers": [
+          {
+            "input": "background",
+            "fit": "cover"
+          },
+          {
+            "input": "character_shadow",
+            "fit": "alpha_contain"
+          },
+          {
+            "input": "character",
+            "fit": "alpha_contain"
+          }
+        ],
+        "size": [
+          1086,
+          1448
+        ],
+        "fit": "alpha_contain",
+        "target_alpha_bounds": [
+          65,
+          75,
+          1021,
+          1398
+        ],
+        "anchor": [
+          0.5,
+          1.0
+        ],
+        "minimum_alpha_coverage": 0.99,
+        "maximum_alpha_coverage": 1.0,
+        "minimum_transparent_border": 0.0
+      },
+      "hero_select": {
+        "renderer": "layered_badge",
+        "depends_on": [
+          "character",
+          "badge_template"
+        ],
+        "layers": [
+          {
+            "input": "badge_template.base",
+            "fit": "native"
+          },
+          {
+            "input": "character_shadow",
+            "fit": "alpha_contain"
+          },
+          {
+            "input": "badge_template.frame_upper",
+            "fit": "native"
+          },
+          {
+            "input": "character",
+            "fit": "alpha_contain"
+          },
+          {
+            "input": "badge_template.frame_lower",
+            "fit": "native",
+            "transparent_knockout": "badge_template.frame_lower_occlusion"
+          }
+        ],
+        "template": {
+          "directory": "badge-templates/hero-select-gold"
+        },
+        "character_crop": [
+          0.0,
+          0.0,
+          1.0,
+          1.0
+        ],
+        "target_alpha_bounds": [
+          80,
+          5,
+          432,
+          455
+        ],
+        "size": [
+          256,
+          256
+        ],
+        "minimum_alpha_coverage": 0.2,
+        "maximum_alpha_coverage": 0.9,
+        "minimum_transparent_border": 0.5
+      },
+      "daily_weekly": {
+        "alias_of": "collection_list",
+        "depends_on": [
+          "background",
+          "character"
+        ]
+      },
+      "hero_icon_small": {
+        "depends_on": [
+          "small_icon"
+        ],
+        "layers": [
+          {
+            "input": "small_icon",
+            "fit": "alpha_contain"
+          }
+        ],
+        "size": [
+          256,
+          256
+        ],
+        "fit": "alpha_contain",
+        "target_alpha_bounds": [
+          12,
+          12,
+          244,
+          244
+        ],
+        "anchor": [
+          0.5,
+          0.5
+        ],
+        "minimum_alpha_coverage": 0.08,
+        "maximum_alpha_coverage": 0.82,
+        "minimum_transparent_border": 0.65
+      }
+    }
+  }
+}

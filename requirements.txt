@@ -1,0 +1,6 @@
+Pillow>=11.0.0
+UnityPy==1.25.2
+PyInstaller>=6.11.0
+customtkinter>=5.2.2
+tkinterdnd2>=0.4.3
+archspec>=0.2.5

@@ -1,0 +1,1199 @@
+#!/usr/bin/env python3
+"""High-level service layer for BazaarSkinLite (custom hero retargeting, 1 skin per hero)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+_SPINE_PREVIEW_LOCK = threading.Lock()
+
+from adapter_registry import AdapterRecord, AdapterRegistry
+from bazaar_skin_manager import (
+    GameInstall,
+    bepinex_status,
+    detect_installs,
+    existing_install_record,
+    explicit_install,
+    installation_diagnostics,
+    preferred_game_install,
+    sha256_file,
+    uninstall,
+    validate_pack,
+)
+from mod_studio_core import (
+    StudioWorkspace,
+    _audio_template,
+    _retarget_audio_manifest_payload,
+    _safe_extract,
+    _single_pack_root,
+)
+from paths import (
+    adapters_dir,
+    data_root,
+    hero_catalog_path,
+    settings_path,
+    workspaces_root,
+)
+from voice_catalog import (
+    VOICE_SLOT_META_BY_ID,
+    VOICE_SLOT_ORDER,
+    VoiceItem,
+    VoiceSlotMeta,
+    count_pack_voices,
+    discover_pack_voices,
+    ensure_runtime_compatible_wav,
+)
+
+
+HERO_DISPLAY_NAMES = {
+    "vanessa": "Vanessa-瓦内莎（海盗）",
+    "dooley": "Dooley-杜利（机宝）",
+    "jules": "Jules-朱尔斯（厨师）",
+    "karnok": "Karnok-卡洛克（猎人）",
+    "mak": "Mak-马克",
+    "pygmalien": "Pygmalien-皮格马利翁（猪猪）",
+    "stelle": "Stelle-斯黛尔（黑妹）",
+    "hero8": "The Dragons（Rin&Jin）-双龙",
+}
+
+HERO_DISPLAY_ORDER = (
+    "vanessa",
+    "dooley",
+    "jules",
+    "karnok",
+    "mak",
+    "pygmalien",
+    "stelle",
+    "hero8",
+)
+
+THUMBNAIL_PRIORITY = (
+    "portrait_small",
+    "portrait_gameplay",
+    "standing_overlay",
+    "hero_select",
+    "store_image",
+    "collection_list",
+)
+
+
+@dataclass(frozen=True)
+class HeroOption:
+    adapter_id: str
+    hero: str
+    display_name: str
+    skin: str
+
+
+@dataclass(frozen=True)
+class PackInfo:
+    pack_id: str
+    name: str
+    version: str
+    source_hero: str
+    source_hero_display: str
+    source_skin: str
+    assigned_adapter_id: str | None
+    assigned_hero: str | None
+    assigned_hero_display: str | None
+    visual_slot_count: int
+    has_spine: bool
+    audio_route_count: int
+    thumbnail_path: Path | None
+    workspace_dir: Path
+    voice_file_count: int = 0
+    deployed: bool = False
+    deployed_hero_display: str | None = None
+
+    @property
+    def enabled(self) -> bool:
+        return self.assigned_adapter_id is not None
+
+
+@dataclass(frozen=True)
+class GameStatus:
+    found: bool
+    game_dir: Path | None
+    build_id: str | None
+    bepinex_ready: bool
+    bepinex_version: str | None
+    deployed: bool
+    deployed_pack_ids: tuple[str, ...] = ()
+    deployed_pack_names: tuple[str, ...] = ()
+    external_manager_conflict: bool = False
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class DeployResult:
+    deployed_packs: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    bepinex_installed_now: bool = False
+    bepinex_version: str | None = None
+
+
+def is_game_running() -> bool:
+    """Return True if TheBazaar.exe is currently running on Windows."""
+    if os.name != "nt":
+        return False
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq TheBazaar.exe", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        return "thebazaar.exe" in (proc.stdout or "").lower()
+    except OSError:
+        return False
+
+
+def _sanitize_folder_name(pack_id: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "_", pack_id.strip()).strip("._-")
+    return cleaned or "skin_pack"
+
+
+def _read_zip_manifest(archive: Path) -> dict:
+    try:
+        with zipfile.ZipFile(archive, "r") as zf:
+            manifests = [
+                name
+                for name in zf.namelist()
+                if Path(name.replace("\\", "/")).name.casefold() == "mod.json"
+            ]
+            if len(manifests) == 0:
+                raise ValueError(
+                    "压缩包内未找到 mod.json，请导入标准完整皮肤包 ZIP。"
+                )
+            if len(manifests) > 1:
+                raise ValueError("压缩包内包含多个 mod.json，无法识别。")
+            raw = zf.read(manifests[0]).decode("utf-8-sig")
+            payload = json.loads(raw)
+    except zipfile.BadZipFile as err:
+        raise ValueError("不是有效的 ZIP 压缩包。") from err
+    except (UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise ValueError(f"mod.json 解析失败：{err}") from err
+    if not isinstance(payload, dict):
+        raise ValueError("mod.json 根节点必须是 JSON 对象。")
+    return payload
+
+
+def _verify_extracted_pack_hashes(pack_root: Path) -> None:
+    """Verify asset-index.json integrity and path safety on an extracted pack."""
+    index_path = pack_root / "asset-index.json"
+    if not index_path.is_file():
+        return
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
+        raise ValueError(f"asset-index.json 解析失败：{err}") from err
+
+    root_resolved = pack_root.resolve()
+    for relative, expected in (index.get("files") or {}).items():
+        norm = str(relative).replace("\\", "/")
+        candidate = (pack_root / norm).resolve()
+        try:
+            candidate.relative_to(root_resolved)
+        except ValueError as err:
+            raise ValueError(f"皮肤包包含非法路径：{relative}") from err
+        if not candidate.is_file():
+            raise ValueError(f"皮肤包缺少索引声明的文件：{relative}")
+        expected_sha = str((expected or {}).get("sha256") or "").strip().lower()
+        if expected_sha and sha256_file(candidate).lower() != expected_sha:
+            raise ValueError(f"皮肤包文件校验和不一致：{relative}")
+
+
+class LiteSkinService:
+    """Manages isolated skin library, custom hero retargeting (8 defaults), deploy & restore."""
+
+    def __init__(self) -> None:
+        self._registry = AdapterRegistry.load(adapters_dir())
+        self._hero_display = self._load_hero_display_names()
+        self._settings: dict = {"game_dir": None, "enabled_packs": {}}
+        self.load_settings()
+
+    def _load_hero_display_names(self) -> dict[str, str]:
+        mapping: dict[str, str] = {}
+        catalog_file = hero_catalog_path()
+        if catalog_file.is_file():
+            try:
+                catalog = json.loads(catalog_file.read_text(encoding="utf-8"))
+                for hero in catalog.get("heroes") or []:
+                    hid = str(hero.get("id") or "").strip()
+                    dname = str(hero.get("display_name") or hid).strip()
+                    if hid:
+                        mapping[hid.casefold()] = dname
+            except (OSError, json.JSONDecodeError):
+                pass
+        mapping.update(HERO_DISPLAY_NAMES)
+        return mapping
+
+    def hero_display_name(self, hero_id: str) -> str:
+        return self._hero_display.get(hero_id.casefold(), hero_id)
+
+    def supported_adapters(self) -> tuple[AdapterRecord, ...]:
+        return self._registry.records
+
+    def hero_options(self) -> list[HeroOption]:
+        """Return the 8 selectable default-skin hero targets in stable display order."""
+        order_index = {h: idx for idx, h in enumerate(HERO_DISPLAY_ORDER)}
+        options = [
+            HeroOption(
+                adapter_id=rec.adapter_id,
+                hero=rec.hero,
+                display_name=self.hero_display_name(rec.hero),
+                skin=rec.skin,
+            )
+            for rec in self._registry.records
+        ]
+        options.sort(
+            key=lambda o: (
+                order_index.get(o.hero.casefold(), 99),
+                o.display_name.casefold(),
+            )
+        )
+        return options
+
+    def find_default_adapter_for_hero(self, hero: str) -> AdapterRecord | None:
+        hero_key = hero.strip().casefold()
+        if not hero_key:
+            return None
+        for rec in self._registry.records:
+            if rec.hero.casefold() == hero_key:
+                return rec
+            if self.hero_display_name(rec.hero).casefold() == hero_key:
+                return rec
+        return None
+
+    # ---- Settings --------------------------------------------------------
+
+    def load_settings(self) -> dict:
+        path = settings_path()
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    raw_enabled = dict(loaded.get("enabled_packs") or {})
+                    # Enforce uniqueness: valid adapter_id -> single pack_id, and one pack -> at most one adapter
+                    clean_enabled: dict[str, str] = {}
+                    seen_packs: set[str] = set()
+                    for adapter_id, pid in raw_enabled.items():
+                        pid_str = str(pid or "").strip()
+                        if (
+                            self._registry.find_by_id(str(adapter_id)) is not None
+                            and pid_str
+                            and pid_str not in seen_packs
+                        ):
+                            clean_enabled[str(adapter_id)] = pid_str
+                            seen_packs.add(pid_str)
+                    self._settings = {
+                        "game_dir": loaded.get("game_dir") or None,
+                        "enabled_packs": clean_enabled,
+                        "pvp_player_only": bool(loaded.get("pvp_player_only", False)),
+                    }
+                    return self._settings
+            except (OSError, json.JSONDecodeError):
+                pass
+        self._settings = {
+            "game_dir": None,
+            "enabled_packs": {},
+            "pvp_player_only": False,
+        }
+        return self._settings
+
+    def save_settings(self) -> None:
+        path = settings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(self._settings, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+    @property
+    def pvp_player_only(self) -> bool:
+        return bool(self._settings.get("pvp_player_only", False))
+
+    def set_pvp_player_only(self, enabled: bool) -> None:
+        self._settings["pvp_player_only"] = bool(enabled)
+        self.save_settings()
+
+    @property
+    def game_dir_override(self) -> Path | None:
+        raw = self._settings.get("game_dir")
+        if not raw:
+            return None
+        return Path(str(raw))
+
+    def set_game_dir(self, path: Path | None) -> GameStatus:
+        if path is None:
+            self._settings["game_dir"] = None
+            self.save_settings()
+            return self.get_game_status()
+        install = explicit_install(path)
+        if not install.complete:
+            raise ValueError(
+                f"所选目录不是完整的《The Bazaar》安装目录：{path}\n"
+                "请选择包含 TheBazaar.exe 与 TheBazaar_Data 的游戏根目录。"
+            )
+        self._settings["game_dir"] = str(install.game_dir)
+        self.save_settings()
+        return self.get_game_status()
+
+    # ---- Game & Deployment Status ----------------------------------------
+
+    def resolve_game(self) -> GameInstall | None:
+        override = self.game_dir_override
+        if override is not None:
+            candidate = explicit_install(override)
+            if candidate.complete:
+                return candidate
+        try:
+            return preferred_game_install(None)
+        except RuntimeError:
+            installs = [item for item in detect_installs() if item.complete]
+            return installs[0] if installs else None
+
+    def _deployed_pack_map(self) -> tuple[dict[str, str], list[str]]:
+        """Return (pack_id_lower -> deployed_hero_display, deployed_display_labels)."""
+        record = existing_install_record()
+        if not record:
+            return {}, []
+        deployed_by_id: dict[str, str] = {}
+        labels: list[str] = []
+        for entry in record.get("packs") or []:
+            src = entry.get("source_pack") or {}
+            src_id = str(src.get("id") or "").strip()
+            entry_id = str(entry.get("id") or "").strip()
+            target_hero = str((entry.get("target") or {}).get("hero") or "").strip()
+            hero_disp = self.hero_display_name(target_hero) if target_hero else ""
+            if src_id:
+                deployed_by_id[src_id.casefold()] = hero_disp
+            if entry_id:
+                deployed_by_id[entry_id.casefold()] = hero_disp
+            pack_name = str(src.get("name") or src_id or entry_id).strip()
+            if pack_name:
+                labels.append(f"{hero_disp}: {pack_name}" if hero_disp else pack_name)
+        return deployed_by_id, labels
+
+    def get_game_status(self) -> GameStatus:
+        game = self.resolve_game()
+        diagnostics = installation_diagnostics()
+        deployed = bool(diagnostics.get("installed"))
+        deployed_map, deployed_names = self._deployed_pack_map()
+
+        if game is None:
+            return GameStatus(
+                found=False,
+                game_dir=self.game_dir_override,
+                build_id=None,
+                bepinex_ready=False,
+                bepinex_version=None,
+                deployed=deployed,
+                deployed_pack_ids=tuple(sorted(deployed_map.keys())),
+                deployed_pack_names=tuple(deployed_names),
+                error="未自动检测到 Steam 版《The Bazaar》，请点击「更改目录」手动选择游戏文件夹。",
+            )
+
+        loader = bepinex_status(game.game_dir)
+        runtime_plugin = (
+            game.game_dir
+            / "BepInEx"
+            / "plugins"
+            / "BazaarSkinManagerRuntime"
+            / "BazaarSkinManager.Runtime.dll"
+        )
+        external_conflict = (not deployed) and runtime_plugin.is_file()
+
+        return GameStatus(
+            found=True,
+            game_dir=game.game_dir,
+            build_id=game.build_id,
+            bepinex_ready=bool(loader.get("ready")),
+            bepinex_version=loader.get("version") or loader.get("bootstrap_version"),
+            deployed=deployed,
+            deployed_pack_ids=tuple(sorted(deployed_map.keys())),
+            deployed_pack_names=tuple(deployed_names),
+            external_manager_conflict=external_conflict,
+        )
+
+    # ---- Pack Library & Assignment ---------------------------------------
+
+    def _assigned_adapter_for_pack(self, pack_id: str) -> AdapterRecord | None:
+        enabled_map = self._settings.get("enabled_packs") or {}
+        for adapter_id, pid in enabled_map.items():
+            if pid == pack_id:
+                return self._registry.find_by_id(adapter_id)
+        return None
+
+    def _build_pack_info(
+        self,
+        workspace: StudioWorkspace,
+        deployed_map: dict[str, str],
+    ) -> PackInfo | None:
+        state = workspace.state or {}
+        pack = state.get("pack") or {}
+        target = state.get("target") or {}
+        pack_id = str(pack.get("id") or "").strip()
+        if not pack_id:
+            return None
+
+        source_hero = str(target.get("hero") or "").strip() or "未知"
+        source_skin = str(target.get("skin") or "").strip() or ""
+
+        visual_slots = state.get("visual_slots") or {}
+        thumb: Path | None = None
+        for slot in THUMBNAIL_PRIORITY:
+            rel = visual_slots.get(slot)
+            if rel:
+                candidate = workspace.directory / str(rel)
+                if candidate.is_file():
+                    thumb = candidate
+                    break
+        if thumb is None:
+            for rel in visual_slots.values():
+                candidate = workspace.directory / str(rel)
+                if candidate.is_file():
+                    thumb = candidate
+                    break
+
+        anim = state.get("animation") or {}
+        has_spine = anim.get("mode") == "spine" and bool(anim.get("files"))
+
+        audio = workspace.audio_manifest() or {}
+        audio_count = sum(1 for r in (audio.get("routes") or []) if r.get("variants"))
+        voice_file_count = count_pack_voices(workspace.directory, audio)
+
+        assigned = self._assigned_adapter_for_pack(pack_id)
+        deployed_hero = deployed_map.get(pack_id.casefold())
+
+        return PackInfo(
+            pack_id=pack_id,
+            name=str(pack.get("name") or pack_id).strip(),
+            version=str(pack.get("version") or "1.0.0").strip(),
+            source_hero=source_hero,
+            source_hero_display=self.hero_display_name(source_hero),
+            source_skin=source_skin,
+            assigned_adapter_id=assigned.adapter_id if assigned else None,
+            assigned_hero=assigned.hero if assigned else None,
+            assigned_hero_display=(
+                self.hero_display_name(assigned.hero) if assigned else None
+            ),
+            visual_slot_count=len(visual_slots),
+            has_spine=has_spine,
+            audio_route_count=audio_count,
+            thumbnail_path=thumb,
+            workspace_dir=workspace.directory,
+            voice_file_count=voice_file_count,
+            deployed=deployed_hero is not None,
+            deployed_hero_display=deployed_hero or None,
+        )
+
+    def _load_workspaces(self) -> dict[str, StudioWorkspace]:
+        root = workspaces_root()
+        if not root.is_dir():
+            return {}
+        loaded: dict[str, StudioWorkspace] = {}
+        for child in sorted(root.iterdir()):
+            if not child.is_dir() or not (child / "studio.json").is_file():
+                continue
+            try:
+                ws = StudioWorkspace.load(child)
+                pack_id = str((ws.state.get("pack") or {}).get("id") or "").strip()
+                if pack_id:
+                    loaded[pack_id] = ws
+            except Exception:
+                continue
+        return loaded
+
+    def list_packs(self) -> list[PackInfo]:
+        deployed_map, _ = self._deployed_pack_map()
+        packs: list[PackInfo] = []
+        for ws in self._load_workspaces().values():
+            info = self._build_pack_info(ws, deployed_map)
+            if info is not None:
+                packs.append(info)
+        packs.sort(key=lambda p: (p.name.casefold(), p.pack_id.casefold()))
+        return packs
+
+    def _import_retargeted_tree(
+        self,
+        pack_root: Path,
+        destination: Path,
+        manifest: dict,
+        storage_adapter: AdapterRecord,
+    ) -> StudioWorkspace:
+        """Import a pack whose original target isn't one of our 8 default adapters."""
+        _verify_extracted_pack_hashes(pack_root)
+        if destination.exists():
+            shutil.rmtree(destination)
+        shutil.copytree(pack_root, destination)
+
+        state = StudioWorkspace._state_from_pack(destination)
+        orig_hero = str((manifest.get("target") or {}).get("hero") or "")
+        target_payload = dict(storage_adapter.payload.get("target") or {})
+        state["target"] = target_payload
+        ws = StudioWorkspace(destination, state)
+
+        # Retarget audio manifest if original hero differs from storage adapter
+        if orig_hero.casefold() != storage_adapter.hero.casefold():
+            audio = ws.audio_manifest()
+            if audio:
+                remapped = _retarget_audio_manifest_payload(audio, target_payload)
+                if remapped.get("routes"):
+                    ws.audio_manifest_path().write_text(
+                        json.dumps(remapped, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
+                else:
+                    ws.state["audio_manifest"] = None
+
+        ws.save()
+        ws.build_pack()
+        errors = validate_pack(ws.directory)
+        if errors:
+            raise ValueError("皮肤包校验失败：" + "; ".join(errors))
+        return ws
+
+    def import_zip(
+        self,
+        archive: Path,
+        *,
+        target_adapter_id: str | None = None,
+        auto_assign: bool = False,
+    ) -> tuple[PackInfo, str | None]:
+        """One-click import of a skin pack ZIP, optionally assigning to a chosen hero.
+
+        Returns ``(PackInfo, replaced_pack_name_or_None)``.
+        """
+        archive = Path(archive).resolve()
+        if not archive.is_file():
+            raise FileNotFoundError(f"找不到皮肤包文件：{archive}")
+
+        manifest = _read_zip_manifest(archive)
+        pack_id = str(manifest.get("id") or "").strip()
+        if not pack_id:
+            raise ValueError("皮肤包 mod.json 缺少 id 字段。")
+        name = str(manifest.get("name") or pack_id).strip()
+        version = str(manifest.get("version") or "1.0.0").strip()
+
+        # Pre-check animation files for unsupported binary-only .skel
+        anim = manifest.get("animation") or {}
+        if anim.get("mode") == "spine":
+            anim_files = [str(f).lower() for f in (anim.get("files") or [])]
+            has_json = any(f.endswith(".json") for f in anim_files)
+            has_skel = any(f.endswith(".skel") for f in anim_files)
+            if has_skel and not has_json:
+                raise ValueError(
+                    "皮肤包内的 Spine 动画仅包含二进制 .skel 文件，缺少 .json 骨骼文件，无法导入。"
+                )
+
+        # Determine requested target hero adapter
+        assigned_adapter: AdapterRecord | None = None
+        if target_adapter_id:
+            assigned_adapter = self._registry.find_by_id(target_adapter_id)
+            if assigned_adapter is None:
+                raise ValueError(f"不支持的目标角色适配器：{target_adapter_id}")
+        elif auto_assign:
+            orig_hero = str((manifest.get("target") or {}).get("hero") or "").strip()
+            assigned_adapter = self.find_default_adapter_for_hero(orig_hero)
+
+        # Determine adapter for workspace storage (exact match if supported, else chosen/fallback)
+        orig_target = manifest.get("target") or {}
+        exact_adapter = self._registry.find(
+            str(orig_target.get("hero") or ""),
+            str(orig_target.get("skin") or ""),
+        )
+        storage_adapter = exact_adapter or assigned_adapter or self._registry.default()
+
+        root = workspaces_root()
+        root.mkdir(parents=True, exist_ok=True)
+        folder_name = _sanitize_folder_name(pack_id)
+        final_dir = root / folder_name
+
+        if exact_adapter is not None:
+            # Strict standard validation & import
+            with tempfile.TemporaryDirectory() as tmp:
+                validator = StudioWorkspace.create(
+                    "import.validation",
+                    root=Path(tmp),
+                    hero=exact_adapter.hero,
+                    skin=exact_adapter.skin,
+                    skin_name_contains=exact_adapter.skin_name_contains,
+                )
+                validator.import_zip(archive)
+
+            ws = StudioWorkspace.create(
+                folder_name,
+                root=root,
+                name=name,
+                version=version,
+                hero=exact_adapter.hero,
+                skin=exact_adapter.skin,
+                skin_name_contains=exact_adapter.skin_name_contains,
+            )
+            ws.import_zip(archive)
+            ws.set_metadata(
+                pack_id=pack_id,
+                name=name,
+                version=version,
+                hero=exact_adapter.hero,
+                skin=exact_adapter.skin,
+                skin_name_contains=exact_adapter.skin_name_contains,
+            )
+        else:
+            # Community pack originally authored for a non-default skin or another target:
+            # verify archive safety & hashes, then normalize into workspace.
+            with tempfile.TemporaryDirectory() as tmp:
+                extracted = Path(tmp) / "extracted"
+                extracted.mkdir()
+                _safe_extract(archive, extracted)
+                pack_root = _single_pack_root(extracted)
+                if pack_root is None:
+                    raise ValueError("压缩包目录结构无效，请确认包含单个 mod.json。")
+                staged_dir = Path(tmp) / "validated_ws"
+                self._import_retargeted_tree(
+                    pack_root, staged_dir, manifest, storage_adapter
+                )
+                if final_dir.exists():
+                    shutil.rmtree(final_dir)
+                shutil.copytree(staged_dir, final_dir)
+            ws = StudioWorkspace.load(final_dir)
+
+        replaced_name: str | None = None
+        if assigned_adapter is not None:
+            replaced_name = self.assign_pack(
+                pack_id, assigned_adapter.adapter_id, allow_replace=True
+            )
+
+        deployed_map, _ = self._deployed_pack_map()
+        info = self._build_pack_info(ws, deployed_map)
+        if info is None:
+            raise RuntimeError("导入后无法读取皮肤包信息。")
+        return info, replaced_name
+
+    def assign_pack(
+        self,
+        pack_id: str,
+        adapter_id: str | None,
+        *,
+        allow_replace: bool = False,
+    ) -> str | None:
+        """Assign a skin pack to a hero's initial skin (or None to unassign).
+
+        Enforces strictly ONE mod skin per hero. When ``allow_replace`` is False
+        (default for UI selection), assigning a hero already occupied by another
+        skin raises ``ValueError("一名角色只能安装一个皮肤")`` without modifying
+        any existing assignment.
+        """
+        workspaces = self._load_workspaces()
+        if pack_id not in workspaces:
+            raise ValueError(f"皮肤包不存在：{pack_id}")
+
+        enabled_map = self._settings.setdefault("enabled_packs", {})
+
+        replaced_name: str | None = None
+        if adapter_id is not None:
+            if self._registry.find_by_id(adapter_id) is None:
+                raise ValueError(f"不支持的目标角色：{adapter_id}")
+            prev_pid = enabled_map.get(adapter_id)
+            if prev_pid and prev_pid != pack_id and prev_pid in workspaces:
+                if not allow_replace:
+                    raise ValueError("一名角色只能安装一个皮肤")
+                prev_ws = workspaces.get(prev_pid)
+                replaced_name = (
+                    str((prev_ws.state.get("pack") or {}).get("name") or prev_pid)
+                    if prev_ws is not None
+                    else prev_pid
+                )
+
+        # Remove any existing assignment for this pack_id (a pack maps to at most one hero)
+        for existing_adapter, existing_pid in list(enabled_map.items()):
+            if existing_pid == pack_id:
+                del enabled_map[existing_adapter]
+
+        if adapter_id is not None:
+            enabled_map[adapter_id] = pack_id
+
+        self.save_settings()
+        return replaced_name
+
+    def delete_pack(self, pack_id: str) -> None:
+        workspaces = self._load_workspaces()
+        ws = workspaces.get(pack_id)
+        if ws is not None and ws.directory.is_dir():
+            shutil.rmtree(ws.directory)
+        enabled_map = self._settings.get("enabled_packs") or {}
+        for adapter_id, pid in list(enabled_map.items()):
+            if pid == pack_id:
+                del enabled_map[adapter_id]
+        self.save_settings()
+
+    # ---- Position & Scale Adjustments ------------------------------------
+
+    def get_skin_placement(self, pack_id: str) -> dict:
+        """Read current position/scale settings and available editable surfaces for a pack."""
+        ws = self._load_workspaces().get(pack_id)
+        if ws is None:
+            raise ValueError(f"皮肤包不存在：{pack_id}")
+
+        anim = ws.state.get("animation") or {}
+        has_spine = anim.get("mode") == "spine" and bool(anim.get("files"))
+        raw_placement = dict(anim.get("placement") or {})
+        raw_default = dict(anim.get("default_placement") or raw_placement)
+
+        def _norm_spine(rec: dict) -> dict:
+            return {
+                "animation": str(rec.get("animation") or "idle").strip() or "idle",
+                "pvp_animation": str(rec.get("pvp_animation") or "").strip(),
+                "root_x_offset": float(rec.get("root_x_offset", 0.0)),
+                "root_y_offset": float(rec.get("root_y_offset", 300.0)),
+                "scale_multiplier": float(rec.get("scale_multiplier", 1.0)),
+            }
+
+        transforms = ws.state.get("lite_transforms") or {}
+        p_cfg = transforms.get("portrait_gameplay") or {}
+        s_cfg = transforms.get("standing_overlay") or {}
+
+        portrait_path = ws.visual_path("portrait_gameplay")
+        standing_path = ws.visual_path("standing_overlay")
+
+        return {
+            "pack_id": pack_id,
+            "has_spine": has_spine,
+            "spine": _norm_spine(raw_placement),
+            "spine_default": _norm_spine(raw_default),
+            "has_portrait": portrait_path is not None,
+            "portrait_path": portrait_path,
+            "portrait": {
+                "offset_x": float(p_cfg.get("offset_x", 0.0)),
+                "offset_y": float(p_cfg.get("offset_y", 0.0)),
+                "scale": float(p_cfg.get("scale", 1.0)),
+            },
+            "has_standing": standing_path is not None,
+            "standing_path": standing_path,
+            "standing": {
+                "offset_x": float(s_cfg.get("offset_x", 0.0)),
+                "offset_y": float(s_cfg.get("offset_y", 0.0)),
+                "scale": float(s_cfg.get("scale", 1.0)),
+            },
+        }
+
+    def save_skin_placement(
+        self,
+        pack_id: str,
+        *,
+        spine: dict | None = None,
+        portrait: dict | None = None,
+        standing: dict | None = None,
+    ) -> dict:
+        """Persist position/scale adjustments non-destructively into the pack workspace."""
+        ws = self._load_workspaces().get(pack_id)
+        if ws is None:
+            raise ValueError(f"皮肤包不存在：{pack_id}")
+
+        if spine is not None:
+            anim = dict(ws.state.get("animation") or {})
+            if anim.get("mode") == "spine" and anim.get("files"):
+                if "default_placement" not in anim:
+                    anim["default_placement"] = dict(anim.get("placement") or {})
+                scale = float(spine.get("scale_multiplier", 1.0))
+                if not (0.1 <= scale <= 4.0):
+                    raise ValueError("Spine 缩放比例必须在 0.1 到 4.0 之间。")
+                rx = max(-500.0, min(500.0, float(spine.get("root_x_offset", 0.0))))
+                ry = max(-500.0, min(500.0, float(spine.get("root_y_offset", 300.0))))
+                anim_name = str(spine.get("animation") or "idle").strip() or "idle"
+                pvp_anim_name = str(spine.get("pvp_animation") or "").strip()
+                existing_placement = dict(anim.get("placement") or {})
+                existing_placement.update(
+                    {
+                        "animation": anim_name,
+                        "pvp_animation": pvp_anim_name,
+                        "root_x_offset": round(rx, 1),
+                        "root_y_offset": round(ry, 1),
+                        "scale_multiplier": round(scale, 3),
+                    }
+                )
+                anim["placement"] = existing_placement
+                ws.state["animation"] = anim
+
+        transforms = dict(ws.state.get("lite_transforms") or {})
+        if portrait is not None:
+            p_scale = float(portrait.get("scale", 1.0))
+            if not (0.2 <= p_scale <= 3.5):
+                raise ValueError("头像缩放比例必须在 0.2 到 3.5 之间。")
+            transforms["portrait_gameplay"] = {
+                "offset_x": round(max(-600.0, min(600.0, float(portrait.get("offset_x", 0.0)))), 1),
+                "offset_y": round(max(-600.0, min(600.0, float(portrait.get("offset_y", 0.0)))), 1),
+                "scale": round(p_scale, 3),
+            }
+        if standing is not None:
+            s_scale = float(standing.get("scale", 1.0))
+            if not (0.2 <= s_scale <= 3.5):
+                raise ValueError("立绘缩放比例必须在 0.2 到 3.5 之间。")
+            transforms["standing_overlay"] = {
+                "offset_x": round(max(-600.0, min(600.0, float(standing.get("offset_x", 0.0)))), 1),
+                "offset_y": round(max(-600.0, min(600.0, float(standing.get("offset_y", 0.0)))), 1),
+                "scale": round(s_scale, 3),
+            }
+        ws.state["lite_transforms"] = transforms
+        ws.save()
+        return self.get_skin_placement(pack_id)
+
+    def prepare_spine_preview(
+        self,
+        pack_id: str,
+        *,
+        render_static_pose: bool = True,
+    ) -> dict:
+        """Load Spine runtime, preloaded atlas images, and real-game scale metrics."""
+        from PIL import Image
+        from spine_manager_core import import_spine_package, targets as spine_targets
+        from spine_runtime import SpineSkeletonRuntime
+        from spine_static_preview import (
+            calculate_preview_metrics,
+            default_preview_animation,
+            fallback_preview_metrics,
+            render_setup_pose,
+        )
+
+        ws = self._load_workspaces().get(pack_id)
+        if ws is None:
+            raise ValueError(f"皮肤包不存在：{pack_id}")
+        anim = ws.state.get("animation") or {}
+        if anim.get("mode") != "spine" or not anim.get("files"):
+            raise ValueError("该皮肤包不包含动态 Spine 资产。")
+
+        package = None
+        with _SPINE_PREVIEW_LOCK:
+            package = import_spine_package(
+                ws.directory / "animation",
+                workspace=ws.directory / "animation-preview",
+            )
+        runtime = SpineSkeletonRuntime(
+            package.json_path,
+            package.atlas_path,
+            fallback_texture=package.texture_path,
+        )
+        page_images: list[Image.Image] = []
+        for page in runtime.pages:
+            if page.path.is_file():
+                with Image.open(page.path) as loaded:
+                    page_images.append(loaded.convert("RGBA"))
+
+        pose = render_setup_pose(package) if render_static_pose else None
+
+        assigned = self._assigned_adapter_for_pack(pack_id)
+        if assigned is None:
+            orig_hero = str((ws.state.get("target") or {}).get("hero") or "")
+            assigned = self.find_default_adapter_for_hero(orig_hero) or self._registry.default()
+
+        spine_target = next(
+            (t for t in spine_targets() if t.adapter_id == assigned.adapter_id),
+            None,
+        )
+        game = self.resolve_game()
+        used_game_metrics = False
+        if game is not None and spine_target is not None:
+            try:
+                metrics = calculate_preview_metrics(game, package, spine_target)
+                used_game_metrics = True
+            except Exception:
+                metrics = fallback_preview_metrics(package)
+        else:
+            metrics = fallback_preview_metrics(package)
+
+        return {
+            "package": package,
+            "runtime": runtime,
+            "page_images": page_images,
+            "pose": pose,
+            "metrics": metrics,
+            "animations": list(package.animations),
+            "default_animation": default_preview_animation(list(package.animations)),
+            "target_hero_display": self.hero_display_name(assigned.hero),
+            "used_game_metrics": used_game_metrics,
+        }
+
+    # ---- Voice Library & Slot Assignments --------------------------------
+
+    @staticmethod
+    def _extract_slot_assignments(audio_manifest: dict | None) -> dict[str, list[str]]:
+        mapping: dict[str, list[str]] = {}
+        if not isinstance(audio_manifest, dict):
+            return mapping
+        for route in audio_manifest.get("routes") or []:
+            slot = str(route.get("logical_slot") or "").strip()
+            if not slot:
+                continue
+            files: list[str] = []
+            for variant in route.get("variants") or []:
+                rel = str(
+                    variant.get("source_file") or variant.get("file") or ""
+                ).replace("\\", "/").lstrip("./")
+                if rel and rel not in files:
+                    files.append(rel)
+            if files:
+                mapping[slot] = files
+        return mapping
+
+    def get_skin_voices(self, pack_id: str) -> dict:
+        """Return all voice files in the pack plus current & default game voice slot bindings."""
+        ws = self._load_workspaces().get(pack_id)
+        if ws is None:
+            raise ValueError(f"皮肤包不存在：{pack_id}")
+
+        audio = ws.audio_manifest()
+        voices: list[VoiceItem] = discover_pack_voices(ws.directory, audio)
+        available_set = {v.file for v in voices}
+
+        current_map = self._extract_slot_assignments(audio)
+        raw_default = ws.state.get("default_audio_routes")
+        if isinstance(raw_default, dict):
+            default_map = {
+                str(k): [str(f) for f in (v or []) if str(f) in available_set]
+                for k, v in raw_default.items()
+            }
+        else:
+            default_map = {k: list(v) for k, v in current_map.items()}
+
+        # Build ordered slot list from catalog template + any extra slots in manifest
+        slot_metas: list[VoiceSlotMeta] = list(VOICE_SLOT_ORDER)
+        known_ids = {m.logical_slot for m in slot_metas}
+        for slot_id in sorted(set(current_map.keys()) | set(default_map.keys())):
+            if slot_id not in known_ids:
+                slot_metas.append(VoiceSlotMeta(slot_id, slot_id, slot_id, "其他"))
+
+        slots = [
+            {
+                "logical_slot": meta.logical_slot,
+                "display_name": meta.display_name,
+                "description": meta.description,
+                "group": meta.group,
+                "assigned_files": [
+                    f for f in current_map.get(meta.logical_slot, []) if f in available_set
+                ],
+                "default_files": [
+                    f for f in default_map.get(meta.logical_slot, []) if f in available_set
+                ],
+            }
+            for meta in slot_metas
+        ]
+
+        return {
+            "pack_id": pack_id,
+            "voices": voices,
+            "slots": slots,
+        }
+
+    def save_skin_voices(
+        self,
+        pack_id: str,
+        slot_assignments: dict[str, list[str]],
+    ) -> dict:
+        """Persist custom per-slot voice assignments non-destructively into the pack workspace."""
+        ws = self._load_workspaces().get(pack_id)
+        if ws is None:
+            raise ValueError(f"皮肤包不存在：{pack_id}")
+
+        existing_audio = ws.audio_manifest()
+        if "default_audio_routes" not in ws.state:
+            ws.state["default_audio_routes"] = self._extract_slot_assignments(existing_audio)
+
+        template = _audio_template(ws.state["target"])
+        template_by_slot = {
+            str(r.get("logical_slot") or ""): r
+            for r in (template.get("routes") or [])
+            if r.get("logical_slot")
+        }
+        # Preserve any non-standard slot route metadata from existing manifest
+        existing_by_slot = {
+            str(r.get("logical_slot") or ""): r
+            for r in ((existing_audio or {}).get("routes") or [])
+            if r.get("logical_slot")
+        }
+
+        new_routes: list[dict] = []
+        ordered_slot_ids = [
+            str(r["logical_slot"]) for r in (template.get("routes") or []) if r.get("logical_slot")
+        ]
+        for extra_slot in slot_assignments.keys():
+            if extra_slot not in template_by_slot and extra_slot in existing_by_slot:
+                ordered_slot_ids.append(extra_slot)
+
+        for slot_id in ordered_slot_ids:
+            chosen = slot_assignments.get(slot_id) or []
+            if not chosen:
+                continue
+            route_proto = template_by_slot.get(slot_id) or existing_by_slot.get(slot_id)
+            if route_proto is None:
+                continue
+
+            variants: list[dict] = []
+            seen_rel: set[str] = set()
+            for raw_rel in chosen:
+                rel = str(raw_rel or "").replace("\\", "/").lstrip("./")
+                if not rel or rel.casefold() in seen_rel:
+                    continue
+                src_path = (ws.directory / rel).resolve()
+                try:
+                    src_path.relative_to(ws.directory)
+                except ValueError as err:
+                    raise ValueError(f"语音文件路径越界：{rel}") from err
+                if not src_path.is_file():
+                    raise FileNotFoundError(f"找不到语音文件：{rel}")
+                seen_rel.add(rel.casefold())
+
+                runtime_wav = ensure_runtime_compatible_wav(src_path, ws.directory)
+                runtime_rel = runtime_wav.relative_to(ws.directory).as_posix()
+                variant: dict = {
+                    "file": runtime_rel,
+                    "sha256": sha256_file(runtime_wav),
+                    "weight": 1,
+                    "sample_name": src_path.stem,
+                }
+                if runtime_rel != rel:
+                    variant["source_file"] = rel
+                variants.append(variant)
+
+            if variants:
+                new_routes.append(
+                    {
+                        "logical_slot": slot_id,
+                        "category": route_proto["category"],
+                        "event_guid": route_proto["event_guid"],
+                        "event_path": route_proto["event_path"],
+                        "selectors": list(route_proto.get("selectors") or []),
+                        "variants": variants,
+                    }
+                )
+
+        new_manifest: dict = {
+            "schema_version": 1,
+            "enabled": True,
+            "target": dict(template["target"]),
+            "fallback": "original",
+            "audio_format": dict(template["audio_format"]),
+            "playback": dict(
+                (existing_audio or {}).get("playback")
+                or template.get("playback")
+                or {"gain": 0.8, "single_dialogue_channel": True}
+            ),
+            "routes": new_routes,
+        }
+        # Preserve optional embedded voice_library / catalog metadata from original manifest
+        if isinstance(existing_audio, dict):
+            for extra_key in ("voice_library", "library", "catalog", "source_package"):
+                if extra_key in existing_audio:
+                    new_manifest[extra_key] = existing_audio[extra_key]
+
+        manifest_path = ws.directory / "audio-manifest.json"
+        manifest_path.write_text(
+            json.dumps(new_manifest, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        ws.state["audio_manifest"] = "audio-manifest.json"
+        ws.save()
+        ws.build_pack()
+        return self.get_skin_voices(pack_id)
+
+    # ---- Deploy & Restore ------------------------------------------------
+
+    def deploy_packs(self, pack_ids: list[str]) -> DeployResult:
+        """Install a specific subset (1 or multiple) of assigned packs in one transaction."""
+        if is_game_running():
+            raise RuntimeError("检测到《The Bazaar》正在运行，请先完全关闭游戏后再安装。")
+
+        game = self.resolve_game()
+        if game is None or not game.complete:
+            raise RuntimeError("未定位到有效的《The Bazaar》游戏目录，请先选择游戏文件夹。")
+
+        requested = [str(pid).strip() for pid in pack_ids if str(pid).strip()]
+        if not requested:
+            raise RuntimeError("请先勾选要安装的皮肤。")
+
+        workspaces = self._load_workspaces()
+        enabled_map = self._settings.get("enabled_packs") or {}
+        pack_to_adapter = {
+            str(pid): str(adapter_id)
+            for adapter_id, pid in enabled_map.items()
+            if pid and adapter_id
+        }
+
+        assignments: list[tuple[StudioWorkspace, dict]] = []
+        seen_adapters: set[str] = set()
+        seen_packs: set[str] = set()
+
+        for pack_id in requested:
+            if pack_id in seen_packs:
+                continue
+            seen_packs.add(pack_id)
+            ws = workspaces.get(pack_id)
+            if ws is None:
+                raise RuntimeError(f"找不到皮肤包：{pack_id}")
+            pack_name = str((ws.state.get("pack") or {}).get("name") or pack_id)
+            adapter_id = pack_to_adapter.get(pack_id)
+            if not adapter_id:
+                raise RuntimeError(f"皮肤「{pack_name}」尚未选择替换角色，请先在列表中指定角色。")
+            adapter = self._registry.find_by_id(adapter_id)
+            if adapter is None:
+                raise RuntimeError(f"不支持的目标角色适配器：{adapter_id}")
+            if adapter_id in seen_adapters:
+                raise RuntimeError(
+                    f"同一角色「{self.hero_display_name(adapter.hero)}」仅允许同时安装 1 套皮肤。"
+                )
+            seen_adapters.add(adapter_id)
+            target_payload = dict(adapter.payload.get("target") or {})
+            assignments.append((ws, target_payload))
+
+        if not assignments:
+            raise RuntimeError("请先勾选要安装且已指定替换角色的皮肤。")
+
+        result = StudioWorkspace.deploy_assignments(
+            assignments,
+            game_dir=game.game_dir,
+            pvp_player_only=self.pvp_player_only,
+        )
+        bep = result.get("bepinex") or {}
+        deployed_names = []
+        for p in result.get("packs") or []:
+            src = p.get("source_pack") or {}
+            hero = str((p.get("target") or {}).get("hero") or "")
+            hero_disp = self.hero_display_name(hero) if hero else ""
+            pname = str(src.get("name") or p.get("id") or "")
+            deployed_names.append(f"{hero_disp} ← {pname}" if hero_disp else pname)
+        return DeployResult(
+            deployed_packs=deployed_names,
+            warnings=list(result.get("deployment_warnings") or []),
+            bepinex_installed_now=bool(bep.get("installed_by_manager")),
+            bepinex_version=bep.get("version"),
+        )
+
+    def deploy_enabled(self) -> DeployResult:
+        enabled_map = self._settings.get("enabled_packs") or {}
+        pack_ids = [str(pid) for pid in enabled_map.values() if pid]
+        if not pack_ids:
+            raise RuntimeError("当前没有为任何角色分配皮肤，请先导入皮肤并选择要替换的角色。")
+        return self.deploy_packs(pack_ids)
+
+    def undeploy_all(self) -> list[str]:
+        if is_game_running():
+            raise RuntimeError("检测到《The Bazaar》正在运行，请先完全关闭游戏后再还原。")
+        diagnostics = installation_diagnostics()
+        if not diagnostics.get("installed"):
+            return []
+        return uninstall()
+
+    def data_directory(self) -> Path:
+        root = data_root()
+        root.mkdir(parents=True, exist_ok=True)
+        return root

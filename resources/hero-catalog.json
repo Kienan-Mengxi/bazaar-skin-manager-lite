@@ -1,0 +1,269 @@
+{
+  "schema_version": 1,
+  "game": "The Bazaar",
+  "steam_build": "25135007",
+  "heroes": [
+    {
+      "id": "Mak",
+      "asset_code": "MAK",
+      "display_name": "Mak",
+      "runtime_supported": true,
+      "audio_supported": true,
+      "skins": [
+        {
+          "id": "Skin_MAK_01/A",
+          "display_name": "默认",
+          "name_contains": "MAK_01a"
+        }
+      ]
+    },
+    {
+      "id": "Vanessa",
+      "asset_code": "VAN",
+      "display_name": "Vanessa",
+      "runtime_supported": true,
+      "audio_supported": false,
+      "skins": [
+        {
+          "id": "Skin_VAN_01/A",
+          "display_name": "默认",
+          "name_contains": "VAN_01a"
+        }
+      ]
+    },
+    {
+      "id": "Pygmalien",
+      "asset_code": "PYG",
+      "display_name": "Pygmalien",
+      "runtime_supported": true,
+      "audio_supported": false,
+      "skins": [
+        {
+          "id": "Skin_PYG_01/A",
+          "display_name": "默认",
+          "name_contains": "PYG_01a"
+        }
+      ]
+    },
+    {
+      "id": "Dooley",
+      "asset_code": "DOO",
+      "display_name": "Dooley",
+      "runtime_supported": true,
+      "audio_supported": false,
+      "skins": [
+        {
+          "id": "Skin_DOO_01/A",
+          "display_name": "默认",
+          "name_contains": "DOO_01a"
+        }
+      ]
+    },
+    {
+      "id": "Jules",
+      "asset_code": "JUL",
+      "display_name": "Jules",
+      "runtime_supported": true,
+      "audio_supported": false,
+      "skins": [
+        {
+          "id": "Skin_JUL_01/A",
+          "display_name": "默认",
+          "name_contains": "JUL_01a"
+        }
+      ]
+    },
+    {
+      "id": "Stelle",
+      "asset_code": "STE",
+      "display_name": "Stelle",
+      "runtime_supported": true,
+      "audio_supported": false,
+      "skins": [
+        {
+          "id": "Skin_STE_01/A",
+          "display_name": "默认",
+          "name_contains": "STE_01a"
+        }
+      ]
+    },
+    {
+      "id": "Karnok",
+      "asset_code": "KAR",
+      "display_name": "Karnok",
+      "runtime_supported": true,
+      "audio_supported": false,
+      "skins": [
+        {
+          "id": "Skin_KAR_01/A",
+          "display_name": "默认",
+          "name_contains": "KAR_01a"
+        }
+      ]
+    },
+    {
+      "id": "Hero8",
+      "asset_code": "DRA",
+      "display_name": "The Dragons（Rin & Jin）",
+      "runtime_supported": true,
+      "audio_supported": false,
+      "skins": [
+        {
+          "id": "Skin_DRA_01/A",
+          "display_name": "默认皮肤",
+          "name_contains": "DRA_01a"
+        }
+      ]
+    }
+  ],
+  "visual_slots": [
+    {
+      "id": "portrait_gameplay",
+      "name": "游戏内头像",
+      "description": "棋盘和商人界面使用的头像；建议使用透明 PNG。",
+      "accept": [
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp"
+      ]
+    },
+    {
+      "id": "portrait_background",
+      "name": "游戏内头像背景",
+      "description": "棋盘底端头像框内、人物图层后方使用的背景。",
+      "accept": [
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp"
+      ]
+    },
+    {
+      "id": "standing_overlay",
+      "name": "角色立绘",
+      "description": "菜单和转场使用的透明全身立绘。",
+      "accept": [
+        ".png",
+        ".webp"
+      ]
+    },
+    {
+      "id": "hero_select",
+      "name": "英雄选择图标",
+      "description": "英雄选择界面使用的带框图像。",
+      "accept": [
+        ".png",
+        ".webp"
+      ]
+    },
+    {
+      "id": "hero_icon_small",
+      "name": "小型英雄图标",
+      "description": "游戏界面使用的小型简化英雄图标。",
+      "accept": [
+        ".png",
+        ".webp"
+      ]
+    },
+    {
+      "id": "portrait_small",
+      "name": "小型头像",
+      "description": "较小界面区域使用的紧凑头像。",
+      "accept": [
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp"
+      ]
+    },
+    {
+      "id": "store_image",
+      "name": "商店图像",
+      "description": "皮肤商店使用的展示图。",
+      "accept": [
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp"
+      ]
+    },
+    {
+      "id": "collection_list",
+      "name": "收藏列表",
+      "description": "收藏列表中的预览图。",
+      "accept": [
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp"
+      ]
+    },
+    {
+      "id": "collection_details",
+      "name": "收藏详情",
+      "description": "收藏详情页的展示图。",
+      "accept": [
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp"
+      ]
+    },
+    {
+      "id": "marketplace_list",
+      "name": "市场列表",
+      "description": "市场列表中的缩略图。",
+      "accept": [
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp"
+      ]
+    },
+    {
+      "id": "marketplace_details",
+      "name": "市场详情",
+      "description": "市场详情页的展示图。",
+      "accept": [
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp"
+      ]
+    },
+    {
+      "id": "daily_weekly",
+      "name": "每日 / 每周模式",
+      "description": "每日和每周模式使用的展示图。",
+      "accept": [
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp"
+      ]
+    }
+  ],
+  "animation_formats": [
+    {
+      "id": "spine_source",
+      "name": "Spine 源文件组",
+      "extensions": [
+        ".skel",
+        ".json",
+        ".atlas",
+        ".png"
+      ],
+      "runtime_ready": false
+    },
+    {
+      "id": "unity_asset_bundle",
+      "name": "Unity AssetBundle 预制体",
+      "extensions": [
+        ".bundle",
+        ".assetbundle"
+      ],
+      "runtime_ready": false
+    }
+  ]
+}
