@@ -17,6 +17,7 @@ from pathlib import Path
 _SPINE_PREVIEW_LOCK = threading.Lock()
 
 from adapter_registry import AdapterRecord, AdapterRegistry
+from app_logging import get_logger, translate_runtime_warning
 from bazaar_skin_manager import (
     GameInstall,
     bepinex_status,
@@ -113,6 +114,7 @@ class PackInfo:
     voice_file_count: int = 0
     deployed: bool = False
     deployed_hero_display: str | None = None
+    settings_dirty: bool = False
 
     @property
     def enabled(self) -> bool:
@@ -130,6 +132,7 @@ class GameStatus:
     deployed_pack_ids: tuple[str, ...] = ()
     deployed_pack_names: tuple[str, ...] = ()
     external_manager_conflict: bool = False
+    game_update_detected: bool = False
     error: str | None = None
 
 
@@ -413,6 +416,10 @@ class LiteSkinService:
             / "BazaarSkinManager.Runtime.dll"
         )
         external_conflict = (not deployed) and runtime_plugin.is_file()
+        checks = diagnostics.get("checks") or {}
+        game_update_detected = deployed and bool(
+            diagnostics.get("update_required") or checks.get("game_update_detected")
+        )
 
         return GameStatus(
             found=True,
@@ -424,6 +431,7 @@ class LiteSkinService:
             deployed_pack_ids=tuple(sorted(deployed_map.keys())),
             deployed_pack_names=tuple(deployed_names),
             external_manager_conflict=external_conflict,
+            game_update_detected=game_update_detected,
         )
 
     # ---- Pack Library & Assignment ---------------------------------------
@@ -496,6 +504,7 @@ class LiteSkinService:
             voice_file_count=voice_file_count,
             deployed=deployed_hero is not None,
             deployed_hero_display=deployed_hero or None,
+            settings_dirty=bool(state.get("lite_settings_dirty", False)),
         )
 
     def _load_workspaces(self) -> dict[str, StudioWorkspace]:
@@ -564,14 +573,34 @@ class LiteSkinService:
             raise ValueError("皮肤包校验失败：" + "; ".join(errors))
         return ws
 
+    def inspect_zip_existing_pack(self, archive: Path) -> tuple[str, str] | None:
+        """Return (pack_id, existing_name) if the archive's pack_id already exists locally."""
+        try:
+            manifest = _read_zip_manifest(Path(archive).resolve())
+        except Exception:
+            return None
+        pack_id = str(manifest.get("id") or "").strip()
+        if not pack_id:
+            return None
+        existing = self._load_workspaces().get(pack_id)
+        if existing is None:
+            return None
+        existing_name = str((existing.state.get("pack") or {}).get("name") or pack_id).strip()
+        return pack_id, existing_name
+
     def import_zip(
         self,
         archive: Path,
         *,
         target_adapter_id: str | None = None,
         auto_assign: bool = False,
+        preserve_user_settings: bool = True,
     ) -> tuple[PackInfo, str | None]:
         """One-click import of a skin pack ZIP, optionally assigning to a chosen hero.
+
+        When re-importing a pack whose ``pack_id`` already exists and
+        ``preserve_user_settings`` is True, previously tuned Spine placement,
+        portrait/standing offsets, and custom voice slot bindings are preserved.
 
         Returns ``(PackInfo, replaced_pack_name_or_None)``.
         """
@@ -585,6 +614,23 @@ class LiteSkinService:
             raise ValueError("皮肤包 mod.json 缺少 id 字段。")
         name = str(manifest.get("name") or pack_id).strip()
         version = str(manifest.get("version") or "1.0.0").strip()
+
+        # Snapshot existing user customizations before overwriting the same pack_id
+        prev_custom_spine: dict | None = None
+        prev_lite_transforms: dict | None = None
+        prev_custom_voices: dict[str, list[str]] | None = None
+        existing_ws = self._load_workspaces().get(pack_id)
+        if preserve_user_settings and existing_ws is not None:
+            prev_anim = existing_ws.state.get("animation") or {}
+            if "default_placement" in prev_anim and isinstance(prev_anim.get("placement"), dict):
+                prev_custom_spine = dict(prev_anim["placement"])
+            raw_tr = existing_ws.state.get("lite_transforms")
+            if isinstance(raw_tr, dict) and raw_tr:
+                prev_lite_transforms = dict(raw_tr)
+            if "default_audio_routes" in existing_ws.state:
+                prev_custom_voices = self._extract_slot_assignments(
+                    existing_ws.audio_manifest()
+                )
 
         # Pre-check animation files for unsupported binary-only .skel
         anim = manifest.get("animation") or {}
@@ -669,16 +715,61 @@ class LiteSkinService:
                 shutil.copytree(staged_dir, final_dir)
             ws = StudioWorkspace.load(final_dir)
 
+        # Re-apply preserved user customizations on re-import
+        if existing_ws is not None and preserve_user_settings:
+            changed = False
+            if prev_custom_spine:
+                new_anim = dict(ws.state.get("animation") or {})
+                if new_anim.get("mode") == "spine" and new_anim.get("files"):
+                    new_anim["default_placement"] = dict(new_anim.get("placement") or {})
+                    merged = dict(new_anim.get("placement") or {})
+                    for key in (
+                        "animation",
+                        "pvp_animation",
+                        "root_x_offset",
+                        "root_y_offset",
+                        "scale_multiplier",
+                    ):
+                        if key in prev_custom_spine:
+                            merged[key] = prev_custom_spine[key]
+                    new_anim["placement"] = merged
+                    ws.state["animation"] = new_anim
+                    changed = True
+            if prev_lite_transforms:
+                ws.state["lite_transforms"] = dict(prev_lite_transforms)
+                changed = True
+            if changed:
+                ws.save()
+            if prev_custom_voices is not None:
+                available = {
+                    v.file
+                    for v in discover_pack_voices(ws.directory, ws.audio_manifest())
+                }
+                filtered_voices = {
+                    slot: [f for f in files if f in available]
+                    for slot, files in prev_custom_voices.items()
+                }
+                try:
+                    self.save_skin_voices(pack_id, filtered_voices)
+                    ws = StudioWorkspace.load(ws.directory)
+                except Exception as exc:
+                    get_logger().warning("Failed restoring voices on re-import of %s: %s", pack_id, exc)
+
+        deployed_map, _ = self._deployed_pack_map()
+        if existing_ws is not None and pack_id.casefold() in deployed_map:
+            ws.state["lite_settings_dirty"] = True
+            ws.save()
+
         replaced_name: str | None = None
         if assigned_adapter is not None:
             replaced_name = self.assign_pack(
                 pack_id, assigned_adapter.adapter_id, allow_replace=True
             )
 
-        deployed_map, _ = self._deployed_pack_map()
         info = self._build_pack_info(ws, deployed_map)
         if info is None:
             raise RuntimeError("导入后无法读取皮肤包信息。")
+        get_logger().info("Imported skin pack %s (%s)", pack_id, name)
         return info, replaced_name
 
     def assign_pack(
@@ -846,6 +937,7 @@ class LiteSkinService:
                 "scale": round(s_scale, 3),
             }
         ws.state["lite_transforms"] = transforms
+        ws.state["lite_settings_dirty"] = True
         ws.save()
         return self.get_skin_placement(pack_id)
 
@@ -1102,6 +1194,7 @@ class LiteSkinService:
             encoding="utf-8",
         )
         ws.state["audio_manifest"] = "audio-manifest.json"
+        ws.state["lite_settings_dirty"] = True
         ws.save()
         ws.build_pack()
         return self.get_skin_voices(pack_id)
@@ -1163,6 +1256,11 @@ class LiteSkinService:
             game_dir=game.game_dir,
             pvp_player_only=self.pvp_player_only,
         )
+        # Clear pending-reinstall dirty markers for every installed workspace
+        for ws, _target in assignments:
+            if ws.state.get("lite_settings_dirty"):
+                ws.state["lite_settings_dirty"] = False
+                ws.save()
         bep = result.get("bepinex") or {}
         deployed_names = []
         for p in result.get("packs") or []:
@@ -1171,9 +1269,20 @@ class LiteSkinService:
             hero_disp = self.hero_display_name(hero) if hero else ""
             pname = str(src.get("name") or p.get("id") or "")
             deployed_names.append(f"{hero_disp} ← {pname}" if hero_disp else pname)
+        translated_warnings = [
+            translate_runtime_warning(w)
+            for w in (result.get("deployment_warnings") or [])
+            if str(w or "").strip()
+        ]
+        get_logger().info(
+            "Installed %d skin pack(s): %s (warnings=%d)",
+            len(deployed_names),
+            ", ".join(deployed_names),
+            len(translated_warnings),
+        )
         return DeployResult(
             deployed_packs=deployed_names,
-            warnings=list(result.get("deployment_warnings") or []),
+            warnings=translated_warnings,
             bepinex_installed_now=bool(bep.get("installed_by_manager")),
             bepinex_version=bep.get("version"),
         )

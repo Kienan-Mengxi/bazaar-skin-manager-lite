@@ -36,12 +36,15 @@ New-Item -ItemType Directory -Force -Path $distDir, $workDir, $specDir | Out-Nul
     --distpath $distDir `
     --workpath $workDir `
     --specpath $specDir `
+    --paths "$root" `
     --paths "$root\core" `
     --collect-all customtkinter `
     --collect-all tkinterdnd2 `
     --collect-all UnityPy `
     --collect-all archspec `
     --hidden-import paths `
+    --hidden-import app_logging `
+    --hidden-import core.app_logging `
     --hidden-import adapter_registry `
     --hidden-import unity_bundle_texture_patch `
     --hidden-import bazaar_skin_manager `
@@ -56,6 +59,9 @@ New-Item -ItemType Directory -Force -Path $distDir, $workDir, $specDir | Out-Nul
     --hidden-import voice_catalog `
     --hidden-import core.voice_catalog `
     --hidden-import lite_service `
+    --hidden-import ui `
+    --hidden-import ui.theme `
+    --hidden-import ui.settings_dialog `
     --add-binary "$fmodDll;fmod_toolkit\libfmod\Windows\x64" `
     --add-data "$root\resources;resources" `
     $entry

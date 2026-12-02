@@ -84,6 +84,9 @@ class LiteSkinServiceTests(unittest.TestCase):
         self.service = LiteSkinService()
 
     def tearDown(self) -> None:
+        from core.app_logging import close_logger
+
+        close_logger()
         if self._prev_env is None:
             os.environ.pop("BAZAAR_SKIN_LITE_DATA_DIR", None)
         else:
@@ -849,8 +852,82 @@ class LiteSkinServiceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.service.deploy_packs([p2.pack_id])
 
+    def test_reimport_preserves_custom_placement_and_voices(self) -> None:
+        archive = _find_sample_spine_zip("ines")
+        if archive is None:
+            self.skipTest("Sample all-in-one ZIP not present")
+
+        self.assertIsNone(self.service.inspect_zip_existing_pack(archive))
+        info, _ = self.service.import_zip(archive, target_adapter_id="vanessa-default")
+        self.assertEqual(
+            self.service.inspect_zip_existing_pack(archive),
+            (info.pack_id, info.name),
+        )
+
+        # Customize Spine placement, portrait transform, and voice slot
+        self.service.save_skin_placement(
+            info.pack_id,
+            spine={
+                "animation": "Idle",
+                "pvp_animation": "Interact,Special",
+                "root_x_offset": 42.5,
+                "root_y_offset": -18.0,
+                "scale_multiplier": 1.15,
+            },
+            portrait={"offset_x": 30.0, "offset_y": -15.0, "scale": 1.25},
+        )
+        vdata = self.service.get_skin_voices(info.pack_id)
+        custom_voice = vdata["voices"][0].file if vdata["voices"] else None
+        if custom_voice:
+            self.service.save_skin_voices(info.pack_id, {"PvP_Intro.Right": [custom_voice]})
+
+        # Confirm settings_dirty was marked True
+        listed = next(p for p in self.service.list_packs() if p.pack_id == info.pack_id)
+        self.assertTrue(listed.settings_dirty)
+
+        # Re-import same ZIP with preserve_user_settings=True
+        reimported, _ = self.service.import_zip(
+            archive, auto_assign=False, preserve_user_settings=True
+        )
+        self.assertEqual(reimported.pack_id, info.pack_id)
+        placement = self.service.get_skin_placement(info.pack_id)
+        self.assertEqual(placement["spine"]["root_x_offset"], 42.5)
+        self.assertEqual(placement["spine"]["root_y_offset"], -18.0)
+        self.assertEqual(placement["spine"]["scale_multiplier"], 1.15)
+        self.assertEqual(placement["spine"]["pvp_animation"], "Interact,Special")
+        self.assertEqual(placement["portrait"]["offset_x"], 30.0)
+        self.assertEqual(placement["portrait"]["offset_y"], -15.0)
+        self.assertEqual(placement["portrait"]["scale"], 1.25)
+        if custom_voice:
+            v_after = self.service.get_skin_voices(info.pack_id)
+            pvp_r = next(s for s in v_after["slots"] if s["logical_slot"] == "PvP_Intro.Right")
+            self.assertEqual(pvp_r["assigned_files"], [custom_voice])
+
+    def test_logging_and_warning_translation(self) -> None:
+        from core.app_logging import get_logger, translate_runtime_warning
+        from core.paths import app_log_path
+
+        logger = get_logger()
+        marker = "unit-test-log-marker-2026"
+        logger.info(marker)
+        for h in logger.handlers:
+            h.flush()
+        log_file = app_log_path()
+        self.assertTrue(log_file.is_file())
+        self.assertIn(marker, log_file.read_text(encoding="utf-8"))
+
+        en_warn = "Spine compatibility mode: Skin_VAN_01a bundle hash changed after a game update"
+        zh_warn = translate_runtime_warning(en_warn)
+        self.assertIn("兼容模式", zh_warn)
+        self.assertEqual(translate_runtime_warning("一名角色只能安装一个皮肤"), "一名角色只能安装一个皮肤")
+
     def test_ui_smoke_custom_target_dropdown(self) -> None:
+        from unittest.mock import patch
         import app as lite_app
+        from ui.theme import truncate_display_text
+
+        self.assertEqual(truncate_display_text("短名称", 10), "短名称")
+        self.assertTrue(truncate_display_text("A" * 40, 20).endswith("…"))
 
         window = lite_app.BazaarSkinLiteApp()
         try:
@@ -859,10 +936,20 @@ class LiteSkinServiceTests(unittest.TestCase):
             self.assertFalse(hasattr(window, "import_target_menu"))
             self.assertEqual(window.list_rule_hint.cget("text"), "一名角色只能安装一个皮肤")
             self.assertTrue(hasattr(window, "pvp_player_only_switch"))
+            self.assertTrue(hasattr(window, "update_banner"))
+
+            # Verify close is blocked when busy=True
+            window.busy = True
+            with patch.object(lite_app.messagebox, "showwarning") as mock_warn:
+                self.assertFalse(window._on_close_requested())
+                mock_warn.assert_called_once()
+            window.busy = False
+
             self.assertFalse(window.pvp_player_only_var.get())
             window.pvp_player_only_var.set(True)
             window._on_pvp_player_only_toggled()
             self.assertTrue(window.service.pvp_player_only)
+            self.assertIn("一键安装已选", window.status_label.cget("text"))
             window.pvp_player_only_var.set(False)
             window._on_pvp_player_only_toggled()
             self.assertFalse(window.service.pvp_player_only)
@@ -891,7 +978,7 @@ class LiteSkinServiceTests(unittest.TestCase):
                 window._on_toggle_select_all()
                 self.assertIn(window.packs[0].pack_id, window.selected_pack_ids)
 
-                # Smoke test unified SkinSettingsDialog (立绘调整 + 语音调整 -> single save)
+                # Smoke test unified SkinSettingsDialog (立绘调整 + 语音调整 + 微调 + 数值输入 + 防误关)
                 saved_flag = []
                 placement = window.service.get_skin_placement(window.packs[0].pack_id)
                 vdata = window.service.get_skin_voices(window.packs[0].pack_id)
@@ -905,10 +992,16 @@ class LiteSkinServiceTests(unittest.TestCase):
                 )
                 dlg.withdraw()
                 dlg.update_idletasks()
+                self.assertFalse(dlg.has_unsaved_changes())
                 dlg._rebuild_pvp_choices(["Idle", "Interact", "Special", "idle"])
-                dlg._on_slider_x(35.0)
+                dlg._on_slider_x(30.0)
                 dlg._on_slider_y(-20.0)
-                dlg._on_slider_scale(1.1)
+                dlg.nudge_active(5.0, 0.0)  # -> x = 35.0
+                self.assertEqual(dlg.spine_x, 35.0)
+                dlg.val_scale_var.set("1.10")
+                dlg._commit_numeric_entry("scale")
+                self.assertEqual(dlg.spine_scale, 1.1)
+                self.assertTrue(dlg.has_unsaved_changes())
                 dlg._on_pvp_anim_changed("随机 (Interact / Special)")
                 dlg._switch_tab(lite_app.SkinSettingsDialog.TAB_PORTRAIT)
                 dlg._on_slider_x(25.0)

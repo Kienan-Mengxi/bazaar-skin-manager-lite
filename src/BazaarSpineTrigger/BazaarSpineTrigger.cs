@@ -16,7 +16,7 @@ namespace BazaarSpineTrigger
     {
         public const string PluginGuid = "bazaar-skin-lite.spine-pvp-trigger";
         public const string PluginName = "Bazaar Spine PvP Trigger";
-        public const string PluginVersion = "1.1.0";
+        public const string PluginVersion = "1.2.0";
 
         internal static BepInEx.Logging.ManualLogSource Log;
         internal static Plugin Instance;
@@ -379,15 +379,67 @@ namespace BazaarSpineTrigger
             return restoredAny;
         }
 
+        private static void KeepAlive(UnityEngine.Object obj)
+        {
+            if (obj == null)
+            {
+                return;
+            }
+            try
+            {
+                obj.hideFlags |= HideFlags.DontUnloadUnusedAsset;
+                UnityEngine.Object.DontDestroyOnLoad(obj);
+            }
+            catch
+            {
+            }
+        }
+
+        private static bool IsCachedAssetAlive(UnityEngine.Object dataAsset)
+        {
+            if (dataAsset == null)
+            {
+                return false;
+            }
+            try
+            {
+                FieldInfo atlasAssetsField = AccessTools.Field(dataAsset.GetType(), "atlasAssets");
+                Array arr = atlasAssetsField == null ? null : atlasAssetsField.GetValue(dataAsset) as Array;
+                if (arr == null || arr.Length == 0)
+                {
+                    return false;
+                }
+                UnityEngine.Object first = arr.GetValue(0) as UnityEngine.Object;
+                if (first == null)
+                {
+                    return false;
+                }
+                Material mat = ExtractPrimaryMaterial(dataAsset);
+                if (mat == null || mat.mainTexture == null)
+                {
+                    return false;
+                }
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static UnityEngine.Object GetOrCreateOriginalSkeletonDataAsset(
             string prefix,
             string origBaseDir,
             UnityEngine.Object currentDataAsset)
         {
             UnityEngine.Object cached;
-            if (CachedOriginalAssets.TryGetValue(prefix, out cached) && cached != null)
+            if (CachedOriginalAssets.TryGetValue(prefix, out cached))
             {
-                return cached;
+                if (IsCachedAssetAlive(cached))
+                {
+                    return cached;
+                }
+                CachedOriginalAssets.Remove(prefix);
             }
 
             string folder = Path.Combine(origBaseDir, prefix);
@@ -562,8 +614,25 @@ namespace BazaarSpineTrigger
                     fillStateData.Invoke(sda, new object[] { true });
                 }
 
-                UnityEngine.Object.DontDestroyOnLoad(tex);
-                UnityEngine.Object.DontDestroyOnLoad(sda);
+                KeepAlive(tex);
+                KeepAlive(atlasAsset as UnityEngine.Object);
+                KeepAlive(atlasTextAsset);
+                try
+                {
+                    FieldInfo matsField = AccessTools.Field(spineAtlasAssetType, "materials");
+                    Material[] createdMats = matsField == null ? null : matsField.GetValue(atlasAsset) as Material[];
+                    if (createdMats != null)
+                    {
+                        foreach (Material m in createdMats)
+                        {
+                            KeepAlive(m);
+                        }
+                    }
+                }
+                catch
+                {
+                }
+                KeepAlive(sda);
                 CachedOriginalAssets[prefix] = sda;
                 return sda;
             }

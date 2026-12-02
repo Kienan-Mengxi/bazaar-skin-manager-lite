@@ -50,6 +50,18 @@ def settings_path() -> Path:
     return data_root() / "settings.json"
 
 
+def logs_dir() -> Path:
+    return data_root() / "logs"
+
+
+def app_log_path() -> Path:
+    return logs_dir() / "app.log"
+
+
+def app_icon_path() -> Path:
+    return resources_root() / "app.ico"
+
+
 def runtime_dll_path() -> Path:
     return resources_root() / "runtime" / "BazaarSkinManager.Runtime.dll"
 
