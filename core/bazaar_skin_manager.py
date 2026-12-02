@@ -93,8 +93,9 @@ def sync_spine_trigger_plugin(
     spine_requests: list[dict],
     *,
     pvp_player_only: bool = False,
+    has_audio_packs: bool = False,
 ) -> dict | None:
-    """Install or remove the lightweight PvP Spine animation & opponent-restore plugin."""
+    """Install or remove the lightweight PvP Spine animation, opponent-restore & AudioListener plugin."""
     plugin_dest = (
         game.game_dir
         / "BepInEx"
@@ -121,7 +122,7 @@ def sync_spine_trigger_plugin(
         if prefix and pvp_anim and pvp_anim != "idle":
             rules[prefix] = pvp_anim
 
-    need_plugin = bool(rules) or (pvp_player_only and bool(active_prefixes))
+    need_plugin = bool(rules) or (pvp_player_only and bool(active_prefixes)) or bool(has_audio_packs)
     if not need_plugin:
         if plugin_dest.is_file():
             plugin_dest.unlink()
@@ -1957,6 +1958,7 @@ def install_many(
             game,
             normalized_spine_requests,
             pvp_player_only=pvp_player_only,
+            has_audio_packs=any(bool(m.get("audio_manifest")) for m in manifests),
         )
 
         compatibility = runtime_compatibility_payload(game)

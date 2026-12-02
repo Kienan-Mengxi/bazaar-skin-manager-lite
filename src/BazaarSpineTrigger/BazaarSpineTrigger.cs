@@ -8,6 +8,7 @@ using System.Text.RegularExpressions;
 using BepInEx;
 using HarmonyLib;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace BazaarSpineTrigger
 {
@@ -16,18 +17,23 @@ namespace BazaarSpineTrigger
     {
         public const string PluginGuid = "bazaar-skin-lite.spine-pvp-trigger";
         public const string PluginName = "Bazaar Spine PvP Trigger";
-        public const string PluginVersion = "1.2.0";
+        public const string PluginVersion = "1.3.0";
 
         internal static BepInEx.Logging.ManualLogSource Log;
         internal static Plugin Instance;
 
         private Harmony _harmony;
+        private Behaviour _fallbackAudioListener;
+        private bool _loggedFallbackAudioListener;
+        private float _nextAudioListenerCheck;
 
         private void Awake()
         {
             Instance = this;
             Log = Logger;
             TriggerConfig.ReloadIfNeeded();
+            SceneManager.sceneLoaded += OnSceneLoaded;
+            EnsureAudioListener();
 
             _harmony = new Harmony(PluginGuid);
             try
@@ -43,11 +49,119 @@ namespace BazaarSpineTrigger
             }
         }
 
+        private void Start()
+        {
+            EnsureAudioListener();
+        }
+
+        private void Update()
+        {
+            if (Time.unscaledTime >= _nextAudioListenerCheck)
+            {
+                _nextAudioListenerCheck = Time.unscaledTime + 2.0f;
+                EnsureAudioListener();
+            }
+        }
+
+        private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+        {
+            EnsureAudioListener();
+        }
+
         private void OnDestroy()
         {
+            SceneManager.sceneLoaded -= OnSceneLoaded;
             if (_harmony != null)
             {
                 _harmony.UnpatchSelf();
+            }
+        }
+
+        internal void EnsureAudioListener()
+        {
+            try
+            {
+                Type listenerType = AccessTools.TypeByName("UnityEngine.AudioListener");
+                if (listenerType == null)
+                {
+                    return;
+                }
+
+                bool otherActiveListener = false;
+                UnityEngine.Object[] all = UnityEngine.Object.FindObjectsOfType(listenerType);
+                if (all != null)
+                {
+                    foreach (UnityEngine.Object obj in all)
+                    {
+                        Behaviour b = obj as Behaviour;
+                        if (b == null || ReferenceEquals(b, _fallbackAudioListener))
+                        {
+                            continue;
+                        }
+                        if (b.enabled && b.gameObject != null && b.gameObject.activeInHierarchy)
+                        {
+                            otherActiveListener = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (otherActiveListener)
+                {
+                    if (_fallbackAudioListener != null && _fallbackAudioListener.enabled)
+                    {
+                        _fallbackAudioListener.enabled = false;
+                    }
+                    return;
+                }
+
+                if (_fallbackAudioListener == null)
+                {
+                    _fallbackAudioListener = gameObject.GetComponent(listenerType) as Behaviour;
+                    if (_fallbackAudioListener == null)
+                    {
+                        _fallbackAudioListener = gameObject.AddComponent(listenerType) as Behaviour;
+                    }
+                }
+                if (_fallbackAudioListener != null && !_fallbackAudioListener.enabled)
+                {
+                    _fallbackAudioListener.enabled = true;
+                }
+
+                // Ensure global Unity AudioListener is unpaused and audible
+                PropertyInfo pauseProp = AccessTools.Property(listenerType, "pause");
+                if (pauseProp != null && pauseProp.CanWrite)
+                {
+                    object paused = pauseProp.GetValue(null, null);
+                    if (paused is bool && (bool)paused)
+                    {
+                        pauseProp.SetValue(null, false, null);
+                    }
+                }
+                PropertyInfo volProp = AccessTools.Property(listenerType, "volume");
+                if (volProp != null && volProp.CanWrite)
+                {
+                    object volObj = volProp.GetValue(null, null);
+                    if (volObj is float && (float)volObj <= 0.001f)
+                    {
+                        volProp.SetValue(null, 1.0f, null);
+                    }
+                }
+
+                if (!_loggedFallbackAudioListener && _fallbackAudioListener != null && _fallbackAudioListener.enabled)
+                {
+                    _loggedFallbackAudioListener = true;
+                    Logger.LogInfo(
+                        "Enabled fallback Unity AudioListener so custom skin AudioSource voices are audible.");
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!_loggedFallbackAudioListener)
+                {
+                    _loggedFallbackAudioListener = true;
+                    Logger.LogWarning("AudioListener guard failed: " + ex.Message);
+                }
             }
         }
 
@@ -245,10 +359,13 @@ namespace BazaarSpineTrigger
 
         private static Type _skeletonAnimationType;
         private static FieldInfo _skeletonDataAssetField;
+        private static FieldInfo _validField;
+        private static FieldInfo _skeletonField;
         private static PropertyInfo _animationStateProp;
         private static MethodInfo _initializeMethod;
         private static MethodInfo _initialize2Method;
         private static MethodInfo _updateMethod;
+        private static MethodInfo _lateUpdateMethod;
 
         private static bool EnsureBindings()
         {
@@ -262,20 +379,52 @@ namespace BazaarSpineTrigger
                 return false;
             }
             _skeletonDataAssetField = AccessTools.Field(_skeletonAnimationType, "skeletonDataAsset");
+            _validField = AccessTools.Field(_skeletonAnimationType, "valid");
+            _skeletonField = AccessTools.Field(_skeletonAnimationType, "skeleton");
             _animationStateProp = AccessTools.Property(_skeletonAnimationType, "AnimationState");
-            _initializeMethod = AccessTools.Method(
-                _skeletonAnimationType,
-                "Initialize",
-                new[] { typeof(bool) });
             _initialize2Method = AccessTools.Method(
                 _skeletonAnimationType,
                 "Initialize",
                 new[] { typeof(bool), typeof(bool) });
+            if (_initialize2Method == null)
+            {
+                _initializeMethod = AccessTools.Method(
+                    _skeletonAnimationType,
+                    "Initialize",
+                    new[] { typeof(bool) });
+            }
             _updateMethod = AccessTools.Method(
                 _skeletonAnimationType,
                 "Update",
                 new[] { typeof(float) });
+            _lateUpdateMethod = AccessTools.Method(
+                _skeletonAnimationType,
+                "LateUpdate",
+                Type.EmptyTypes);
             return _skeletonDataAssetField != null && _animationStateProp != null;
+        }
+
+        private static void InvokeInitialize(Component skeleton, bool overwrite)
+        {
+            if (_initialize2Method != null)
+            {
+                _initialize2Method.Invoke(skeleton, new object[] { overwrite, true });
+            }
+            else if (_initializeMethod != null)
+            {
+                _initializeMethod.Invoke(skeleton, new object[] { overwrite });
+            }
+        }
+
+        private static bool IsSkeletonValid(Component skeleton)
+        {
+            if (skeleton == null)
+            {
+                return false;
+            }
+            bool valid = _validField == null || Convert.ToBoolean(_validField.GetValue(skeleton));
+            object skel = _skeletonField == null ? new object() : _skeletonField.GetValue(skeleton);
+            return valid && skel != null;
         }
 
         public static bool RestoreOriginalOnOpponentPvpRoot(GameObject skinRoot)
@@ -335,30 +484,75 @@ namespace BazaarSpineTrigger
                 try
                 {
                     _skeletonDataAssetField.SetValue(skeleton, origAsset);
-                    if (_initialize2Method != null)
+                    InvokeInitialize(skeleton, true);
+
+                    if (!IsSkeletonValid(skeleton))
                     {
-                        _initialize2Method.Invoke(skeleton, new object[] { true, true });
-                    }
-                    else if (_initializeMethod != null)
-                    {
-                        _initializeMethod.Invoke(skeleton, new object[] { true });
+                        // Rollback immediately so opponent hero can never vanish
+                        _skeletonDataAssetField.SetValue(skeleton, currentDataAsset);
+                        InvokeInitialize(skeleton, true);
+                        if (Plugin.Log != null)
+                        {
+                            Plugin.Log.LogWarning(
+                                "Restored opponent Spine was invalid for " + prefix +
+                                "; rolled back to keep opponent visible.");
+                        }
+                        continue;
                     }
 
                     object state = _animationStateProp.GetValue(skeleton, null);
                     if (state != null)
                     {
-                        MethodInfo setAnim = AccessTools.Method(
-                            state.GetType(),
-                            "SetAnimation",
-                            new[] { typeof(int), typeof(string), typeof(bool) });
-                        if (setAnim != null)
+                        string idleAnim = null;
+                        PropertyInfo dataProp = AccessTools.Property(state.GetType(), "Data");
+                        object stateData = dataProp == null ? null : dataProp.GetValue(state, null);
+                        PropertyInfo skelDataProp = stateData == null
+                            ? null
+                            : AccessTools.Property(stateData.GetType(), "SkeletonData");
+                        object skelData = skelDataProp == null ? null : skelDataProp.GetValue(stateData, null);
+                        if (skelData != null)
                         {
-                            setAnim.Invoke(state, new object[] { 0, "idle", true });
+                            idleAnim = ResolveAnimationName(skelData, "idle");
+                            if (string.IsNullOrEmpty(idleAnim))
+                            {
+                                PropertyInfo animsProp = AccessTools.Property(skelData.GetType(), "Animations");
+                                IEnumerable anims = animsProp == null ? null : animsProp.GetValue(skelData, null) as IEnumerable;
+                                if (anims != null)
+                                {
+                                    foreach (object a in anims)
+                                    {
+                                        if (a == null) continue;
+                                        PropertyInfo np = AccessTools.Property(a.GetType(), "Name");
+                                        string nm = np == null ? null : np.GetValue(a, null) as string;
+                                        if (!string.IsNullOrEmpty(nm))
+                                        {
+                                            idleAnim = nm;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!string.IsNullOrEmpty(idleAnim))
+                        {
+                            MethodInfo setAnim = AccessTools.Method(
+                                state.GetType(),
+                                "SetAnimation",
+                                new[] { typeof(int), typeof(string), typeof(bool) });
+                            if (setAnim != null)
+                            {
+                                setAnim.Invoke(state, new object[] { 0, idleAnim, true });
+                            }
                         }
                     }
                     if (_updateMethod != null)
                     {
                         _updateMethod.Invoke(skeleton, new object[] { 0f });
+                    }
+                    if (_lateUpdateMethod != null)
+                    {
+                        _lateUpdateMethod.Invoke(skeleton, null);
                     }
                     restoredAny = true;
                     if (Plugin.Log != null)
@@ -369,6 +563,14 @@ namespace BazaarSpineTrigger
                 }
                 catch (Exception ex)
                 {
+                    try
+                    {
+                        _skeletonDataAssetField.SetValue(skeleton, currentDataAsset);
+                        InvokeInitialize(skeleton, true);
+                    }
+                    catch
+                    {
+                    }
                     if (Plugin.Log != null)
                     {
                         Plugin.Log.LogWarning(
@@ -403,6 +605,20 @@ namespace BazaarSpineTrigger
             }
             try
             {
+                FieldInfo skelJsonField = AccessTools.Field(dataAsset.GetType(), "skeletonJSON");
+                if (skelJsonField != null)
+                {
+                    UnityEngine.Object sj = skelJsonField.GetValue(dataAsset) as UnityEngine.Object;
+                    if (sj == null)
+                    {
+                        return false;
+                    }
+                }
+                FieldInfo skelDataField = AccessTools.Field(dataAsset.GetType(), "skeletonData");
+                if (skelDataField != null && skelDataField.GetValue(dataAsset) == null)
+                {
+                    return false;
+                }
                 FieldInfo atlasAssetsField = AccessTools.Field(dataAsset.GetType(), "atlasAssets");
                 Array arr = atlasAssetsField == null ? null : atlasAssetsField.GetValue(dataAsset) as Array;
                 if (arr == null || arr.Length == 0)
@@ -587,6 +803,18 @@ namespace BazaarSpineTrigger
                 ScriptableObject sda = ScriptableObject.CreateInstance(skeletonDataAssetType);
                 sda.name = "OrigRuntime_" + prefix;
 
+                // CRITICAL: Spine.Unity.SkeletonDataAsset.GetSkeletonData() checks
+                // `if (skeletonJSON == null) { Clear(); return null; }` BEFORE checking
+                // the cached `skeletonData` field. Providing a non-null placeholder TextAsset
+                // prevents SkeletonAnimation.Initialize() from wiping skeletonData!
+                TextAsset dummySkelJson = new TextAsset("orig");
+                dummySkelJson.name = prefix + ".skel.bytes";
+                FieldInfo skelJsonField = AccessTools.Field(skeletonDataAssetType, "skeletonJSON");
+                if (skelJsonField != null)
+                {
+                    skelJsonField.SetValue(sda, dummySkelJson);
+                }
+
                 Array atlasAssetArray = Array.CreateInstance(atlasAssetBaseType, 1);
                 atlasAssetArray.SetValue(atlasAsset, 0);
                 FieldInfo atlasAssetsField = AccessTools.Field(skeletonDataAssetType, "atlasAssets");
@@ -617,6 +845,7 @@ namespace BazaarSpineTrigger
                 KeepAlive(tex);
                 KeepAlive(atlasAsset as UnityEngine.Object);
                 KeepAlive(atlasTextAsset);
+                KeepAlive(dummySkelJson);
                 try
                 {
                     FieldInfo matsField = AccessTools.Field(spineAtlasAssetType, "materials");
@@ -812,9 +1041,9 @@ namespace BazaarSpineTrigger
             try
             {
                 object state = _animationStateProp.GetValue(skeleton, null);
-                if (state == null && _initializeMethod != null)
+                if (state == null)
                 {
-                    _initializeMethod.Invoke(skeleton, new object[] { false });
+                    InvokeInitialize(skeleton, false);
                     state = _animationStateProp.GetValue(skeleton, null);
                 }
                 if (state == null)
@@ -1040,13 +1269,7 @@ namespace BazaarSpineTrigger
                 return;
             }
 
-            if (SpineAnimationHelper.RestoreOriginalOnOpponentPvpRoot(root) &&
-                _cachedSkinMaterialsField != null)
-            {
-                // Clear cached material array so AnimateMaterialsIn re-caches the restored
-                // opponent material and fades it in cleanly.
-                _cachedSkinMaterialsField.SetValue(__instance, null);
-            }
+            SpineAnimationHelper.RestoreOriginalOnOpponentPvpRoot(root);
         }
 
         [HarmonyPriority(Priority.Last)]
