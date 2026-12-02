@@ -454,11 +454,29 @@ def _all_visual_slot_ids() -> set[str]:
     }
 
 
+RUNTIME_ACCEPTED_AUDIO_BUILDS = ("24001960", "24570932")
+RUNTIME_COMPATIBLE_AUDIO_BUILD = "24570932"
+
+
+def _normalize_audio_manifest_for_runtime(manifest: dict) -> dict:
+    """Ensure audio-manifest.json uses a steam_build accepted by BazaarSkinManager.Runtime.dll."""
+    result = deepcopy(manifest)
+    target = dict(result.get("target") or {})
+    current_build = str(target.get("steam_build") or "").strip()
+    if current_build not in RUNTIME_ACCEPTED_AUDIO_BUILDS:
+        if current_build:
+            target["source_steam_build"] = current_build
+        target["steam_build"] = RUNTIME_COMPATIBLE_AUDIO_BUILD
+    target["game"] = "The Bazaar"
+    result["target"] = target
+    return result
+
+
 def _audio_template(target: dict) -> dict:
     adapter = _adapter_for_target(target)
     template = adapter.payload.get("audio_template")
     if template:
-        return deepcopy(template)
+        return _normalize_audio_manifest_for_runtime(template)
     reference = str(adapter.payload.get("audio_template_ref") or "")
     if not reference:
         raise ValueError(f"Adapter {adapter.adapter_id} has no audio routes.")
@@ -486,7 +504,7 @@ def _audio_template(target: dict) -> dict:
         "enabled": True,
         "target": {
             "game": "The Bazaar",
-            "steam_build": str(catalog_payload["source"]["steam_build"]),
+            "steam_build": RUNTIME_COMPATIBLE_AUDIO_BUILD,
             "supported_builds": deepcopy(
                 catalog_payload.get("supported_builds") or []
             ),
@@ -1577,7 +1595,10 @@ class StudioWorkspace:
                     if audio:
                         remapped = _retarget_audio_manifest_payload(audio, target)
                         if remapped.get("routes"):
-                            _write_json(workspace.audio_manifest_path(), remapped)
+                            _write_json(
+                                workspace.audio_manifest_path(),
+                                _normalize_audio_manifest_for_runtime(remapped),
+                            )
                         else:
                             workspace.state["audio_manifest"] = None
                     # Preserve Spine animation when the chosen target adapter
@@ -1594,6 +1615,14 @@ class StudioWorkspace:
                             "files": [],
                             "runtime_ready": False,
                         }
+                else:
+                    # Same-hero install: still normalize audio-manifest.json so
+                    # BazaarSkinManager.Runtime.dll accepts its steam_build.
+                    audio = workspace.audio_manifest()
+                    if audio and workspace.audio_manifest_path() is not None:
+                        normalized_audio = _normalize_audio_manifest_for_runtime(audio)
+                        if normalized_audio != audio:
+                            _write_json(workspace.audio_manifest_path(), normalized_audio)
                 workspace.save()
                 lite_transforms = workspace.state.get("lite_transforms") or {}
                 portrait_gameplay = workspace.visual_path("portrait_gameplay")

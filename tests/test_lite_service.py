@@ -919,7 +919,58 @@ class LiteSkinServiceTests(unittest.TestCase):
         en_warn = "Spine compatibility mode: Skin_VAN_01a bundle hash changed after a game update"
         zh_warn = translate_runtime_warning(en_warn)
         self.assertIn("兼容模式", zh_warn)
+        bep_warn = "The selected game has a partial BepInEx installation or conflicting loader files. Conflicts: doorstop_config.ini"
+        self.assertIn("BepInEx", translate_runtime_warning(bep_warn))
+        self.assertIn("doorstop_config.ini", translate_runtime_warning(bep_warn))
         self.assertEqual(translate_runtime_warning("一名角色只能安装一个皮肤"), "一名角色只能安装一个皮肤")
+
+    def test_audio_manifest_steam_build_normalized_for_runtime_dll(self) -> None:
+        from unittest.mock import patch
+        import core.mod_studio_core as msc
+
+        archive = _find_sample_spine_zip("ines")
+        if archive is None:
+            self.skipTest("Sample all-in-one ZIP not present")
+
+        info, _ = self.service.import_zip(archive, target_adapter_id="vanessa-default")
+        ws = StudioWorkspace.load(info.workspace_dir)
+        # Verify save_skin_voices writes runtime-accepted steam_build
+        vdata = self.service.get_skin_voices(info.pack_id)
+        if vdata["voices"]:
+            self.service.save_skin_voices(info.pack_id, {"Idle.default": [vdata["voices"][0].file]})
+            saved_manifest = StudioWorkspace.load(info.workspace_dir).audio_manifest()
+            self.assertIn(saved_manifest["target"]["steam_build"], ("24001960", "24570932"))
+
+        # Force workspace audio-manifest back to unsupported 25135007 and verify deploy_assignments normalizes it
+        ws = StudioWorkspace.load(info.workspace_dir)
+        raw_audio = ws.audio_manifest()
+        self.assertIsNotNone(raw_audio)
+        raw_audio["target"]["steam_build"] = "25135007"
+        ws.audio_manifest_path().write_text(
+            json.dumps(raw_audio, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        captured_builds: list[str] = []
+
+        def _fake_deploy_many(workspaces, game_dir=None, *, pvp_player_only=False):
+            for mat_ws in workspaces:
+                mat_ws.build_pack()
+                self.assertEqual(validate_pack(mat_ws.directory), [])
+                am = mat_ws.audio_manifest()
+                captured_builds.append(str(am["target"]["steam_build"]))
+            return {"packs": [], "bepinex": {}, "deployment_warnings": []}
+
+        vanessa_target = self.service._registry.find_by_id("vanessa-default").payload["target"]
+        mak_target = self.service._registry.find_by_id("mak-default").payload["target"]
+        with patch.object(msc.StudioWorkspace, "deploy_many", side_effect=_fake_deploy_many):
+            # Same-hero deploy (Vanessa -> Vanessa)
+            msc.StudioWorkspace.deploy_assignments([(ws, vanessa_target)])
+            # Cross-hero deploy (Vanessa -> Mak)
+            msc.StudioWorkspace.deploy_assignments([(ws, mak_target)])
+
+        self.assertEqual(len(captured_builds), 2)
+        for b in captured_builds:
+            self.assertIn(b, ("24001960", "24570932"))
 
     def test_ui_smoke_custom_target_dropdown(self) -> None:
         from unittest.mock import patch

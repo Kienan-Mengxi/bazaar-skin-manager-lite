@@ -93,6 +93,10 @@ _WARNING_RULES: tuple[tuple[str, str], ...] = (
         "静态立绘回退资源准备失败，其余兼容槽位仍继续生效",
     ),
     (
+        "partial BepInEx installation",
+        "检测到游戏目录存在不完整的 BepInEx 加载器残留（如 doorstop_config.ini / winhttp.dll），请先删除游戏根目录下的冲突文件后重新点击「安装」",
+    ),
+    (
         "incomplete game installation",
         "游戏目录文件不完整，请确认选择了正确的《The Bazaar》安装目录",
     ),
