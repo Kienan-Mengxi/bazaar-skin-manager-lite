@@ -368,3 +368,10 @@ class UpdateDialog(ctk.CTkToplevel):
 
         self.destroy()
         self.parent_app.destroy()
+        try:
+            from core.app_logging import close_logger
+
+            close_logger()
+        except Exception:
+            pass
+        os._exit(0)

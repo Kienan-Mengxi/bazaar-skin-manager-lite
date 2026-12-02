@@ -1066,6 +1066,33 @@ class LiteSkinServiceTests(unittest.TestCase):
         self.assertIn("修复限流", notes)
         self.assertEqual(upd.extract_sha256_from_notes(notes), good_sha)
 
+        # End-to-end test of PowerShell self-replace helper with Chinese directory & EXE name
+        if os.name == "nt":
+            import time
+
+            cn_dir = Path(self._tmp.name) / "皮肤管理器测试目录"
+            cn_dir.mkdir(parents=True, exist_ok=True)
+            old_exe = cn_dir / "大巴扎Mod皮肤管理器.exe"
+            old_exe.write_bytes(b"OLD_EXE_CONTENT_V1")
+            new_exe = upd.updates_dir() / "BazaarSkinManagerLite-9.9.9.exe"
+            new_exe.parent.mkdir(parents=True, exist_ok=True)
+            new_exe.write_bytes(b"NEW_EXE_CONTENT_V2")
+
+            script = upd.launch_self_replace_updater(
+                new_exe,
+                target_exe_override=old_exe,
+                relaunch=False,
+                wait_pids_override=[],
+            )
+            deadline = time.time() + 12.0
+            while time.time() < deadline:
+                if old_exe.read_bytes() == b"NEW_EXE_CONTENT_V2" and not script.exists():
+                    break
+                time.sleep(0.2)
+            self.assertEqual(old_exe.read_bytes(), b"NEW_EXE_CONTENT_V2")
+            self.assertFalse(new_exe.exists())
+            self.assertFalse(script.exists())
+
     def test_ui_smoke_custom_target_dropdown(self) -> None:
         from unittest.mock import patch
         import app as lite_app

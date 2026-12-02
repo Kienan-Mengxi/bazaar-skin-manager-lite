@@ -21,7 +21,7 @@ from typing import Callable
 from app_logging import get_logger
 from paths import data_root
 
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.1.3"
 GITHUB_REPO = "Kienan-Mengxi/bazaar-skin-manager-lite"
 GITHUB_WEB_BASE = "https://github.com"
 GITHUB_RELEASES_PAGE = f"{GITHUB_WEB_BASE}/{GITHUB_REPO}/releases"
@@ -474,55 +474,124 @@ def _ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def launch_self_replace_updater(downloaded_exe: Path) -> Path:
+def _clean_env_for_relaunch() -> dict[str, str]:
+    """Strip PyInstaller bootloader env vars so a relaunched onefile EXE boots cleanly."""
+    env = dict(os.environ)
+    for key in list(env.keys()):
+        upper = key.upper()
+        if upper.startswith("_PYI") or upper.startswith("_MEI"):
+            env.pop(key, None)
+    # Remove _MEIPASS directory from PATH if present
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass and "PATH" in env:
+        meipass_norm = str(Path(meipass).resolve()).casefold()
+        parts = [
+            p for p in env["PATH"].split(os.pathsep)
+            if p and str(Path(p)).rstrip("\\/").casefold() != meipass_norm
+        ]
+        env["PATH"] = os.pathsep.join(parts)
+    for tk_key in ("TCL_LIBRARY", "TK_LIBRARY"):
+        val = env.get(tk_key, "")
+        if meipass and val and str(meipass).casefold() in val.casefold():
+            env.pop(tk_key, None)
+    return env
+
+
+def launch_self_replace_updater(
+    downloaded_exe: Path,
+    *,
+    target_exe_override: Path | None = None,
+    relaunch: bool = True,
+    wait_pids_override: list[int] | None = None,
+) -> Path:
     """Spawn a detached PowerShell helper that replaces the running EXE and restarts it."""
-    if not is_frozen_exe():
+    if target_exe_override is None and not is_frozen_exe():
         raise RuntimeError("当前为源码运行模式，不会覆盖 python.exe；请直接从下载目录运行新版 EXE。")
-    target_exe = Path(sys.executable).resolve()
+    target_exe = (target_exe_override or Path(sys.executable)).resolve()
     downloaded_exe = downloaded_exe.resolve()
     if not downloaded_exe.is_file():
         raise FileNotFoundError(f"找不到已下载的更新文件：{downloaded_exe}")
 
-    script_path = updates_dir() / "apply_update.ps1"
-    pid = os.getpid()
+    upd_dir = updates_dir()
+    upd_dir.mkdir(parents=True, exist_ok=True)
+    script_path = upd_dir / "apply_update.ps1"
+    log_path = upd_dir / "last_update.log"
+
+    # PyInstaller --onefile runs a parent bootloader process + child Python process;
+    # the parent bootloader holds the lock on the EXE until _MEIPASS cleanup completes.
+    if wait_pids_override is not None:
+        wait_pids = list(wait_pids_override)
+    else:
+        wait_pids = [os.getpid()]
+        try:
+            ppid = os.getppid()
+            if ppid and ppid != os.getpid() and target_exe_override is None:
+                wait_pids.append(ppid)
+        except Exception:
+            pass
+    pids_literal = ", ".join(str(p) for p in wait_pids)
+
+    relaunch_block = (
+        'Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)\r\n'
+        if relaunch
+        else ""
+    )
+
     # UTF-8 with BOM ensures Windows PowerShell 5.1 decodes Chinese paths accurately.
     script = (
-        "$ErrorActionPreference = 'SilentlyContinue'\r\n"
-        f"$targetPid = {pid}\r\n"
+        "$ErrorActionPreference = 'Continue'\r\n"
+        f"$waitPids = @({pids_literal})\r\n"
         f"$src = {_ps_quote(str(downloaded_exe))}\r\n"
         f"$dst = {_ps_quote(str(target_exe))}\r\n"
+        f"$log = {_ps_quote(str(log_path))}\r\n"
         "$self = $MyInvocation.MyCommand.Path\r\n"
-        "for ($i = 0; $i -lt 40; $i++) {\r\n"
-        "    if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) { break }\r\n"
+        "function Write-UpdLog($msg) {\r\n"
+        "    try { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $msg) -Encoding UTF8 } catch {}\r\n"
+        "}\r\n"
+        "Write-UpdLog ('Starting update: ' + $src + ' -> ' + $dst + ' (waitPids=' + ($waitPids -join ',') + ')')\r\n"
+        "for ($i = 0; $i -lt 50; $i++) {\r\n"
+        "    $alive = $false\r\n"
+        "    foreach ($wp in $waitPids) {\r\n"
+        "        if (Get-Process -Id $wp -ErrorAction SilentlyContinue) { $alive = $true; break }\r\n"
+        "    }\r\n"
+        "    if (-not $alive) { break }\r\n"
         "    Start-Sleep -Milliseconds 300\r\n"
         "}\r\n"
-        "$copied = $false\r\n"
-        "for ($j = 0; $j -lt 20; $j++) {\r\n"
+        "Start-Sleep -Milliseconds 400\r\n"
+        "$replaced = $false\r\n"
+        "for ($j = 0; $j -lt 30; $j++) {\r\n"
         "    try {\r\n"
         "        Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop\r\n"
-        "        $copied = $true\r\n"
+        "        $replaced = $true\r\n"
         "        break\r\n"
         "    } catch {\r\n"
-        "        Start-Sleep -Milliseconds 400\r\n"
+        "        Write-UpdLog ('Copy attempt ' + ($j + 1) + ' failed: ' + $_.Exception.Message)\r\n"
+        "        Start-Sleep -Milliseconds 500\r\n"
         "    }\r\n"
         "}\r\n"
-        "if ($copied) {\r\n"
+        "if ($replaced) {\r\n"
+        "    Write-UpdLog 'EXE replaced successfully.'\r\n"
         "    Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n"
+        "} else {\r\n"
+        "    Write-UpdLog 'Failed to replace EXE after retries.'\r\n"
         "}\r\n"
-        "Start-Process -FilePath $dst\r\n"
+        f"{relaunch_block}"
         "Remove-Item -LiteralPath $self -Force -ErrorAction SilentlyContinue\r\n"
     )
     script_path.write_text(script, encoding="utf-8-sig")
 
+    # NOTE: Never combine CREATE_NO_WINDOW with DETACHED_PROCESS on Windows (mutually exclusive).
     creationflags = (
         getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        | getattr(subprocess, "DETACHED_PROCESS", 0)
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     )
+    ps_exe = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    ps_cmd = str(ps_exe) if ps_exe.is_file() else "powershell.exe"
     subprocess.Popen(
         [
-            "powershell.exe",
+            ps_cmd,
             "-NoProfile",
+            "-NonInteractive",
             "-ExecutionPolicy",
             "Bypass",
             "-WindowStyle",
@@ -530,13 +599,18 @@ def launch_self_replace_updater(downloaded_exe: Path) -> Path:
             "-File",
             str(script_path),
         ],
+        cwd=str(upd_dir),
+        env=_clean_env_for_relaunch(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         creationflags=creationflags,
         close_fds=True,
     )
     get_logger().info(
-        "Launched self-update helper %s -> %s (pid=%d)",
+        "Launched self-update helper %s -> %s (wait_pids=%s)",
         downloaded_exe,
         target_exe,
-        pid,
+        wait_pids,
     )
     return script_path
