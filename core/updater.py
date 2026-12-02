@@ -1,26 +1,31 @@
 #!/usr/bin/env python3
-"""GitHub Release update checker, SHA-256 verifier, and Windows EXE self-updater."""
+"""GitHub Release update checker (rate-limit-free web primary + API fallback), SHA-256 verifier, and Windows EXE self-updater."""
 
 from __future__ import annotations
 
 import hashlib
+import html as html_lib
 import json
 import os
 import re
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable
 
 from app_logging import get_logger
 from paths import data_root
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 GITHUB_REPO = "Kienan-Mengxi/bazaar-skin-manager-lite"
-GITHUB_RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
+GITHUB_WEB_BASE = "https://github.com"
+GITHUB_RELEASES_PAGE = f"{GITHUB_WEB_BASE}/{GITHUB_REPO}/releases"
+GITHUB_LATEST_WEB = f"{GITHUB_RELEASES_PAGE}/latest"
 GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
 _USER_AGENT = f"BazaarSkinManagerLite/{APP_VERSION}"
@@ -128,12 +133,219 @@ def parse_release_payload(
     )
 
 
-def check_latest_release(
+class _MarkdownBodyExtractor(HTMLParser):
+    """Extract clean readable text from the first <div class='...markdown-body...'>."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._in_md = False
+        self._depth = 0
+        self._done = False
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._done:
+            return
+        if not self._in_md:
+            if tag == "div":
+                cls = dict(attrs).get("class") or ""
+                if "markdown-body" in cls.split():
+                    self._in_md = True
+                    self._depth = 1
+            return
+        if tag == "div":
+            self._depth += 1
+        elif tag in ("h1", "h2", "h3", "h4", "p", "br"):
+            self._parts.append("\n")
+        elif tag == "li":
+            self._parts.append("\n• ")
+
+    def handle_endtag(self, tag: str) -> None:
+        if not self._in_md or self._done:
+            return
+        if tag == "div":
+            self._depth -= 1
+            if self._depth <= 0:
+                self._in_md = False
+                self._done = True
+        elif tag in ("h1", "h2", "h3", "h4", "p", "ul", "ol"):
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._in_md and not self._done:
+            self._parts.append(data)
+
+    def get_text(self) -> str:
+        raw = "".join(self._parts)
+        lines = [re.sub(r"[ \t]+", " ", line).strip() for line in raw.splitlines()]
+        cleaned: list[str] = []
+        for line in lines:
+            if not line and (not cleaned or not cleaned[-1]):
+                continue
+            cleaned.append(line)
+        return "\n".join(cleaned).strip()
+
+
+def _parse_human_size(text: str) -> int:
+    m = re.search(r"(\d+(?:\.\d+)?)\s*(KB|MB|GB|Bytes)\b", text, re.IGNORECASE)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2).upper()
+    mult = {"BYTES": 1, "KB": 1024, "MB": 1024 * 1024, "GB": 1024 * 1024 * 1024}[unit]
+    return int(round(val * mult))
+
+
+def parse_expanded_assets_html(assets_html: str) -> tuple[str | None, str | None, int]:
+    """Parse GitHub's /releases/expanded_assets/<tag> HTML for the EXE download link & size."""
+    matches = re.findall(
+        r'href="([^"]*/releases/download/[^"]+?\.exe)"',
+        assets_html,
+        re.IGNORECASE,
+    )
+    if not matches:
+        return None, None, 0
+    chosen_href = matches[0]
+    for href in matches:
+        if "bazaarskinmanagerlite" in href.lower():
+            chosen_href = href
+            break
+    chosen_href = html_lib.unescape(chosen_href)
+    if chosen_href.startswith("/"):
+        download_url = f"{GITHUB_WEB_BASE}{chosen_href}"
+    else:
+        download_url = chosen_href
+    asset_name = urllib.parse.unquote(download_url.rsplit("/", 1)[-1])
+
+    # Try to pick approximate size near the matched href in the same <li>
+    size_bytes = 0
+    idx = assets_html.find(chosen_href)
+    if idx >= 0:
+        snippet = assets_html[idx : idx + 2500]
+        li_end = snippet.find("</li>")
+        if li_end > 0:
+            snippet = snippet[:li_end]
+        size_bytes = _parse_human_size(snippet)
+    return asset_name, download_url, size_bytes
+
+
+def parse_release_notes_html(page_html: str) -> str:
+    """Extract clean plain-text release notes from a GitHub /releases/tag/<tag> HTML page."""
+    parser = _MarkdownBodyExtractor()
+    parser.feed(page_html)
+    return parser.get_text()
+
+
+def _check_latest_via_web(
+    *,
+    current_version: str = APP_VERSION,
+    timeout: float = 10.0,
+) -> ReleaseUpdateInfo:
+    """Query github.com/releases/latest directly (exempt from api.github.com 60/hr rate limit)."""
+    req = urllib.request.Request(
+        GITHUB_LATEST_WEB,
+        headers={
+            "Accept": "application/json",
+            "User-Agent": _USER_AGENT,
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+        raw = resp.read().decode("utf-8", errors="replace")
+
+    tag = ""
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            tag = str(data.get("tag_name") or "").strip()
+    except json.JSONDecodeError:
+        pass
+
+    if not tag:
+        m = re.search(r"/releases/tag/([^/?#]+)", final_url)
+        if m:
+            tag = urllib.parse.unquote(m.group(1)).strip()
+
+    if not tag:
+        raise RuntimeError("未能从 GitHub 网页解析最新版本号。")
+
+    version = tag.lstrip("vV") or "0.0.0"
+    html_url = f"{GITHUB_RELEASES_PAGE}/tag/{urllib.parse.quote(tag)}"
+    newer = is_version_newer(version, current_version)
+
+    # Already on latest version -> no extra requests needed!
+    if not newer:
+        return ReleaseUpdateInfo(
+            tag_name=tag,
+            version=version,
+            title=f"大巴扎Mod皮肤管理器 {tag}",
+            body="",
+            html_url=html_url,
+            asset_name=None,
+            download_url=None,
+            asset_size=0,
+            expected_sha256=None,
+            is_newer=False,
+        )
+
+    # Fetch asset list & release notes from web endpoints (also exempt from REST API rate limit)
+    asset_name: str | None = None
+    download_url: str | None = None
+    asset_size = 0
+    try:
+        assets_url = f"{GITHUB_RELEASES_PAGE}/expanded_assets/{urllib.parse.quote(tag)}"
+        a_req = urllib.request.Request(
+            assets_url,
+            headers={"Accept": "text/html", "User-Agent": _USER_AGENT},
+            method="GET",
+        )
+        with urllib.request.urlopen(a_req, timeout=timeout) as a_resp:
+            assets_html = a_resp.read().decode("utf-8", errors="replace")
+        asset_name, download_url, asset_size = parse_expanded_assets_html(assets_html)
+    except Exception as exc:
+        get_logger().info("解析 expanded_assets 失败，回退默认下载地址: %s", exc)
+
+    if not download_url:
+        asset_name = f"BazaarSkinManagerLite-{tag}.exe"
+        download_url = (
+            f"{GITHUB_RELEASES_PAGE}/download/{urllib.parse.quote(tag)}/"
+            f"{urllib.parse.quote(asset_name)}"
+        )
+
+    body = ""
+    try:
+        page_req = urllib.request.Request(
+            html_url,
+            headers={"Accept": "text/html", "User-Agent": _USER_AGENT},
+            method="GET",
+        )
+        with urllib.request.urlopen(page_req, timeout=timeout) as p_resp:
+            page_html = p_resp.read().decode("utf-8", errors="replace")
+        body = parse_release_notes_html(page_html)
+    except Exception as exc:
+        get_logger().info("读取 Release 网页日志失败: %s", exc)
+
+    return ReleaseUpdateInfo(
+        tag_name=tag,
+        version=version,
+        title=f"大巴扎Mod皮肤管理器 {tag}",
+        body=body,
+        html_url=html_url,
+        asset_name=asset_name,
+        download_url=download_url,
+        asset_size=asset_size,
+        expected_sha256=extract_sha256_from_notes(body),
+        is_newer=True,
+    )
+
+
+def _check_latest_via_api(
     *,
     current_version: str = APP_VERSION,
     timeout: float = 8.0,
 ) -> ReleaseUpdateInfo:
-    """Fetch latest release metadata from GitHub API."""
+    """Fallback query via GitHub REST API."""
     req = urllib.request.Request(
         GITHUB_LATEST_API,
         headers={
@@ -143,25 +355,39 @@ def check_latest_release(
         },
         method="GET",
     )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise RuntimeError("GitHub 返回的版本信息无效。")
+    return parse_release_payload(payload, current_version=current_version)
+
+
+def check_latest_release(
+    *,
+    current_version: str = APP_VERSION,
+    timeout: float = 10.0,
+) -> ReleaseUpdateInfo:
+    """Fetch latest release metadata: uses rate-limit-free web endpoint first, REST API as fallback."""
+    web_err: Exception | None = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        return _check_latest_via_web(current_version=current_version, timeout=timeout)
+    except Exception as exc:
+        web_err = exc
+        get_logger().info("网页通道检查更新失败，尝试 API 通道: %s", exc)
+
+    try:
+        return _check_latest_via_api(current_version=current_version, timeout=timeout)
     except urllib.error.HTTPError as err:
         if err.code == 403:
-            raise RuntimeError("GitHub API 请求频率受限，请稍后再试或前往浏览器手动查看。") from err
+            raise RuntimeError("当前网络访问 GitHub 受限（HTTP 403），请稍后再试或使用浏览器打开查看。") from err
         if err.code == 404:
             raise RuntimeError("尚未在 GitHub 找到可用的发布版本。") from err
         raise RuntimeError(f"连接 GitHub 失败（HTTP {err.code}），请检查网络或代理设置。") from err
     except (urllib.error.URLError, TimeoutError, OSError) as err:
-        raise RuntimeError(f"无法连接 GitHub 检查更新（{err}），请检查网络或代理设置。") from err
-
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as err:
-        raise RuntimeError("GitHub 返回的版本信息格式异常。") from err
-    if not isinstance(payload, dict):
-        raise RuntimeError("GitHub 返回的版本信息无效。")
-    return parse_release_payload(payload, current_version=current_version)
+        raise RuntimeError(
+            f"无法连接 GitHub 检查更新（{web_err or err}），请检查网络或代理设置。"
+        ) from err
 
 
 def updates_dir() -> Path:

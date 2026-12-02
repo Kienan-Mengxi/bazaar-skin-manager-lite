@@ -1047,6 +1047,25 @@ class LiteSkinServiceTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 upd.download_release_exe(bad_info)
 
+        # Verify web-first HTML parsing (rate-limit-free expanded_assets & release page)
+        sample_assets_html = (
+            '<li><a href="/Kienan-Mengxi/bazaar-skin-manager-lite/releases/download/'
+            'v9.9.9/BazaarSkinManagerLite-v9.9.9.exe">EXE</a><span>27.1 MB</span></li>'
+        )
+        aname, aurl, asize = upd.parse_expanded_assets_html(sample_assets_html)
+        self.assertEqual(aname, "BazaarSkinManagerLite-v9.9.9.exe")
+        self.assertTrue(aurl.startswith("https://github.com/"))
+        self.assertGreater(asize, 25 * 1024 * 1024)
+
+        sample_page_html = (
+            '<html><body><div class="markdown-body my-3"><h2>v9.9.9</h2>'
+            f'<ul><li>修复限流</li><li>SHA-256: <code>{good_sha}</code></li></ul>'
+            '</div></body></html>'
+        )
+        notes = upd.parse_release_notes_html(sample_page_html)
+        self.assertIn("修复限流", notes)
+        self.assertEqual(upd.extract_sha256_from_notes(notes), good_sha)
+
     def test_ui_smoke_custom_target_dropdown(self) -> None:
         from unittest.mock import patch
         import app as lite_app
