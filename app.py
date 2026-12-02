@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import traceback
+import webbrowser
 from dataclasses import replace
 from pathlib import Path
 from tkinter import filedialog, messagebox
@@ -39,7 +40,14 @@ from core.lite_service import (
     PackInfo,
 )
 from core.paths import app_icon_path, app_log_path
+from core.updater import (
+    APP_VERSION,
+    GITHUB_RELEASES_PAGE,
+    ReleaseUpdateInfo,
+    check_latest_release,
+)
 from ui.settings_dialog import SkinSettingsDialog
+from ui.update_dialog import UpdateDialog
 from ui.theme import (
     ACCENT_BLUE,
     ACCENT_BLUE_HOVER,
@@ -78,7 +86,7 @@ from ui.theme import (
 )
 
 # Re-export for callers/tests importing from app
-__all__ = ["BazaarSkinLiteApp", "SkinSettingsDialog", "main"]
+__all__ = ["BazaarSkinLiteApp", "SkinSettingsDialog", "UpdateDialog", "main"]
 
 _pil_font = pil_font
 
@@ -155,6 +163,12 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._refresh_poll_job: str | None = None
         self._startup_refresh_job: str | None = None
 
+        self._checking_update = False
+        self._available_update: ReleaseUpdateInfo | None = None
+        self._pending_update_result: tuple[bool, ReleaseUpdateInfo | None, str | None] | None = None
+        self._update_poll_job: str | None = None
+        self._startup_update_job: str | None = None
+
         self.game_status: GameStatus | None = None
         self.packs: list[PackInfo] = []
         self.selected_pack_ids: set[str] = set()
@@ -170,9 +184,18 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._update_buttons()
         self.status_label.configure(text="正在检测游戏目录与皮肤列表…", text_color=TEXT_SECONDARY)
         self._startup_refresh_job = self.after(20, self.refresh_async)
+        if os.environ.get("BAZAAR_SKIN_LITE_DISABLE_UPDATE_CHECK") != "1":
+            self._startup_update_job = self.after(
+                1500, lambda: self.check_updates_async(silent=True)
+            )
 
     def destroy(self) -> None:
-        for attr in ("_startup_refresh_job", "_refresh_poll_job"):
+        for attr in (
+            "_startup_refresh_job",
+            "_refresh_poll_job",
+            "_startup_update_job",
+            "_update_poll_job",
+        ):
             job = getattr(self, attr, None)
             if job is not None:
                 try:
@@ -182,6 +205,7 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 setattr(self, attr, None)
         self._refresh_generation += 1
         self._pending_refresh_result = None
+        self._pending_update_result = None
         super().destroy()
 
     def _on_close_requested(self) -> bool:
@@ -207,15 +231,40 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         header.grid(row=0, column=0, sticky="ew", padx=22, pady=(18, 10))
         header.grid_columnconfigure(1, weight=1)
 
+        title_left = ctk.CTkFrame(header, fg_color="transparent")
+        title_left.grid(row=0, column=0, sticky="w")
+
         ctk.CTkLabel(
-            header,
+            title_left,
             text=APP_TITLE,
             font=(FONT_FAMILY, 20, "bold"),
             text_color=TEXT_PRIMARY,
-        ).grid(row=0, column=0, sticky="w")
+        ).pack(side="left")
+
+        ctk.CTkLabel(
+            title_left,
+            text=f"v{APP_VERSION}",
+            font=(FONT_FAMILY, 11),
+            text_color=TEXT_MUTED,
+        ).pack(side="left", padx=(8, 0), pady=(5, 0))
 
         right_header = ctk.CTkFrame(header, fg_color="transparent")
         right_header.grid(row=0, column=2, sticky="e")
+
+        self.update_pill = ctk.CTkButton(
+            right_header,
+            text="",
+            height=28,
+            width=116,
+            font=(FONT_FAMILY, 11, "bold"),
+            fg_color=TAG_DEPLOYED_BG,
+            hover_color="#164234",
+            border_width=1,
+            border_color="#1D5C47",
+            text_color=TAG_DEPLOYED_TEXT,
+            corner_radius=12,
+            command=self._open_available_update,
+        )
 
         self.deploy_badge = ctk.CTkLabel(
             right_header,
@@ -228,6 +277,22 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             pady=4,
         )
         self.deploy_badge.pack(side="left", padx=(0, 8))
+
+        self.btn_check_update = ctk.CTkButton(
+            right_header,
+            text="检查更新",
+            width=74,
+            height=28,
+            font=(FONT_FAMILY, 11),
+            fg_color=BG_CARD,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_SECONDARY,
+            corner_radius=8,
+            command=lambda: self.check_updates_async(silent=False),
+        )
+        self.btn_check_update.pack(side="left", padx=(0, 8))
 
         self.btn_open_data = ctk.CTkButton(
             right_header,
@@ -1065,6 +1130,9 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             state="disabled" if (self.busy or self._refreshing) else "normal"
         )
         self.btn_open_data.configure(state=state_normal)
+        self.btn_check_update.configure(
+            state="disabled" if (self.busy or self._checking_update) else "normal"
+        )
         self.pvp_player_only_switch.configure(state=state_normal)
         self.select_all_cb.configure(
             state="normal" if (not self.busy and bool(assigned_ids)) else "disabled"
@@ -1506,6 +1574,97 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         self._run_async("正在还原原版…", self.service.undeploy_all, _done)
 
+    # ---- GitHub Auto-Update ----------------------------------------------
+
+    def check_updates_async(self, *, silent: bool = False) -> None:
+        """Check GitHub Releases for a newer version in a background thread."""
+        self._startup_update_job = None
+        if self._checking_update:
+            return
+        self._checking_update = True
+        self._pending_update_result = None
+        if not silent:
+            self.btn_check_update.configure(text="检查中…", state="disabled")
+            self.status_label.configure(text="正在连接 GitHub 检查更新…", text_color=TEXT_SECONDARY)
+
+        def _worker() -> None:
+            try:
+                info = check_latest_release(current_version=APP_VERSION)
+            except Exception as exc:
+                get_logger().info("检查更新失败 (silent=%s): %s", silent, exc)
+                self._pending_update_result = (silent, None, str(exc))
+            else:
+                self._pending_update_result = (silent, info, None)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        self._schedule_update_poll()
+
+    def _schedule_update_poll(self) -> None:
+        if self._update_poll_job is not None:
+            try:
+                self.after_cancel(self._update_poll_job)
+            except Exception:
+                pass
+        self._update_poll_job = self.after(120, self._poll_update_check)
+
+    def _poll_update_check(self) -> None:
+        self._update_poll_job = None
+        if not self.winfo_exists():
+            return
+        pending = self._pending_update_result
+        if pending is None:
+            if self._checking_update:
+                self._schedule_update_poll()
+            return
+        self._pending_update_result = None
+        self._checking_update = False
+        self.btn_check_update.configure(text="检查更新")
+        self._update_buttons()
+
+        silent, info, err = pending
+        if err is not None or info is None:
+            if not silent:
+                self.status_label.configure(text="检查更新失败", text_color=TAG_WARN_TEXT)
+                if messagebox.askyesno(
+                    "检查更新失败",
+                    f"{err or '无法连接 GitHub。'}\n\n是否使用浏览器打开 GitHub Releases 页面手动查看？",
+                    parent=self,
+                ):
+                    try:
+                        webbrowser.open(GITHUB_RELEASES_PAGE)
+                    except Exception:
+                        pass
+            return
+
+        if info.is_newer:
+            self._available_update = info
+            self.update_pill.configure(text=f"发现新版 {info.tag_name}")
+            if not self.update_pill.winfo_manager():
+                self.update_pill.pack(side="left", padx=(0, 8), before=self.deploy_badge)
+            if not silent:
+                self.status_label.configure(
+                    text=f"发现新版本 {info.tag_name}",
+                    text_color=TAG_DEPLOYED_TEXT,
+                )
+                UpdateDialog(self, info)
+        else:
+            if not silent:
+                self.status_label.configure(
+                    text=f"当前已是最新版本 (v{APP_VERSION})",
+                    text_color=TAG_DEPLOYED_TEXT,
+                )
+                messagebox.showinfo(
+                    "已是最新版本",
+                    f"当前版本 v{APP_VERSION} 已是最新（GitHub 最新版本：{info.tag_name}）。",
+                    parent=self,
+                )
+
+    def _open_available_update(self) -> None:
+        if self._available_update is not None:
+            UpdateDialog(self, self._available_update)
+        else:
+            self.check_updates_async(silent=False)
+
 
 def _run_self_check(output_file: Path | None = None) -> int:
     """Verify bundled resources, dependencies, and isolated service inside EXE."""
@@ -1514,6 +1673,7 @@ def _run_self_check(output_file: Path | None = None) -> int:
     from core.app_logging import get_logger as _get_logger  # noqa: F401
     from core.spine_gl_renderer import SpineGLRenderer  # noqa: F401
     from core.spine_runtime import SpineSkeletonRuntime  # noqa: F401
+    from core.updater import APP_VERSION as _AppVer  # noqa: F401
     from core.voice_catalog import VOICE_SLOT_ORDER  # noqa: F401
     from core.paths import (
         adapters_dir,
@@ -1526,10 +1686,12 @@ def _run_self_check(output_file: Path | None = None) -> int:
     )
     from ui.settings_dialog import SkinSettingsDialog as _Dlg  # noqa: F401
     from ui.theme import APP_TITLE as _Title  # noqa: F401
+    from ui.update_dialog import UpdateDialog as _UpdDlg  # noqa: F401
 
     svc = LiteSkinService()
     report = {
         "ok": True,
+        "app_version": _AppVer,
         "frozen": bool(getattr(sys, "frozen", False)),
         "adapters_count": len(svc.supported_adapters()),
         "hero_options": [o.display_name for o in svc.hero_options()],

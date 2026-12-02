@@ -80,7 +80,9 @@ class LiteSkinServiceTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self._prev_env = os.environ.get("BAZAAR_SKIN_LITE_DATA_DIR")
+        self._prev_upd_env = os.environ.get("BAZAAR_SKIN_LITE_DISABLE_UPDATE_CHECK")
         os.environ["BAZAAR_SKIN_LITE_DATA_DIR"] = self._tmp.name
+        os.environ["BAZAAR_SKIN_LITE_DISABLE_UPDATE_CHECK"] = "1"
         self.service = LiteSkinService()
 
     def tearDown(self) -> None:
@@ -91,6 +93,10 @@ class LiteSkinServiceTests(unittest.TestCase):
             os.environ.pop("BAZAAR_SKIN_LITE_DATA_DIR", None)
         else:
             os.environ["BAZAAR_SKIN_LITE_DATA_DIR"] = self._prev_env
+        if self._prev_upd_env is None:
+            os.environ.pop("BAZAAR_SKIN_LITE_DISABLE_UPDATE_CHECK", None)
+        else:
+            os.environ["BAZAAR_SKIN_LITE_DISABLE_UPDATE_CHECK"] = self._prev_upd_env
         self._tmp.cleanup()
 
     def test_bundled_resources_and_eight_hero_options(self) -> None:
@@ -971,6 +977,75 @@ class LiteSkinServiceTests(unittest.TestCase):
         self.assertEqual(len(captured_builds), 2)
         for b in captured_builds:
             self.assertIn(b, ("24001960", "24570932"))
+
+    def test_updater_version_parsing_sha256_and_download(self) -> None:
+        import io
+        from unittest.mock import patch
+        from core import updater as upd
+
+        self.assertEqual(upd.parse_version("v2.1.0"), (2, 1, 0))
+        self.assertTrue(upd.is_version_newer("2.1.1", "2.1.0"))
+        self.assertTrue(upd.is_version_newer("v2.10.0", "2.2.9"))
+        self.assertFalse(upd.is_version_newer("2.1.0", "2.1.0"))
+        self.assertFalse(upd.is_version_newer("2.0.9", "2.1.0"))
+
+        fake_exe_bytes = b"MZ" + (b"\x00" * (upd._MIN_VALID_EXE_BYTES + 1024))
+        good_sha = _sha256_bytes(fake_exe_bytes)
+        payload = {
+            "tag_name": "v9.9.9",
+            "name": "大巴扎Mod皮肤管理器 v9.9.9",
+            "html_url": "https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases/tag/v9.9.9",
+            "body": f"## 更新内容\n- SHA-256：`{good_sha}`\n",
+            "assets": [
+                {
+                    "name": "notes.txt",
+                    "size": 120,
+                    "browser_download_url": "https://example.invalid/notes.txt",
+                },
+                {
+                    "name": "BazaarSkinManagerLite-v9.9.9.exe",
+                    "size": len(fake_exe_bytes),
+                    "browser_download_url": "https://example.invalid/BazaarSkinManagerLite-v9.9.9.exe",
+                },
+            ],
+        }
+        info = upd.parse_release_payload(payload, current_version="2.1.0")
+        self.assertTrue(info.is_newer)
+        self.assertEqual(info.asset_name, "BazaarSkinManagerLite-v9.9.9.exe")
+        self.assertEqual(info.expected_sha256, good_sha)
+
+        class _FakeResp(io.BytesIO):
+            def __init__(self, raw: bytes) -> None:
+                super().__init__(raw)
+                self.headers = {"Content-Length": str(len(raw))}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+        progress_ticks: list[tuple[int, int]] = []
+        with patch.object(
+            upd.urllib.request, "urlopen", return_value=_FakeResp(fake_exe_bytes)
+        ):
+            out = upd.download_release_exe(
+                info, progress_cb=lambda d, t: progress_ticks.append((d, t))
+            )
+        self.assertTrue(out.is_file())
+        self.assertEqual(out.stat().st_size, len(fake_exe_bytes))
+        self.assertGreater(len(progress_ticks), 0)
+
+        # Bad SHA-256 must reject and clean up partial file
+        bad_info = upd.parse_release_payload(
+            {**payload, "body": f"SHA-256: {'0' * 64}"},
+            current_version="2.1.0",
+        )
+        with patch.object(
+            upd.urllib.request, "urlopen", return_value=_FakeResp(fake_exe_bytes)
+        ):
+            with self.assertRaises(RuntimeError):
+                upd.download_release_exe(bad_info)
 
     def test_ui_smoke_custom_target_dropdown(self) -> None:
         from unittest.mock import patch

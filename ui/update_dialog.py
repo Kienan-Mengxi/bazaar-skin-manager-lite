@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Minimalist dark-mode GitHub Release update dialog with progress bar & self-update."""
+
+from __future__ import annotations
+
+import os
+import threading
+import webbrowser
+from pathlib import Path
+from tkinter import messagebox
+
+import customtkinter as ctk
+
+from core.app_logging import get_logger
+from core.updater import (
+    APP_VERSION,
+    ReleaseUpdateInfo,
+    download_release_exe,
+    is_frozen_exe,
+    launch_self_replace_updater,
+)
+from ui.theme import (
+    ACCENT_BLUE,
+    ACCENT_BLUE_HOVER,
+    BG_CARD,
+    BG_CARD_HOVER,
+    BG_DROP,
+    BG_ROOT,
+    BORDER_SUBTLE,
+    DANGER_TEXT,
+    FONT_FAMILY,
+    TAG_DEPLOYED_BG,
+    TAG_DEPLOYED_TEXT,
+    TAG_HERO_BG,
+    TAG_HERO_TEXT,
+    TEXT_MUTED,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+    apply_window_icon,
+)
+
+
+def _format_mb(num_bytes: int) -> str:
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
+class UpdateDialog(ctk.CTkToplevel):
+    """Modal dialog presenting GitHub Release notes and one-click download/replace."""
+
+    def __init__(self, parent, info: ReleaseUpdateInfo) -> None:
+        super().__init__(parent)
+        self.parent_app = parent
+        self.info = info
+        self._downloading = False
+        self._cancel_requested = False
+        self._progress_state: tuple[int, int] = (0, info.asset_size)
+        self._download_result: tuple[Path | None, str | None] | None = None
+        self._poll_job: str | None = None
+
+        self.title(f"发现新版本 {info.tag_name}")
+        self.geometry("560x440")
+        self.minsize(500, 380)
+        self.configure(fg_color=BG_ROOT)
+        self.transient(parent)
+        self.grab_set()
+        apply_window_icon(self)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        # Header
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 10))
+        header.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            header,
+            text=f"发现新版本：{self.info.tag_name}",
+            font=(FONT_FAMILY, 17, "bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+
+        meta_row = ctk.CTkFrame(header, fg_color="transparent")
+        meta_row.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+
+        ctk.CTkLabel(
+            meta_row,
+            text=f"当前 v{APP_VERSION}  →  最新 v{self.info.version}",
+            font=(FONT_FAMILY, 11, "bold"),
+            fg_color=TAG_DEPLOYED_BG,
+            text_color=TAG_DEPLOYED_TEXT,
+            corner_radius=6,
+            padx=8,
+            pady=2,
+        ).pack(side="left", padx=(0, 8))
+
+        if self.info.asset_size > 0:
+            ctk.CTkLabel(
+                meta_row,
+                text=f"安装包约 {_format_mb(self.info.asset_size)}",
+                font=(FONT_FAMILY, 11),
+                fg_color=TAG_HERO_BG,
+                text_color=TAG_HERO_TEXT,
+                corner_radius=6,
+                padx=8,
+                pady=2,
+            ).pack(side="left")
+
+        # Release notes card
+        notes_card = ctk.CTkFrame(
+            self,
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            corner_radius=12,
+        )
+        notes_card.grid(row=1, column=0, sticky="nsew", padx=20, pady=(0, 12))
+        notes_card.grid_columnconfigure(0, weight=1)
+        notes_card.grid_rowconfigure(0, weight=1)
+
+        self.notes_box = ctk.CTkTextbox(
+            notes_card,
+            font=(FONT_FAMILY, 12),
+            fg_color="transparent",
+            text_color=TEXT_PRIMARY,
+            wrap="word",
+            border_width=0,
+        )
+        self.notes_box.grid(row=0, column=0, sticky="nsew", padx=10, pady=10)
+        notes_text = self.info.body or "该版本包含稳定性与体验更新，建议升级至最新版本。"
+        self.notes_box.insert("1.0", notes_text)
+        self.notes_box.configure(state="disabled")
+
+        # Progress section
+        prog_box = ctk.CTkFrame(self, fg_color="transparent")
+        prog_box.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 10))
+        prog_box.grid_columnconfigure(0, weight=1)
+
+        self.status_label = ctk.CTkLabel(
+            prog_box,
+            text="更新会自动保留本地皮肤库与全部设置（data 目录不受影响）。",
+            font=(FONT_FAMILY, 11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        )
+        self.status_label.grid(row=0, column=0, sticky="ew")
+
+        self.progress_bar = ctk.CTkProgressBar(
+            prog_box,
+            mode="determinate",
+            height=6,
+            fg_color="#232A38",
+            progress_color=ACCENT_BLUE,
+        )
+        self.progress_bar.set(0.0)
+
+        # Action bar
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 18))
+        footer.grid_columnconfigure(0, weight=1)
+
+        self.btn_browser = ctk.CTkButton(
+            footer,
+            text="浏览器打开",
+            width=96,
+            height=34,
+            font=(FONT_FAMILY, 12),
+            fg_color=BG_CARD,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_SECONDARY,
+            corner_radius=9,
+            command=self._open_in_browser,
+        )
+        self.btn_browser.grid(row=0, column=0, sticky="w")
+
+        right_btns = ctk.CTkFrame(footer, fg_color="transparent")
+        right_btns.grid(row=0, column=1, sticky="e")
+
+        self.btn_cancel = ctk.CTkButton(
+            right_btns,
+            text="稍后提醒",
+            width=88,
+            height=34,
+            font=(FONT_FAMILY, 12),
+            fg_color=BG_DROP,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_SECONDARY,
+            corner_radius=9,
+            command=self._on_close,
+        )
+        self.btn_cancel.pack(side="left", padx=(0, 8))
+
+        can_direct_download = bool(self.info.download_url)
+        self.btn_download = ctk.CTkButton(
+            right_btns,
+            text="立即下载并更新" if is_frozen_exe() else "下载新版 EXE",
+            width=136,
+            height=34,
+            font=(FONT_FAMILY, 12, "bold"),
+            fg_color=ACCENT_BLUE if can_direct_download else BG_CARD,
+            hover_color=ACCENT_BLUE_HOVER if can_direct_download else BG_CARD_HOVER,
+            text_color="#FFFFFF" if can_direct_download else TEXT_MUTED,
+            corner_radius=9,
+            state="normal" if can_direct_download else "disabled",
+            command=self._start_download,
+        )
+        self.btn_download.pack(side="left")
+
+    def destroy(self) -> None:
+        self._cancel_requested = True
+        if self._poll_job is not None:
+            try:
+                self.after_cancel(self._poll_job)
+            except Exception:
+                pass
+            self._poll_job = None
+        super().destroy()
+
+    def _open_in_browser(self) -> None:
+        try:
+            webbrowser.open(self.info.html_url)
+        except Exception as exc:
+            messagebox.showerror("无法打开浏览器", str(exc), parent=self)
+
+    def _on_close(self) -> None:
+        if self._downloading:
+            if not messagebox.askyesno("取消下载", "正在下载更新，确定取消并关闭窗口？", parent=self):
+                return
+            self._cancel_requested = True
+        self.destroy()
+
+    def _start_download(self) -> None:
+        if self._downloading:
+            return
+        if getattr(self.parent_app, "busy", False):
+            messagebox.showwarning(
+                "请稍候",
+                "主窗口正在执行安装、还原或导入操作，请等待完成后再更新。",
+                parent=self,
+            )
+            return
+        self._downloading = True
+        self._cancel_requested = False
+        self._download_result = None
+        self._progress_state = (0, self.info.asset_size)
+        self.btn_download.configure(state="disabled", text="正在下载…")
+        self.btn_cancel.configure(text="取消下载")
+        self.progress_bar.set(0.0)
+        self.progress_bar.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+        self.status_label.configure(text="正在连接 GitHub 下载新版程序…", text_color=TEXT_PRIMARY)
+
+        def _on_progress(downloaded: int, total: int) -> None:
+            self._progress_state = (downloaded, total)
+
+        def _worker() -> None:
+            try:
+                path = download_release_exe(
+                    self.info,
+                    progress_cb=_on_progress,
+                    cancel_check=lambda: self._cancel_requested,
+                )
+            except Exception as exc:
+                get_logger().warning("下载更新失败: %s", exc, exc_info=True)
+                self._download_result = (None, str(exc))
+            else:
+                self._download_result = (path, None)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        self._schedule_poll()
+
+    def _schedule_poll(self) -> None:
+        if self._poll_job is not None:
+            try:
+                self.after_cancel(self._poll_job)
+            except Exception:
+                pass
+        self._poll_job = self.after(80, self._poll_download)
+
+    def _poll_download(self) -> None:
+        self._poll_job = None
+        if not self.winfo_exists():
+            return
+        done_bytes, total_bytes = self._progress_state
+        if total_bytes > 0:
+            ratio = max(0.0, min(1.0, done_bytes / float(total_bytes)))
+            self.progress_bar.set(ratio)
+            pct = int(round(ratio * 100))
+            self.status_label.configure(
+                text=f"正在下载：{_format_mb(done_bytes)} / {_format_mb(total_bytes)}（{pct}%）",
+                text_color=TEXT_PRIMARY,
+            )
+        elif done_bytes > 0:
+            self.status_label.configure(
+                text=f"正在下载：{_format_mb(done_bytes)}…",
+                text_color=TEXT_PRIMARY,
+            )
+
+        res = self._download_result
+        if res is None:
+            if self._downloading:
+                self._schedule_poll()
+            return
+
+        self._downloading = False
+        downloaded_path, err = res
+        if err is not None or downloaded_path is None:
+            self.btn_download.configure(
+                state="normal",
+                text="重试下载",
+            )
+            self.btn_cancel.configure(text="稍后提醒")
+            self.status_label.configure(text=f"下载失败：{err}", text_color=DANGER_TEXT)
+            if not self._cancel_requested:
+                messagebox.showerror(
+                    "更新下载失败",
+                    f"{err}\n\n也可以点击「浏览器打开」前往 GitHub Releases 手动下载。",
+                    parent=self,
+                )
+            return
+
+        self.progress_bar.set(1.0)
+        self.status_label.configure(text="校验通过，准备应用更新…", text_color=TAG_DEPLOYED_TEXT)
+        self._apply_downloaded_update(downloaded_path)
+
+    def _apply_downloaded_update(self, downloaded_path: Path) -> None:
+        if not is_frozen_exe():
+            messagebox.showinfo(
+                "下载完成",
+                f"新版 EXE 已下载至：\n{downloaded_path}\n\n（当前为源码运行模式，不会自动覆盖 python.exe。）",
+                parent=self,
+            )
+            if os.name == "nt":
+                try:
+                    os.startfile(str(downloaded_path.parent))
+                except Exception:
+                    pass
+            self.destroy()
+            return
+
+        if getattr(self.parent_app, "busy", False):
+            messagebox.showwarning(
+                "请稍候",
+                "主窗口正在执行操作，请等待完成后重新点击更新。",
+                parent=self,
+            )
+            self.btn_download.configure(state="normal", text="立即应用更新")
+            return
+
+        try:
+            launch_self_replace_updater(downloaded_path)
+        except Exception as exc:
+            get_logger().error("启动自动更新脚本失败: %s", exc, exc_info=True)
+            messagebox.showerror(
+                "无法自动替换",
+                f"{exc}\n\n已下载的文件位于：\n{downloaded_path}",
+                parent=self,
+            )
+            return
+
+        self.destroy()
+        self.parent_app.destroy()

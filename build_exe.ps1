@@ -59,9 +59,12 @@ New-Item -ItemType Directory -Force -Path $distDir, $workDir, $specDir | Out-Nul
     --hidden-import voice_catalog `
     --hidden-import core.voice_catalog `
     --hidden-import lite_service `
+    --hidden-import updater `
+    --hidden-import core.updater `
     --hidden-import ui `
     --hidden-import ui.theme `
     --hidden-import ui.settings_dialog `
+    --hidden-import ui.update_dialog `
     --add-binary "$fmodDll;fmod_toolkit\libfmod\Windows\x64" `
     --add-data "$root\resources;resources" `
     $entry
