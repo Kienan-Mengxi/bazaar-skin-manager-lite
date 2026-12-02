@@ -1093,6 +1093,64 @@ class LiteSkinServiceTests(unittest.TestCase):
             self.assertFalse(new_exe.exists())
             self.assertFalse(script.exists())
 
+    def test_cleanup_redundant_installers_safety_and_thoroughness(self) -> None:
+        from core import updater as upd
+
+        # Populate data/updates/ with stale files + log
+        udir = upd.updates_dir()
+        udir.mkdir(parents=True, exist_ok=True)
+        stale_exe = udir / "BazaarSkinManagerLite-2.1.2.exe"
+        stale_part = udir / "BazaarSkinManagerLite-2.1.3.exe.part"
+        stale_ps1 = udir / "apply_update.ps1"
+        keep_log = udir / "last_update.log"
+        stale_exe.write_bytes(b"A" * 2048)
+        stale_part.write_bytes(b"B" * 1024)
+        stale_ps1.write_text("# old script", encoding="utf-8")
+        keep_log.write_text("log line", encoding="utf-8")
+
+        # Populate simulated app_dir with mix of old, current, newer, and unrelated EXEs
+        sim_app_dir = Path(self._tmp.name) / "sim_app"
+        sim_app_dir.mkdir(parents=True, exist_ok=True)
+        running_exe = sim_app_dir / "大巴扎Mod皮肤管理器.exe"
+        old_ver_exe = sim_app_dir / "BazaarSkinManagerLite-v2.1.1.exe"
+        same_ver_dup = sim_app_dir / "BazaarSkinManagerLite-2.1.4.exe"
+        newer_ver_exe = sim_app_dir / "BazaarSkinManagerLite-v2.2.0.exe"
+        unrelated_exe = sim_app_dir / "OtherTool.exe"
+        for f in (running_exe, old_ver_exe, same_ver_dup, newer_ver_exe, unrelated_exe):
+            f.write_bytes(b"X" * 1024)
+
+        report = upd.cleanup_redundant_installers(
+            current_version="2.1.4",
+            scan_app_dir=True,
+            current_exe_override=running_exe,
+            app_dir_override=sim_app_dir,
+        )
+        removed_names = {p.name for p in report.removed_files}
+        self.assertIn("BazaarSkinManagerLite-2.1.2.exe", removed_names)
+        self.assertIn("BazaarSkinManagerLite-2.1.3.exe.part", removed_names)
+        self.assertIn("apply_update.ps1", removed_names)
+        self.assertIn("BazaarSkinManagerLite-v2.1.1.exe", removed_names)
+        self.assertIn("BazaarSkinManagerLite-2.1.4.exe", removed_names)
+        self.assertGreater(report.freed_bytes, 0)
+
+        # Verify safety guards kept all protected files intact
+        self.assertTrue(keep_log.is_file())
+        self.assertTrue(running_exe.is_file())
+        self.assertTrue(newer_ver_exe.is_file())
+        self.assertTrue(unrelated_exe.is_file())
+
+        # Also verify when running directly from a versioned EXE, it never deletes itself
+        self_ver_exe = sim_app_dir / "BazaarSkinManagerLite-v2.1.4.exe"
+        self_ver_exe.write_bytes(b"SELF")
+        report2 = upd.cleanup_redundant_installers(
+            current_version="2.1.4",
+            scan_app_dir=True,
+            current_exe_override=self_ver_exe,
+            app_dir_override=sim_app_dir,
+        )
+        self.assertEqual(report2.removed_files, [])
+        self.assertTrue(self_ver_exe.is_file())
+
     def test_ui_smoke_custom_target_dropdown(self) -> None:
         from unittest.mock import patch
         import app as lite_app

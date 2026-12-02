@@ -19,9 +19,9 @@ from pathlib import Path
 from typing import Callable
 
 from app_logging import get_logger
-from paths import data_root
+from paths import app_dir, data_root
 
-APP_VERSION = "2.1.3"
+APP_VERSION = "2.1.4"
 GITHUB_REPO = "Kienan-Mengxi/bazaar-skin-manager-lite"
 GITHUB_WEB_BASE = "https://github.com"
 GITHUB_RELEASES_PAGE = f"{GITHUB_WEB_BASE}/{GITHUB_REPO}/releases"
@@ -30,6 +30,16 @@ GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest
 
 _USER_AGENT = f"BazaarSkinManagerLite/{APP_VERSION}"
 _MIN_VALID_EXE_BYTES = 5 * 1024 * 1024  # Bundled portable EXE is ~27 MB
+_VERSIONED_EXE_PATTERN = re.compile(
+    r"^BazaarSkinManagerLite-v?(\d+(?:\.\d+)+)\.exe$",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class CleanupReport:
+    removed_files: list[Path]
+    freed_bytes: int
 
 
 @dataclass(frozen=True)
@@ -394,6 +404,84 @@ def updates_dir() -> Path:
     return data_root() / "updates"
 
 
+def cleanup_redundant_installers(
+    *,
+    current_version: str = APP_VERSION,
+    scan_app_dir: bool | None = None,
+    current_exe_override: Path | None = None,
+    app_dir_override: Path | None = None,
+) -> CleanupReport:
+    """Remove leftover update packages/scripts in data/updates/ and older versioned EXEs beside the app.
+
+    Safety guarantees:
+    - Never removes the currently running executable.
+    - Never removes an executable whose version is strictly newer than current_version.
+    - In app_dir, only touches files strictly matching `BazaarSkinManagerLite-v<ver>.exe`.
+    - Keeps `data/updates/last_update.log` for troubleshooting.
+    """
+    removed: list[Path] = []
+    freed = 0
+
+    def _try_unlink(path: Path) -> None:
+        nonlocal freed
+        try:
+            size = path.stat().st_size if path.is_file() else 0
+            path.unlink()
+            removed.append(path)
+            freed += size
+        except OSError:
+            pass
+
+    # 1. Clean all stale EXE, partial download, and updater script leftovers in data/updates/
+    upd_dir = updates_dir()
+    if upd_dir.is_dir():
+        for entry in list(upd_dir.iterdir()):
+            if not entry.is_file():
+                continue
+            lname = entry.name.lower()
+            if lname.endswith((".exe", ".part")) or lname in (
+                "apply_update.ps1",
+                "apply_update.cmd",
+            ):
+                _try_unlink(entry)
+
+    # 2. Clean older/same-version `BazaarSkinManagerLite-vX.Y.Z.exe` copies sitting next to the EXE
+    should_scan_dir = is_frozen_exe() if scan_app_dir is None else bool(scan_app_dir)
+    if should_scan_dir:
+        target_dir = (app_dir_override or app_dir()).resolve()
+        current_exe = (
+            current_exe_override.resolve()
+            if current_exe_override is not None
+            else Path(sys.executable).resolve()
+        )
+        if target_dir.is_dir():
+            for entry in list(target_dir.iterdir()):
+                if not entry.is_file():
+                    continue
+                m = _VERSIONED_EXE_PATTERN.match(entry.name)
+                if not m:
+                    continue
+                try:
+                    if entry.resolve() == current_exe:
+                        continue
+                except OSError:
+                    continue
+                file_ver = m.group(1)
+                if is_version_newer(file_ver, current_version):
+                    # Never delete a newer version the user just downloaded beside an older EXE
+                    continue
+                _try_unlink(entry)
+
+    if removed:
+        get_logger().info(
+            "自动清理冗余旧安装包：%d 个文件，释放 %.2f MB（%s）",
+            len(removed),
+            freed / (1024 * 1024),
+            ", ".join(p.name for p in removed),
+        )
+    return CleanupReport(removed_files=removed, freed_bytes=freed)
+
+
 def download_release_exe(
     info: ReleaseUpdateInfo,
     *,
@@ -404,6 +492,9 @@ def download_release_exe(
     """Download the release EXE to data/updates/, verifying PE header and optional SHA-256."""
     if not info.download_url:
         raise RuntimeError("该 Release 未附带可下载的 Windows EXE 文件。")
+
+    # Clean stale downloads in data/updates/ before starting a fresh download
+    cleanup_redundant_installers(scan_app_dir=False)
 
     dest_dir = updates_dir()
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -572,6 +663,7 @@ def launch_self_replace_updater(
         "if ($replaced) {\r\n"
         "    Write-UpdLog 'EXE replaced successfully.'\r\n"
         "    Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n"
+        "    Get-ChildItem -LiteralPath (Split-Path -Parent $src) -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.exe', '.part') } | Remove-Item -Force -ErrorAction SilentlyContinue\r\n"
         "} else {\r\n"
         "    Write-UpdLog 'Failed to replace EXE after retries.'\r\n"
         "}\r\n"
@@ -599,7 +691,7 @@ def launch_self_replace_updater(
             "-File",
             str(script_path),
         ],
-        cwd=str(upd_dir),
+        cwd=str(Path(os.environ.get("SystemRoot", r"C:\Windows"))),
         env=_clean_env_for_relaunch(),
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,

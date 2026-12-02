@@ -45,6 +45,7 @@ from core.updater import (
     GITHUB_RELEASES_PAGE,
     ReleaseUpdateInfo,
     check_latest_release,
+    cleanup_redundant_installers,
 )
 from ui.settings_dialog import SkinSettingsDialog
 from ui.update_dialog import UpdateDialog
@@ -168,6 +169,7 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._pending_update_result: tuple[bool, ReleaseUpdateInfo | None, str | None] | None = None
         self._update_poll_job: str | None = None
         self._startup_update_job: str | None = None
+        self._startup_cleanup_job: str | None = None
 
         self.game_status: GameStatus | None = None
         self.packs: list[PackInfo] = []
@@ -184,6 +186,7 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._update_buttons()
         self.status_label.configure(text="正在检测游戏目录与皮肤列表…", text_color=TEXT_SECONDARY)
         self._startup_refresh_job = self.after(20, self.refresh_async)
+        self._startup_cleanup_job = self.after(350, self._run_startup_cleanup)
         if os.environ.get("BAZAAR_SKIN_LITE_DISABLE_UPDATE_CHECK") != "1":
             self._startup_update_job = self.after(
                 1500, lambda: self.check_updates_async(silent=True)
@@ -193,6 +196,7 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         for attr in (
             "_startup_refresh_job",
             "_refresh_poll_job",
+            "_startup_cleanup_job",
             "_startup_update_job",
             "_update_poll_job",
         ):
@@ -1575,6 +1579,24 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._run_async("正在还原原版…", self.service.undeploy_all, _done)
 
     # ---- GitHub Auto-Update ----------------------------------------------
+
+    def _run_startup_cleanup(self) -> None:
+        self._startup_cleanup_job = None
+        if not self.winfo_exists():
+            return
+        try:
+            report = cleanup_redundant_installers()
+        except Exception as exc:
+            get_logger().info("启动清理旧安装包跳过: %s", exc)
+            return
+        if report.removed_files:
+            mb = report.freed_bytes / (1024 * 1024)
+            cur = str(self.status_label.cget("text") or "")
+            if cur in ("", "就绪") or cur.startswith("正在"):
+                self.status_label.configure(
+                    text=f"已自动清理 {len(report.removed_files)} 个冗余旧安装包（释放 {mb:.1f} MB）",
+                    text_color=TEXT_SECONDARY,
+                )
 
     def check_updates_async(self, *, silent: bool = False) -> None:
         """Check GitHub Releases for a newer version in a background thread."""
