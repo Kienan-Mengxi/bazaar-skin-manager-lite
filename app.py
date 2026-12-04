@@ -55,6 +55,7 @@ from ui.animations import (
     FRAME_MS,
     ColorTransitionManager,
     HoverFrameAnimator,
+    LoadingRingOverlay,
     SmoothScrollController,
     ease_out_cubic,
 )
@@ -238,6 +239,8 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._color_anim.stop_all()
         self._hover_anim.stop_all()
         self._smooth_scroll.stop_all()
+        if hasattr(self, "loading_overlay"):
+            self.loading_overlay.stop()
         for ghost, job in list(self._ghost_fly_jobs):
             try:
                 self.after_cancel(job)
@@ -671,6 +674,9 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             fg_color="#232A38",
             progress_color=ACCENT_BLUE,
         )
+
+        # 5. Centered 60fps Loading Ring Overlay (shown during import & one-click install)
+        self.loading_overlay = LoadingRingOverlay(self)
 
     def _build_hero_cards(self) -> None:
         """Create the 8 fixed rounded hero cards with complete nested rounded slots."""
@@ -2074,7 +2080,16 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             state="normal" if (not self.busy and deployed) else "disabled"
         )
 
-    def _run_async(self, status_text: str, worker, on_success) -> None:
+    def _run_async(
+        self,
+        status_text: str,
+        worker,
+        on_success,
+        *,
+        show_spinner: bool = False,
+        spinner_title: str | None = None,
+        spinner_subtitle: str = "请稍候，请勿关闭窗口",
+    ) -> None:
         if self.busy:
             return
         self._cancel_drag(animate=False)
@@ -2083,6 +2098,8 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.status_label.configure(text=status_text, text_color=TEXT_PRIMARY)
         self.progress.grid(row=0, column=1, padx=(0, 12), sticky="e")
         self.progress.start()
+        if show_spinner:
+            self.loading_overlay.show(spinner_title or status_text, spinner_subtitle)
         self._update_buttons()
 
         def _thread_target() -> None:
@@ -2104,6 +2121,7 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
     def _stop_busy(self) -> None:
         self.busy = False
+        self.loading_overlay.hide()
         self.progress.stop()
         self.progress.grid_forget()
         self._set_file_drop_hover(False)
@@ -2219,10 +2237,22 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             ):
                 return
 
+        total_archives = len(archives)
+
         def _worker() -> tuple[list[PackInfo], list[str]]:
             imported: list[PackInfo] = []
             errors: list[str] = []
-            for archive in archives:
+            for idx, archive in enumerate(archives, start=1):
+                try:
+                    self.after(
+                        0,
+                        lambda i=idx, n=total_archives, fn=archive.name: self.loading_overlay.update_text(
+                            f"正在导入皮肤包 ({i} / {n})…",
+                            truncate_display_text(fn, 30),
+                        ),
+                    )
+                except RuntimeError:
+                    pass
                 try:
                     info, _ = self.service.import_zip(
                         archive, auto_assign=False, preserve_user_settings=True
@@ -2232,6 +2262,16 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
                     get_logger().error("导入皮肤包失败 (%s): %s", archive.name, exc, exc_info=True)
                     errors.append(f"{archive.name}：{translate_runtime_warning(str(exc))}")
             if imported:
+                try:
+                    self.after(
+                        0,
+                        lambda: self.loading_overlay.update_text(
+                            "正在生成皮肤卡片预览…",
+                            "即将完成，请稍候",
+                        ),
+                    )
+                except RuntimeError:
+                    pass
                 self._prewarm_tile_cores(imported)
             return imported, errors
 
@@ -2258,7 +2298,14 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             if errors:
                 messagebox.showerror("导入失败", "\n\n".join(errors), parent=self)
 
-        self._run_async(f"正在导入 {len(archives)} 个皮肤包…", _worker, _done)
+        self._run_async(
+            f"正在导入 {total_archives} 个皮肤包…",
+            _worker,
+            _done,
+            show_spinner=True,
+            spinner_title=f"正在导入皮肤包 (1 / {total_archives})…",
+            spinner_subtitle=truncate_display_text(archives[0].name, 30),
+        )
 
     def _open_settings_dialog(self, pack: PackInfo) -> None:
         if self.busy:
@@ -2406,6 +2453,9 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             f"正在安装 {len(pack_ids)} 套皮肤…",
             lambda ids=pack_ids: self.service.deploy_packs(ids),
             _done,
+            show_spinner=True,
+            spinner_title=f"正在一键安装 {len(pack_ids)} 套皮肤…",
+            spinner_subtitle="正在写入游戏资源与运行配置，请勿关闭窗口",
         )
 
     def _undeploy_clicked(self) -> None:

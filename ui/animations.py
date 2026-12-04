@@ -3,11 +3,23 @@
 
 from __future__ import annotations
 
+import math
 import time
 import tkinter as tk
 from typing import Callable
 
-from ui.card_render import lerp_hex
+import customtkinter as ctk
+from PIL import Image, ImageDraw, ImageTk
+
+from ui.card_render import hex_to_rgba, lerp_hex
+from ui.theme import (
+    ACCENT_BLUE,
+    BG_CARD,
+    BORDER_ACCENT,
+    FONT_FAMILY,
+    TEXT_PRIMARY,
+    TEXT_SECONDARY,
+)
 
 FRAME_MS = 16  # ~60fps
 
@@ -376,3 +388,191 @@ class SmoothScrollController:
 
         if self._velocity:
             self._tick_job = self._root.after(FRAME_MS, self._tick)
+
+
+def render_spinner_frames_pil(
+    size_px: int,
+    *,
+    bg_hex: str = "#141A24",
+    track_hex: str = "#243044",
+    arc_color_hex: str = ACCENT_BLUE,
+    head_color_hex: str = "#93C5FD",
+    frame_count: int = 36,
+) -> list[Image.Image]:
+    """Pre-render 2x supersampled antialiased luminous rotating loading ring frames."""
+    size_px = max(16, int(size_px))
+    S = size_px * 2
+    cx = cy = S / 2.0
+    stroke = max(4.0, S * 0.095)
+    radius = (S - stroke) / 2.0 - 3.0
+    r_dot = stroke / 2.0
+
+    # Pre-draw subtle circular background track once
+    base = Image.new("RGBA", (S, S), hex_to_rgba(bg_hex, 255))
+    bdraw = ImageDraw.Draw(base)
+    bdraw.ellipse(
+        [cx - radius, cy - radius, cx + radius, cy + radius],
+        outline=hex_to_rgba(track_hex, 255),
+        width=max(2, round(stroke)),
+    )
+
+    arc_span_deg = 245.0
+    samples = 72
+    frames: list[Image.Image] = []
+    for f_idx in range(frame_count):
+        head_deg = (f_idx * (360.0 / frame_count)) - 90.0
+        img = base.copy()
+        arc_layer = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+        adraw = ImageDraw.Draw(arc_layer)
+        # Draw smooth tapered glowing arc from tail (0) to bright round-capped head (1)
+        for s_idx in range(samples + 1):
+            frac = s_idx / samples  # 0 = tail, 1 = head
+            ang_deg = head_deg - arc_span_deg * (1.0 - frac)
+            rad = math.radians(ang_deg)
+            px = cx + radius * math.cos(rad)
+            py = cy + radius * math.sin(rad)
+            alpha = int(round(255 * (frac ** 1.65)))
+            if alpha <= 2:
+                continue
+            col_hex = lerp_hex(arc_color_hex, head_color_hex, max(0.0, (frac - 0.55) / 0.45))
+            dot_r = r_dot * (0.62 + 0.38 * frac)
+            adraw.ellipse(
+                [px - dot_r, py - dot_r, px + dot_r, py + dot_r],
+                fill=hex_to_rgba(col_hex, alpha),
+            )
+        img.alpha_composite(arc_layer)
+        frames.append(img.resize((size_px, size_px), Image.Resampling.LANCZOS))
+    return frames
+
+
+class LoadingRingOverlay(ctk.CTkFrame):
+    """Centered dark frosted loading card with a 60fps luminous rotating ring."""
+
+    _BG = "#141A24"
+
+    def __init__(self, master: tk.Misc, *, ring_size: int = 54) -> None:
+        super().__init__(
+            master,
+            bg_color=BG_CARD,
+            fg_color=self._BG,
+            border_width=2,
+            border_color=BORDER_ACCENT,
+            corner_radius=16,
+            width=310,
+            height=172,
+        )
+        self.grid_propagate(False)
+        self.grid_columnconfigure(0, weight=1)
+        self._ring_logical_size = ring_size
+        self._frames: list[ImageTk.PhotoImage] = []
+        self._frames_scale: float = -1.0
+        self._frame_idx: int = 0
+        self._anim_job: str | None = None
+        self._visible: bool = False
+
+        self._ring_label = tk.Label(
+            self,
+            bg=self._BG,
+            bd=0,
+            highlightthickness=0,
+        )
+        self._ring_label.grid(row=0, column=0, pady=(24, 12))
+
+        self._title_label = ctk.CTkLabel(
+            self,
+            text="正在处理…",
+            font=(FONT_FAMILY, 14, "bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="center",
+        )
+        self._title_label.grid(row=1, column=0, padx=18, pady=(0, 4), sticky="ew")
+
+        self._sub_label = ctk.CTkLabel(
+            self,
+            text="请稍候，请勿关闭窗口",
+            font=(FONT_FAMILY, 11),
+            text_color=TEXT_SECONDARY,
+            anchor="center",
+        )
+        self._sub_label.grid(row=2, column=0, padx=18, pady=(0, 18), sticky="ew")
+
+    @property
+    def is_visible(self) -> bool:
+        return self._visible
+
+    def _ensure_frames(self) -> list[ImageTk.PhotoImage]:
+        try:
+            scale = float(ctk.ScalingTracker.get_widget_scaling(self))
+            if scale <= 0.25:
+                scale = 1.0
+        except Exception:
+            scale = 1.0
+        r_scale = round(scale, 3)
+        if self._frames and self._frames_scale == r_scale:
+            return self._frames
+        phys = max(24, round(self._ring_logical_size * scale))
+        pil_frames = render_spinner_frames_pil(phys, bg_hex=self._BG, frame_count=36)
+        self._frames = [ImageTk.PhotoImage(im, master=self) for im in pil_frames]
+        self._frames_scale = r_scale
+        return self._frames
+
+    def show(self, title: str, subtitle: str = "请稍候，请勿关闭窗口") -> None:
+        frames = self._ensure_frames()
+        self._title_label.configure(text=title)
+        self._sub_label.configure(text=subtitle)
+        self._frame_idx = 0
+        if frames:
+            self._ring_label.configure(image=frames[0])
+            self._ring_label._current_photo = frames[0]  # type: ignore[attr-defined]
+        self._visible = True
+        self.place(relx=0.5, rely=0.5, anchor="center")
+        self.lift()
+        self._start_spin()
+
+    def update_text(self, title: str | None = None, subtitle: str | None = None) -> None:
+        if not self.winfo_exists():
+            return
+        if title is not None:
+            self._title_label.configure(text=title)
+        if subtitle is not None:
+            self._sub_label.configure(text=subtitle)
+
+    def hide(self) -> None:
+        self._visible = False
+        self.stop()
+        try:
+            self.place_forget()
+        except Exception:
+            pass
+
+    def stop(self) -> None:
+        if self._anim_job is not None:
+            try:
+                self.after_cancel(self._anim_job)
+            except Exception:
+                pass
+            self._anim_job = None
+
+    def _start_spin(self) -> None:
+        self.stop()
+        if self._visible and self._frames:
+            self._anim_job = self.after(20, self._tick_spin)
+
+    def _tick_spin(self) -> None:
+        self._anim_job = None
+        if not self._visible or not self._frames:
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
+            return
+        self._frame_idx = (self._frame_idx + 1) % len(self._frames)
+        photo = self._frames[self._frame_idx]
+        try:
+            self._ring_label.configure(image=photo)
+            self._ring_label._current_photo = photo  # type: ignore[attr-defined]
+        except Exception:
+            return
+        self._anim_job = self.after(20, self._tick_spin)
+

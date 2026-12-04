@@ -555,8 +555,11 @@ def library_roots(roots: Iterable[Path] | None = None) -> list[Path]:
     for steam_root in roots or steam_roots():
         result.append(steam_root)
         vdf = steam_root / "steamapps" / "libraryfolders.vdf"
-        if vdf.is_file():
-            result.extend(parse_libraryfolders(vdf.read_text(encoding="utf-8", errors="replace")))
+        try:
+            if vdf.is_file():
+                result.extend(parse_libraryfolders(vdf.read_text(encoding="utf-8", errors="replace")))
+        except OSError:
+            pass
 
     unique: list[Path] = []
     seen: set[str] = set()
@@ -573,8 +576,15 @@ def detect_installs(roots: Iterable[Path] | None = None) -> list[GameInstall]:
     for library in library_roots(roots):
         manifest = library / "steamapps" / f"appmanifest_{APP_ID}.acf"
         build_id = None
-        if manifest.is_file():
-            text = manifest.read_text(encoding="utf-8", errors="replace")
+        try:
+            has_manifest = manifest.is_file()
+        except OSError:
+            continue
+        if has_manifest:
+            try:
+                text = manifest.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
             install_dir, build_id = parse_manifest(text)
             if not install_dir:
                 continue

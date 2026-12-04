@@ -1176,6 +1176,13 @@ class LiteSkinServiceTests(unittest.TestCase):
             self.assertTrue(hasattr(window, "update_banner"))
             self.assertTrue(hasattr(window, "hero_panel"))
             self.assertTrue(hasattr(window, "skin_panel"))
+            self.assertTrue(hasattr(window, "loading_overlay"))
+            self.assertFalse(window.loading_overlay.is_visible)
+            window.loading_overlay.show("正在导入皮肤包…", "测试字幕")
+            self.assertTrue(window.loading_overlay.is_visible)
+            window.loading_overlay.update_text("正在一键安装 1 套皮肤…", "测试安装")
+            window.loading_overlay.hide()
+            self.assertFalse(window.loading_overlay.is_visible)
 
             # Verify close is blocked when busy=True
             window.busy = True
