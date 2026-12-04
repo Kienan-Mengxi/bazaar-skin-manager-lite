@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import sys
 import tempfile
 import zlib
 from pathlib import Path
@@ -37,6 +38,13 @@ def normalized_image(source: Path, size: tuple[int, int]) -> Image.Image:
 
 
 def _load_unitypy(unity_version: str):
+    stale_fmod = os.environ.get("PYFMODEX_DLL_PATH")
+    meipass = getattr(sys, "_MEIPASS", None)
+    if stale_fmod and (
+        not os.path.isfile(stale_fmod)
+        or (meipass and str(meipass).casefold() not in stale_fmod.casefold())
+    ):
+        os.environ.pop("PYFMODEX_DLL_PATH", None)
     try:
         import UnityPy
     except ImportError as error:

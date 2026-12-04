@@ -1105,6 +1105,19 @@ class LiteSkinServiceTests(unittest.TestCase):
             self.assertFalse(new_exe.exists())
             self.assertFalse(script.exists())
 
+        # Verify _clean_env_for_relaunch strips stale PYFMODEX_DLL_PATH and _MEI* vars
+        with patch.dict(
+            os.environ,
+            {"PYFMODEX_DLL_PATH": r"C:\Temp\_MEI99999\fmod_toolkit\libfmod\Windows\x64\fmod.dll"},
+            clear=False,
+        ):
+            cleaned_env = upd._clean_env_for_relaunch()
+            self.assertNotIn("PYFMODEX_DLL_PATH", cleaned_env)
+            from core import spine_manager_core as smc
+
+            smc._unitypy("6000.3.11f1")
+            self.assertNotIn("_MEI99999", os.environ.get("PYFMODEX_DLL_PATH", ""))
+
     def test_cleanup_redundant_installers_safety_and_thoroughness(self) -> None:
         from core import updater as upd
 

@@ -23,6 +23,12 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
+# Self-update relaunches from older PyInstaller onefile EXEs can inherit a stale
+# PYFMODEX_DLL_PATH pointing to the previous process's deleted _MEI* folder.
+_inherited_fmod = os.environ.get("PYFMODEX_DLL_PATH")
+if _inherited_fmod and (getattr(sys, "frozen", False) or not os.path.isfile(_inherited_fmod)):
+    os.environ.pop("PYFMODEX_DLL_PATH", None)
+
 # Ensure core modules are importable in both dev and PyInstaller frozen builds
 _BASE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 _CORE_DIR = _BASE_DIR / "core"

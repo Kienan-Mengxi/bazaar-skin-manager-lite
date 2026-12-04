@@ -21,7 +21,7 @@ from typing import Callable
 from app_logging import get_logger
 from paths import app_dir, data_root
 
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 GITHUB_REPO = "Kienan-Mengxi/bazaar-skin-manager-lite"
 GITHUB_WEB_BASE = "https://github.com"
 GITHUB_RELEASES_PAGE = f"{GITHUB_WEB_BASE}/{GITHUB_REPO}/releases"
@@ -581,10 +581,20 @@ def _clean_env_for_relaunch() -> dict[str, str]:
             if p and str(Path(p)).rstrip("\\/").casefold() != meipass_norm
         ]
         env["PATH"] = os.pathsep.join(parts)
-    for tk_key in ("TCL_LIBRARY", "TK_LIBRARY"):
-        val = env.get(tk_key, "")
-        if meipass and val and str(meipass).casefold() in val.casefold():
-            env.pop(tk_key, None)
+    for stale_key in ("TCL_LIBRARY", "TK_LIBRARY", "PYFMODEX_DLL_PATH"):
+        val = env.get(stale_key, "")
+        if stale_key == "PYFMODEX_DLL_PATH" or (
+            meipass and val and str(meipass).casefold() in val.casefold()
+        ):
+            env.pop(stale_key, None)
+    if meipass:
+        meipass_cf = str(meipass).casefold()
+        for key in list(env.keys()):
+            if key.upper() == "PATH":
+                continue
+            val = env.get(key, "")
+            if val and meipass_cf in val.casefold():
+                env.pop(key, None)
     return env
 
 

@@ -522,6 +522,13 @@ def _target_from_adapter(record: AdapterRecord) -> SpineTarget | None:
 
 
 def _unitypy(version: str):
+    stale_fmod = os.environ.get("PYFMODEX_DLL_PATH")
+    meipass = getattr(sys, "_MEIPASS", None)
+    if stale_fmod and (
+        not os.path.isfile(stale_fmod)
+        or (meipass and str(meipass).casefold() not in stale_fmod.casefold())
+    ):
+        os.environ.pop("PYFMODEX_DLL_PATH", None)
     import UnityPy
 
     UnityPy.config.FALLBACK_UNITY_VERSION = version
