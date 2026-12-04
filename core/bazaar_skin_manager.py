@@ -88,14 +88,79 @@ def _load_adapter_registry():
     return AdapterRegistry.load(_lite_adapters_dir())
 
 
+SCENE_PLACEMENT_KEYS = (
+    "PvpScreen",
+    "EndOfDayScreen",
+    "EndOfGameScreen",
+    "CollectionsScreen",
+)
+VALID_SCENE_PLACEMENT_KEYS = SCENE_PLACEMENT_KEYS + ("MainMenu",)
+
+
+def normalize_scene_placements(raw: dict | None) -> dict[str, dict[str, float]]:
+    """Normalize per-scene relative Spine offsets, omitting identity entries."""
+    result: dict[str, dict[str, float]] = {}
+    if not isinstance(raw, dict):
+        return result
+    for key, entry in raw.items():
+        scene_name = str(key or "").strip()
+        if scene_name not in VALID_SCENE_PLACEMENT_KEYS or not isinstance(entry, dict):
+            continue
+        try:
+            dx = round(max(-500.0, min(500.0, float(entry.get("offset_x", 0.0)))), 1)
+            dy = round(max(-500.0, min(500.0, float(entry.get("offset_y", 0.0)))), 1)
+            sc = round(max(0.15, min(3.5, float(entry.get("scale_multiplier", 1.0)))), 3)
+        except (TypeError, ValueError):
+            continue
+        if abs(dx) < 0.05 and abs(dy) < 0.05 and abs(sc - 1.0) < 0.001:
+            continue
+        result[scene_name] = {
+            "offset_x": dx,
+            "offset_y": dy,
+            "scale_multiplier": sc,
+        }
+    return result
+
+
+def build_spine_trigger_config_text(
+    *,
+    pvp_player_only: bool,
+    scene_auto_normalize: bool,
+    orig_dir: Path,
+    active_prefixes: set[str] | list[str],
+    rules: dict[str, str],
+    scene_rules: dict[tuple[str, str], dict[str, float]],
+) -> str:
+    """Render bazaar-spine-triggers.cfg content."""
+    lines = [
+        "# BazaarSpineTrigger runtime config",
+        f"@pvp_player_only={'1' if pvp_player_only else '0'}",
+        f"@scene_auto_normalize={'1' if scene_auto_normalize else '0'}",
+    ]
+    sorted_prefixes = sorted({str(p).strip() for p in active_prefixes if str(p).strip()})
+    if sorted_prefixes:
+        lines.append(f"@active_prefixes={','.join(sorted_prefixes)}")
+    lines.append(f"@orig_dir={orig_dir}")
+    for prefix in sorted(rules):
+        lines.append(f"{prefix}={rules[prefix]}")
+    for prefix, scene_name in sorted(scene_rules):
+        entry = scene_rules[(prefix, scene_name)]
+        dx = float(entry.get("offset_x", 0.0))
+        dy = float(entry.get("offset_y", 0.0))
+        sc = float(entry.get("scale_multiplier", 1.0))
+        lines.append(f"@scene.{prefix}.{scene_name}={dx:.1f},{dy:.1f},{sc:.3f}")
+    return "\n".join(lines) + "\n"
+
+
 def sync_spine_trigger_plugin(
     game: "GameInstall",
     spine_requests: list[dict],
     *,
     pvp_player_only: bool = False,
+    scene_auto_normalize: bool = True,
     has_audio_packs: bool = False,
 ) -> dict | None:
-    """Install or remove the lightweight PvP Spine animation, opponent-restore & AudioListener plugin."""
+    """Install or remove the lightweight PvP Spine animation, scene placement, opponent-restore & AudioListener plugin."""
     plugin_dest = (
         game.game_dir
         / "BepInEx"
@@ -107,6 +172,7 @@ def sync_spine_trigger_plugin(
         game.game_dir / "BepInEx" / "config" / SPINE_TRIGGER_CONFIG_FILENAME
     )
     rules: dict[str, str] = {}
+    scene_rules: dict[tuple[str, str], dict[str, float]] = {}
     active_prefixes: set[str] = set()
     for item in spine_requests or []:
         target = item.get("target") or {}
@@ -121,8 +187,17 @@ def sync_spine_trigger_plugin(
         pvp_anim = str(item.get("pvp_animation") or "").strip()
         if prefix and pvp_anim and pvp_anim != "idle":
             rules[prefix] = pvp_anim
+        norm_scenes = normalize_scene_placements(item.get("scene_placements"))
+        if prefix:
+            for scene_name, cfg in norm_scenes.items():
+                scene_rules[(prefix, scene_name)] = cfg
 
-    need_plugin = bool(rules) or (pvp_player_only and bool(active_prefixes)) or bool(has_audio_packs)
+    need_plugin = (
+        bool(rules)
+        or bool(scene_rules)
+        or ((pvp_player_only or scene_auto_normalize) and bool(active_prefixes))
+        or bool(has_audio_packs)
+    )
     if not need_plugin:
         if plugin_dest.is_file():
             plugin_dest.unlink()
@@ -136,20 +211,26 @@ def sync_spine_trigger_plugin(
     orig_dir = (mods_root() / "_orig_spine").resolve()
     plugin_dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(DEFAULT_SPINE_TRIGGER_DLL, plugin_dest)
-    lines = [
-        "# BazaarSpineTrigger runtime config",
-        f"@pvp_player_only={'1' if pvp_player_only else '0'}",
-        f"@orig_dir={orig_dir}",
-    ]
-    for prefix in sorted(rules):
-        lines.append(f"{prefix}={rules[prefix]}")
-    atomic_write_text(config_dest, "\n".join(lines) + "\n")
+    cfg_text = build_spine_trigger_config_text(
+        pvp_player_only=pvp_player_only,
+        scene_auto_normalize=scene_auto_normalize,
+        orig_dir=orig_dir,
+        active_prefixes=active_prefixes,
+        rules=rules,
+        scene_rules=scene_rules,
+    )
+    atomic_write_text(config_dest, cfg_text)
     return {
         "plugin": str(plugin_dest),
         "config": str(config_dest),
         "orig_dir": str(orig_dir),
         "pvp_player_only": bool(pvp_player_only),
+        "scene_auto_normalize": bool(scene_auto_normalize),
+        "active_prefixes": sorted(active_prefixes),
         "rules": rules,
+        "scene_rules": {
+            f"{p}.{s}": v for (p, s), v in sorted(scene_rules.items())
+        },
     }
 
 
@@ -1717,6 +1798,7 @@ def install_many(
     spine_requests: list[dict] | None = None,
     *,
     pvp_player_only: bool = False,
+    scene_auto_normalize: bool = True,
 ) -> dict:
     if not game.complete:
         raise RuntimeError(f"incomplete game installation: {game.game_dir}")
@@ -1968,6 +2050,7 @@ def install_many(
             game,
             normalized_spine_requests,
             pvp_player_only=pvp_player_only,
+            scene_auto_normalize=scene_auto_normalize,
             has_audio_packs=any(bool(m.get("audio_manifest")) for m in manifests),
         )
 

@@ -568,9 +568,14 @@ class LiteSkinServiceTests(unittest.TestCase):
         cfg_text = Path(rec_only["config"]).read_text(encoding="utf-8")
         self.assertIn("@pvp_player_only=1", cfg_text)
         self.assertIn("@orig_dir=", cfg_text)
-        # Turning pvp_player_only back off with no PvP rules removes plugin & cfg
+        # Turning pvp_player_only & scene_auto_normalize back off with no rules removes plugin & cfg
         self.assertIsNone(
-            sync_spine_trigger_plugin(fake_game, [req_no_pvp], pvp_player_only=False)
+            sync_spine_trigger_plugin(
+                fake_game,
+                [req_no_pvp],
+                pvp_player_only=False,
+                scene_auto_normalize=False,
+            )
         )
         self.assertFalse(Path(rec_only["plugin"]).is_file())
         self.assertFalse(Path(rec_only["config"]).is_file())
@@ -817,7 +822,9 @@ class LiteSkinServiceTests(unittest.TestCase):
         )
         captured_calls: list[list[str]] = []
 
-        def _fake_deploy_assignments(assignments, game_dir=None, *, pvp_player_only=False):
+        def _fake_deploy_assignments(
+            assignments, game_dir=None, *, pvp_player_only=False, scene_auto_normalize=True
+        ):
             captured_calls.append([str(ws.state["pack"]["id"]) for ws, _ in assignments])
             return {
                 "bepinex": {"installed_by_manager": False, "version": "5.4.23.5"},
@@ -958,7 +965,9 @@ class LiteSkinServiceTests(unittest.TestCase):
 
         captured_builds: list[str] = []
 
-        def _fake_deploy_many(workspaces, game_dir=None, *, pvp_player_only=False):
+        def _fake_deploy_many(
+            workspaces, game_dir=None, *, pvp_player_only=False, scene_auto_normalize=True
+        ):
             for mat_ws in workspaces:
                 mat_ws.build_pack()
                 self.assertEqual(validate_pack(mat_ws.directory), [])
@@ -1086,8 +1095,11 @@ class LiteSkinServiceTests(unittest.TestCase):
             )
             deadline = time.time() + 12.0
             while time.time() < deadline:
-                if old_exe.read_bytes() == b"NEW_EXE_CONTENT_V2" and not script.exists():
-                    break
+                try:
+                    if old_exe.read_bytes() == b"NEW_EXE_CONTENT_V2" and not script.exists():
+                        break
+                except OSError:
+                    pass
                 time.sleep(0.2)
             self.assertEqual(old_exe.read_bytes(), b"NEW_EXE_CONTENT_V2")
             self.assertFalse(new_exe.exists())
@@ -1283,6 +1295,10 @@ class LiteSkinServiceTests(unittest.TestCase):
                 self.assertEqual(dlg.spine_scale, 1.1)
                 self.assertTrue(dlg.has_unsaved_changes())
                 dlg._on_pvp_anim_changed("随机 (Interact / Special)")
+                dlg._on_scene_changed("PVP开始")
+                dlg._on_slider_y(-65.0)
+                dlg._on_slider_scale(0.9)
+                dlg._on_scene_changed("主界面(全局)")
                 dlg._switch_tab(lite_app.SkinSettingsDialog.TAB_PORTRAIT)
                 dlg._on_slider_x(25.0)
                 dlg._on_slider_scale(1.2)
@@ -1299,6 +1315,8 @@ class LiteSkinServiceTests(unittest.TestCase):
                 self.assertEqual(reloaded["spine"]["root_y_offset"], -20.0)
                 self.assertEqual(reloaded["spine"]["scale_multiplier"], 1.1)
                 self.assertEqual(reloaded["spine"]["pvp_animation"], "Interact,Special")
+                self.assertEqual(reloaded["scene_placements"]["PvpScreen"]["offset_y"], -65.0)
+                self.assertEqual(reloaded["scene_placements"]["PvpScreen"]["scale_multiplier"], 0.9)
                 self.assertEqual(reloaded["portrait"]["offset_x"], 25.0)
                 self.assertEqual(reloaded["portrait"]["scale"], 1.2)
                 if first_voice is not None:
@@ -1310,57 +1328,41 @@ class LiteSkinServiceTests(unittest.TestCase):
         finally:
             window.destroy()
 
-    def test_per_hero_placement_memory_and_export_pack_zip(self) -> None:
+    def test_universal_placement_across_heroes_and_export_pack_zip(self) -> None:
         mlynar_zip = _find_sample_spine_zip("mlynar")
         if mlynar_zip is None:
             self.skipTest("No sample Mlynar ZIP available")
         svc = self.service
         pack, _ = svc.import_zip(mlynar_zip, target_adapter_id="stelle-default")
 
-        # Tune for Stelle
+        # Tune once -> applies universally across all 8 heroes
         svc.save_skin_placement(
             pack.pack_id,
             spine={
                 "animation": "idle",
                 "pvp_animation": "Interact,Special",
-                "root_x_offset": -93.3,
-                "root_y_offset": -247.9,
-                "scale_multiplier": 1.78,
+                "root_x_offset": -63.8,
+                "root_y_offset": -260.9,
+                "scale_multiplier": 0.95,
             },
         )
         # Verify mod.json stayed in sync with studio.json
         ws_mod = json.loads((pack.workspace_dir / "mod.json").read_text(encoding="utf-8"))
-        self.assertEqual(ws_mod["animation"]["placement"]["scale_multiplier"], 1.78)
+        self.assertEqual(ws_mod["animation"]["placement"]["scale_multiplier"], 0.95)
 
-        # Switch to Dooley and tune separately
-        svc.assign_pack(pack.pack_id, "dooley-default", allow_replace=True)
-        svc.save_skin_placement(
-            pack.pack_id,
-            spine={
-                "animation": "idle",
-                "pvp_animation": "Interact",
-                "root_x_offset": -27.3,
-                "root_y_offset": -479.2,
-                "scale_multiplier": 2.12,
-            },
-        )
-
-        # Switch back to Stelle -> Stelle's saved coordinates auto-restore!
-        svc.assign_pack(pack.pack_id, "stelle-default", allow_replace=True)
-        pl_stelle = svc.get_skin_placement(pack.pack_id)["spine"]
-        self.assertEqual(pl_stelle["root_x_offset"], -93.3)
-        self.assertEqual(pl_stelle["root_y_offset"], -247.9)
-        self.assertEqual(pl_stelle["scale_multiplier"], 1.78)
-
-        # Switch back to Dooley -> Dooley's saved coordinates auto-restore!
+        # Switch to Dooley and then back to Stelle -> universal coordinates remain intact
         svc.assign_pack(pack.pack_id, "dooley-default", allow_replace=True)
         pl_dooley = svc.get_skin_placement(pack.pack_id)["spine"]
-        self.assertEqual(pl_dooley["root_x_offset"], -27.3)
-        self.assertEqual(pl_dooley["root_y_offset"], -479.2)
-        self.assertEqual(pl_dooley["scale_multiplier"], 2.12)
+        self.assertEqual(pl_dooley["root_x_offset"], -63.8)
+        self.assertEqual(pl_dooley["root_y_offset"], -260.9)
+        self.assertEqual(pl_dooley["scale_multiplier"], 0.95)
+
+        svc.assign_pack(pack.pack_id, "stelle-default", allow_replace=True)
+        pl_stelle = svc.get_skin_placement(pack.pack_id)["spine"]
+        self.assertEqual(pl_stelle["scale_multiplier"], 0.95)
 
         # Export self-contained ZIP and clean-room re-import into a fresh data dir
-        exported_zip = Path(self._tmp.name) / "exported_dooley.zip"
+        exported_zip = Path(self._tmp.name) / "exported_universal.zip"
         svc.export_pack_zip(pack.pack_id, exported_zip)
         self.assertTrue(exported_zip.is_file())
 
@@ -1371,8 +1373,7 @@ class LiteSkinServiceTests(unittest.TestCase):
             self.assertIn("asset-index.json", names)
             self.assertIn("audio/voice-catalog.json", names)
             exp_mod = json.loads(zf.read("mod.json").decode("utf-8"))
-            self.assertEqual(exp_mod["animation"]["placement"]["scale_multiplier"], 2.12)
-            self.assertIn("stelle-default", exp_mod["animation"].get("hero_placements") or {})
+            self.assertEqual(exp_mod["animation"]["placement"]["scale_multiplier"], 0.95)
 
         # Verify exported ZIP imports cleanly into a brand-new environment
         fresh_data = Path(self._tmp.name) / "fresh_export_verify"
@@ -1383,51 +1384,28 @@ class LiteSkinServiceTests(unittest.TestCase):
             reimp, _ = fresh_svc.import_zip(exported_zip)
             self.assertEqual(validate_pack(reimp.workspace_dir), [])
             re_pl = fresh_svc.get_skin_placement(reimp.pack_id)["spine"]
-            self.assertEqual(re_pl["root_x_offset"], -27.3)
-            self.assertEqual(re_pl["root_y_offset"], -479.2)
-            self.assertEqual(re_pl["scale_multiplier"], 2.12)
-            # Re-imported pack also preserves per-hero Stelle placement!
-            fresh_svc.assign_pack(reimp.pack_id, "stelle-default", allow_replace=True)
-            re_stelle = fresh_svc.get_skin_placement(reimp.pack_id)["spine"]
-            self.assertEqual(re_stelle["scale_multiplier"], 1.78)
+            self.assertEqual(re_pl["root_x_offset"], -63.8)
+            self.assertEqual(re_pl["root_y_offset"], -260.9)
+            self.assertEqual(re_pl["scale_multiplier"], 0.95)
         finally:
             if prev_env is None:
                 os.environ.pop("BAZAAR_SKIN_LITE_DATA_DIR", None)
             else:
                 os.environ["BAZAAR_SKIN_LITE_DATA_DIR"] = prev_env
 
-    def test_preview_metrics_orig_spine_fallback_and_warning_flag(self) -> None:
-        import struct
+    def test_universal_preview_metrics_independent_of_hero(self) -> None:
         from core.bazaar_skin_manager import GameInstall
-        from spine_manager_core import SpineTarget
-        from spine_static_preview import _raw_skel_bounds, calculate_preview_metrics
-
-        # Construct a valid minimal Spine 4.x binary .skel header with height=4200.0
-        version = b"4.2.43"
-        skel_bytes = (
-            b"\x00" * 8
-            + bytes([len(version) + 1])
-            + version
-            + struct.pack(">ffff", -500.0, -100.0, 1200.0, 4200.0)
-        )
-        bx, by, bw, bh = _raw_skel_bounds(skel_bytes)
-        self.assertAlmostEqual(bh, 4200.0, places=2)
-
-        # Stage exported _orig_spine/<prefix>/ files while live game bundle is missing/unreadable
-        prefix = "Skin_TEST_01a"
-        orig_dir = Path(os.environ["BAZAAR_SKIN_LITE_DATA_DIR"]) / "mods" / "_orig_spine" / prefix
-        orig_dir.mkdir(parents=True, exist_ok=True)
-        (orig_dir / "orig.skel").write_bytes(skel_bytes)
-        (orig_dir / "orig.atlas").write_text("orig.png\nsize:1024,1024\nscale:0.5\n", encoding="utf-8")
+        from spine_manager_core import UNIVERSAL_REFERENCE_HEIGHT, SpineTarget
+        from spine_static_preview import calculate_preview_metrics, fallback_preview_metrics
 
         mlynar_zip = _find_sample_spine_zip("mlynar")
         if mlynar_zip is None:
             self.skipTest("No sample Mlynar ZIP available")
         svc = self.service
         pack, _ = svc.import_zip(mlynar_zip)
-        # Unassigned pack reports has_assigned_hero=False
         ctx = svc.prepare_spine_preview(pack.pack_id, render_static_pose=False)
         self.assertFalse(ctx["has_assigned_hero"])
+        self.assertIsNone(ctx["metrics_warning"])
 
         fake_game_dir = Path(self._tmp.name) / "fake_game"
         fake_game_dir.mkdir(exist_ok=True)
@@ -1437,21 +1415,158 @@ class LiteSkinServiceTests(unittest.TestCase):
             build_id="test",
             complete=True,
         )
-        fake_target = SpineTarget(
-            adapter_id="test-default",
-            hero="Test",
-            skin="Skin_TEST_01/A",
-            prefix=prefix,
-            bundle_relative="missing.bundle",
+        t_dooley = SpineTarget(
+            adapter_id="dooley-default",
+            hero="Dooley",
+            skin="Skin_DOO_01/A",
+            prefix="Skin_DOO_01a",
+            bundle_relative="missing_doo.bundle",
             unity_version="6000.3.11f1",
             supported_original_sha256=(),
             supported_builds=(),
         )
-        metrics = calculate_preview_metrics(fake_game, ctx["package"], fake_target)
-        # original_height / original_atlas_scale = 4200 / 0.5 = 8400
+        t_karnok = SpineTarget(
+            adapter_id="karnok-default",
+            hero="Karnok",
+            skin="Skin_KAR_01/A",
+            prefix="Skin_KAR_01a",
+            bundle_relative="missing_kar.bundle",
+            unity_version="6000.3.11f1",
+            supported_original_sha256=(),
+            supported_builds=(),
+        )
+        m_doo = calculate_preview_metrics(fake_game, ctx["package"], t_dooley)
+        m_kar = calculate_preview_metrics(fake_game, ctx["package"], t_karnok)
+        m_fb = fallback_preview_metrics(ctx["package"])
         repl_h = float(json.loads(ctx["package"].json_path.read_text(encoding="utf-8-sig"))["skeleton"]["height"])
-        expected_scale = 0.01 * (4200.0 / 0.5) / (repl_h / ctx["package"].atlas_scale)
-        self.assertAlmostEqual(metrics.skeleton_data_scale, expected_scale, places=5)
+        expected_scale = 0.01 * UNIVERSAL_REFERENCE_HEIGHT / (repl_h / ctx["package"].atlas_scale)
+        self.assertAlmostEqual(m_doo.skeleton_data_scale, expected_scale, places=6)
+        self.assertAlmostEqual(m_kar.skeleton_data_scale, expected_scale, places=6)
+        self.assertAlmostEqual(m_fb.skeleton_data_scale, expected_scale, places=6)
+
+    def test_scene_placements_persist_export_and_hot_reload_cfg(self) -> None:
+        from core.bazaar_skin_manager import (
+            GameInstall,
+            SPINE_TRIGGER_CONFIG_FILENAME,
+            manager_root,
+            sync_spine_trigger_plugin,
+        )
+
+        mlynar_zip = _find_sample_spine_zip("mlynar")
+        if mlynar_zip is None:
+            self.skipTest("No sample Mlynar ZIP available")
+        svc = self.service
+        pack, _ = svc.import_zip(mlynar_zip, target_adapter_id="dooley-default")
+
+        # Save per-scene placements
+        res = svc.save_skin_placement(
+            pack.pack_id,
+            scene_placements={
+                "PvpScreen": {"offset_x": 12.5, "offset_y": -75.0, "scale_multiplier": 0.92},
+                "EndOfDayScreen": {"offset_x": -10.0, "offset_y": 5.0, "scale_multiplier": 0.85},
+                "EndOfGameScreen": {"offset_x": 0.0, "offset_y": 0.0, "scale_multiplier": 1.0},
+            },
+        )
+        self.assertEqual(res["scene_placements"]["PvpScreen"]["offset_y"], -75.0)
+        self.assertEqual(res["scene_placements"]["PvpScreen"]["scale_multiplier"], 0.92)
+        self.assertEqual(res["scene_placements"]["EndOfDayScreen"]["scale_multiplier"], 0.85)
+        self.assertEqual(res["scene_placements"]["EndOfGameScreen"]["scale_multiplier"], 1.0)
+
+        # Verify workspace mod.json includes only non-identity scene_placements
+        ws_mod = json.loads((pack.workspace_dir / "mod.json").read_text(encoding="utf-8"))
+        self.assertIn("PvpScreen", ws_mod["animation"]["scene_placements"])
+        self.assertIn("EndOfDayScreen", ws_mod["animation"]["scene_placements"])
+        self.assertNotIn("EndOfGameScreen", ws_mod["animation"]["scene_placements"])
+
+        # Verify sync_spine_trigger_plugin emits @scene_auto_normalize, @active_prefixes, @scene.*
+        fake_game_dir = Path(self._tmp.name) / "fake_game_scene"
+        fake_game_dir.mkdir(exist_ok=True)
+        fake_game = GameInstall(
+            game_dir=fake_game_dir,
+            manifest=fake_game_dir / "appmanifest.acf",
+            build_id="test",
+            complete=True,
+        )
+        ws = StudioWorkspace.load(pack.workspace_dir)
+        req = ws._spine_request(pack.workspace_dir)
+        req["target"]["prefix"] = "Skin_DOO_01a"
+        sync_res = sync_spine_trigger_plugin(
+            fake_game,
+            [req],
+            pvp_player_only=True,
+            scene_auto_normalize=True,
+        )
+        self.assertIsNotNone(sync_res)
+        cfg_path = fake_game_dir / "BepInEx" / "config" / SPINE_TRIGGER_CONFIG_FILENAME
+        cfg_text = cfg_path.read_text(encoding="utf-8")
+        self.assertIn("@scene_auto_normalize=1", cfg_text)
+        self.assertIn("@active_prefixes=Skin_DOO_01a", cfg_text)
+        self.assertIn("@scene.Skin_DOO_01a.PvpScreen=12.5,-75.0,0.920", cfg_text)
+        self.assertIn("@scene.Skin_DOO_01a.EndOfDayScreen=-10.0,5.0,0.850", cfg_text)
+
+        # Simulate deployed install record -> live hot-reload without setting dirty!
+        ws.state["lite_settings_dirty"] = False
+        ws.save()
+        rec_path = manager_root() / "install-manifest.json"
+        rec_path.parent.mkdir(parents=True, exist_ok=True)
+        rec_path.write_text(
+            json.dumps(
+                {
+                    "game": {"game_dir": str(fake_game_dir), "complete": True},
+                    "packs": [
+                        {
+                            "id": f"{pack.pack_id}.dooley",
+                            "source_pack": {"id": pack.pack_id, "name": pack.name},
+                            "target": {"hero": "Dooley", "skin": "Skin_DOO_01/A"},
+                        }
+                    ],
+                    "spine_replacements": [
+                        {
+                            "target": {"adapter_id": "dooley-default", "prefix": "Skin_DOO_01a"},
+                            "pvp_animation": "",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        live_res = svc.save_skin_placement(
+            pack.pack_id,
+            scene_placements={
+                "PvpScreen": {"offset_x": 0.0, "offset_y": -90.0, "scale_multiplier": 0.88},
+            },
+        )
+        self.assertTrue(live_res["live_synced"])
+        self.assertFalse(live_res["requires_reinstall"])
+        updated_cfg = cfg_path.read_text(encoding="utf-8")
+        self.assertIn("@scene.Skin_DOO_01a.PvpScreen=0.0,-90.0,0.880", updated_cfg)
+        self.assertNotIn("EndOfDayScreen", updated_cfg)
+        reloaded_ws = StudioWorkspace.load(pack.workspace_dir)
+        self.assertFalse(bool(reloaded_ws.state.get("lite_settings_dirty")))
+
+        # Toggling scene_auto_normalize live-updates config too
+        self.assertTrue(svc.set_scene_auto_normalize(False))
+        self.assertIn("@scene_auto_normalize=0", cfg_path.read_text(encoding="utf-8"))
+
+        # Export ZIP -> clean-room import preserves scene_placements
+        exported_zip = Path(self._tmp.name) / "exported_scenes.zip"
+        svc.export_pack_zip(pack.pack_id, exported_zip)
+        fresh_data = Path(self._tmp.name) / "fresh_scene_verify"
+        prev_env = os.environ.get("BAZAAR_SKIN_LITE_DATA_DIR")
+        os.environ["BAZAAR_SKIN_LITE_DATA_DIR"] = str(fresh_data)
+        try:
+            fresh_svc = LiteSkinService()
+            reimp, _ = fresh_svc.import_zip(exported_zip)
+            self.assertEqual(validate_pack(reimp.workspace_dir), [])
+            re_pl = fresh_svc.get_skin_placement(reimp.pack_id)
+            self.assertEqual(re_pl["scene_placements"]["PvpScreen"]["offset_y"], -90.0)
+            self.assertEqual(re_pl["scene_placements"]["PvpScreen"]["scale_multiplier"], 0.88)
+        finally:
+            if prev_env is None:
+                os.environ.pop("BAZAAR_SKIN_LITE_DATA_DIR", None)
+            else:
+                os.environ["BAZAAR_SKIN_LITE_DATA_DIR"] = prev_env
 
 
 if __name__ == "__main__":

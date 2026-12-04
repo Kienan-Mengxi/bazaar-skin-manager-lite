@@ -14,6 +14,7 @@ from PIL import Image, ImageChops, ImageDraw
 from bazaar_skin_manager import GameInstall, existing_install_record
 from paths import mods_root
 from spine_manager_core import (
+    UNIVERSAL_REFERENCE_HEIGHT,
     SpinePackage,
     SpineTarget,
     _binary_bounds,
@@ -57,12 +58,14 @@ def fallback_preview_metrics(
     package: SpinePackage,
     scale_multiplier: float = 1.0,
 ) -> PreviewMetrics:
-    """Offline fallback metrics when game files are unavailable."""
+    """Universal cross-hero preview metrics matching patch_bundle()'s normalized scale."""
     replacement = json.loads(package.json_path.read_text(encoding="utf-8-sig"))
     replacement_height = max(1.0, float(replacement.get("skeleton", {}).get("height") or 1800.0))
-    # Median Bazaar hero skeleton height / atlas_scale (~3500 units)
     skeleton_data_scale = (
-        0.01 * 3500.0 / (replacement_height / max(package.atlas_scale, 1e-4)) * scale_multiplier
+        0.01
+        * UNIVERSAL_REFERENCE_HEIGHT
+        / (replacement_height / max(package.atlas_scale, 1e-4))
+        * scale_multiplier
     )
     return PreviewMetrics(
         skeleton_data_scale=skeleton_data_scale,
@@ -105,74 +108,9 @@ def calculate_preview_metrics(
     target: SpineTarget,
     scale_multiplier: float = 1.0,
 ) -> PreviewMetrics:
-    bundle = (game.game_dir / target.bundle_relative).resolve()
-    source_bundle: Path | None = None
-    unified = existing_install_record()
-    if unified:
-        for patch_entry in unified.get("native_patches") or []:
-            rec_target = Path(str(patch_entry.get("target") or ""))
-            if rec_target.name.casefold() == bundle.name.casefold():
-                candidate = Path(str(patch_entry.get("backup") or ""))
-                if candidate.is_file():
-                    source_bundle = candidate
-                    break
-    if source_bundle is None:
-        existing = installation_manifest()
-        if existing:
-            recorded_game = Path(existing.get("game_dir") or "")
-            recorded_target = (existing.get("target") or {}).get("adapter_id")
-            if recorded_game.resolve() == game.game_dir.resolve() and recorded_target == target.adapter_id:
-                candidate = Path(existing.get("bundle_backup") or "")
-                if candidate.is_file():
-                    source_bundle = candidate
-
-    original_height: float | None = None
-    original_atlas_scale: float | None = None
-
-    # Tier 1: verified original backup bundle (if hero is currently patched)
-    # Tier 2: untouched live game bundle (freshest source after game updates)
-    # Tier 3: exported original Spine files in mods/_orig_spine/<prefix>/
-    candidate_bundles: list[Path] = []
-    if source_bundle is not None:
-        candidate_bundles.append(source_bundle)
-    if bundle.is_file() and bundle not in candidate_bundles:
-        candidate_bundles.append(bundle)
-
-    last_error: Exception | None = None
-    for cand in candidate_bundles:
-        try:
-            UnityPy = _unitypy(target.unity_version)
-            environment = UnityPy.load(cand.read_bytes())
-            _x, _y, _width, original_height = _binary_bounds(environment, target.prefix)
-            _atlas_item, original_atlas = _named(environment, "TextAsset", target.prefix + ".atlas")
-            original_atlas_scale = atlas_scale(original_atlas.m_Script)
-            break
-        except Exception as err:
-            last_error = err
-
-    if original_height is None or original_atlas_scale is None:
-        exported = _load_exported_orig_spine_metrics(target.prefix)
-        if exported is not None:
-            original_height, original_atlas_scale = exported
-        elif last_error is not None:
-            raise last_error
-        else:
-            raise FileNotFoundError(f"Original Spine bundle not found: {bundle}")
-
-    replacement = json.loads(package.json_path.read_text(encoding="utf-8-sig"))
-    replacement_height = float(replacement["skeleton"]["height"])
-    skeleton_data_scale = (
-        0.01
-        * (original_height / original_atlas_scale)
-        / (replacement_height / package.atlas_scale)
-        * scale_multiplier
-    )
-    return PreviewMetrics(
-        skeleton_data_scale=skeleton_data_scale,
-        reference_pixels_per_spine_unit=(
-            skeleton_data_scale * CANVAS_PIXELS_PER_UNIT * HERO_PLACEHOLDER_SCALE
-        ),
-    )
+    """Return exact universal cross-hero scale metrics (identical across all 8 heroes)."""
+    _ = game, target
+    return fallback_preview_metrics(package, scale_multiplier=scale_multiplier)
 
 
 def _unpremultiply_rgba(image: Image.Image) -> Image.Image:

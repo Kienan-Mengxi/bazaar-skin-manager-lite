@@ -606,6 +606,12 @@ def _extract_raw_textasset_bytes(item) -> bytes:
     return bytes(raw[cursor + 4 : cursor + 4 + script_length])
 
 
+# Universal cross-hero Spine reference height (matching median Bazaar hero / Vanessa baseline).
+# Using a fixed reference instead of per-hero original_height ensures the exact same skin
+# renders at the same screen scale and position across all 8 heroes.
+UNIVERSAL_REFERENCE_HEIGHT = 3500.0
+
+
 def _export_original_spine_assets(
     environment,
     prefix: str,
@@ -675,14 +681,13 @@ def patch_bundle(
         _original_atlas_item, original_atlas = _named(
             environment, "TextAsset", target.prefix + ".atlas"
         )
-        original_atlas_scale = atlas_scale(original_atlas.m_Script)
         replacement_height = float(
             json.loads(package.json_path.read_text(encoding="utf-8-sig"))["skeleton"]["height"]
         )
         automatic_scale = (
             0.01
-            * (original_height / original_atlas_scale)
-            / (replacement_height / package.atlas_scale)
+            * UNIVERSAL_REFERENCE_HEIGHT
+            / (replacement_height / max(package.atlas_scale, 1e-4))
         )
         final_scale = automatic_scale * placement.scale_multiplier
         json_text, payload = _prepared_json(package, placement)
@@ -952,6 +957,9 @@ def prepare_spine_native_patches(
         pvp_anim = str(request.get("pvp_animation") or "").strip()
         if pvp_anim:
             normalized["pvp_animation"] = pvp_anim
+        scene_placements = request.get("scene_placements")
+        if isinstance(scene_placements, dict) and scene_placements:
+            normalized["scene_placements"] = deepcopy(scene_placements)
         deployed_bundles = []
         for bundle_index, contract in enumerate(_bundle_contracts(target)):
             target_path = _bundle_path(game, contract)

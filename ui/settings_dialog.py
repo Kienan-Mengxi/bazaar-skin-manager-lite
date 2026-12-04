@@ -72,6 +72,22 @@ class SkinSettingsDialog(ctk.CTkToplevel):
     TAB_PORTRAIT = "局内头像"
     TAB_STANDING = "静态立绘"
 
+    SCENE_BASE_KEY = "__base__"
+    SCENE_OPTIONS: tuple[tuple[str, str], ...] = (
+        ("__base__", "主界面(全局)"),
+        ("PvpScreen", "PVP开始"),
+        ("EndOfDayScreen", "进入下一日"),
+        ("EndOfGameScreen", "旅程结算"),
+        ("CollectionsScreen", "收藏"),
+    )
+    # Approximate 3840x2160 reference anchor (x, y_from_bottom) derived from native Skin_*_SE_P
+    SCENE_PREVIEW_ANCHORS: dict[str, tuple[float, float]] = {
+        "PvpScreen": (940.0, 210.0),
+        "EndOfDayScreen": (1200.0, 150.0),
+        "EndOfGameScreen": (520.0, 160.0),
+        "CollectionsScreen": (1430.0, 330.0),
+    }
+
     def __init__(
         self,
         parent,
@@ -91,8 +107,8 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self.on_saved = on_saved
 
         self.title(f"皮肤设置 - {pack.name}")
-        self.geometry("920x690")
-        self.minsize(820, 580)
+        self.geometry("940x730")
+        self.minsize(840, 620)
         self.configure(fg_color=BG_ROOT)
         self.transient(parent)
         self.grab_set()
@@ -143,6 +159,24 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self.spine_scale = float(sp["scale_multiplier"])
         self.spine_anim = str(sp["animation"])
         self.spine_pvp_anim = str(sp.get("pvp_animation") or "")
+        self.spine_scene: str = self.SCENE_BASE_KEY
+        self._scene_label_to_key: dict[str, str] = {lbl: key for key, lbl in self.SCENE_OPTIONS}
+        self._scene_key_to_label: dict[str, str] = {key: lbl for key, lbl in self.SCENE_OPTIONS}
+        raw_scenes = placement.get("scene_placements") or {}
+        self.scene_placements: dict[str, dict[str, float]] = {}
+        for sk, _lbl in self.SCENE_OPTIONS:
+            if sk == self.SCENE_BASE_KEY:
+                continue
+            item = raw_scenes.get(sk) or {}
+            self.scene_placements[sk] = {
+                "offset_x": float(item.get("offset_x", 0.0)),
+                "offset_y": float(item.get("offset_y", 0.0)),
+                "scale_multiplier": float(item.get("scale_multiplier", 1.0)),
+            }
+        self.scene_auto_normalize_var = ctk.BooleanVar(
+            value=bool(placement.get("scene_auto_normalize", True))
+        )
+        self._live_status_job: str | None = None
         self.spine_animations: list[str] = [self.spine_anim]
         self.PVP_SAME_LABEL = "不切换（同平时循环）"
         self._pvp_label_to_value: dict[str, str] = {self.PVP_SAME_LABEL: ""}
@@ -203,6 +237,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self._syncing_sliders = False
 
         # Snapshot initial state for unsaved-change detection
+        self._saved_voices_snapshot = self._voices_snapshot()
         self._initial_snapshot = self._snapshot_state()
 
         self._build_ui()
@@ -217,10 +252,22 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         if placement["has_spine"]:
             self._load_spine_async()
 
-    def _snapshot_state(self) -> tuple:
-        voices_snap = tuple(
+    def _voices_snapshot(self) -> tuple:
+        return tuple(
             (slot_id, tuple(files))
             for slot_id, files in sorted(self.slot_assignments.items())
+        )
+
+    def _snapshot_state(self) -> tuple:
+        voices_snap = self._voices_snapshot()
+        scenes_snap = tuple(
+            (
+                sk,
+                round(cfg["offset_x"], 1),
+                round(cfg["offset_y"], 1),
+                round(cfg["scale_multiplier"], 3),
+            )
+            for sk, cfg in sorted(self.scene_placements.items())
         )
         return (
             round(self.spine_x, 1),
@@ -228,6 +275,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             round(self.spine_scale, 3),
             self.spine_anim,
             self.spine_pvp_anim,
+            scenes_snap,
             round(self.portrait_x, 1),
             round(self.portrait_y, 1),
             round(self.portrait_scale, 3),
@@ -334,13 +382,22 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         )
         self.btn_export_zip.pack(side="left")
 
+        self.live_status_lbl = ctk.CTkLabel(
+            footer,
+            text="",
+            font=(FONT_FAMILY, 11),
+            text_color=TAG_DEPLOYED_TEXT,
+            anchor="e",
+        )
+        self.live_status_lbl.grid(row=0, column=1, sticky="ew", padx=(10, 10))
+
         right_btns = ctk.CTkFrame(footer, fg_color="transparent")
         right_btns.grid(row=0, column=2, sticky="e")
 
         ctk.CTkButton(
             right_btns,
             text="取消",
-            width=82,
+            width=76,
             height=34,
             font=(FONT_FAMILY, 12),
             fg_color=BG_CARD,
@@ -352,10 +409,27 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             command=self._request_close,
         ).pack(side="left", padx=(0, 8))
 
+        if self.pack.deployed and self.placement.get("has_spine"):
+            self.btn_live_apply = ctk.CTkButton(
+                right_btns,
+                text="热更新到游戏",
+                width=112,
+                height=34,
+                font=(FONT_FAMILY, 12, "bold"),
+                fg_color=TAG_DEPLOYED_BG,
+                hover_color="#1D4D38",
+                border_width=1,
+                border_color=TAG_DEPLOYED_TEXT,
+                text_color=TAG_DEPLOYED_TEXT,
+                corner_radius=8,
+                command=self._live_apply_without_close,
+            )
+            self.btn_live_apply.pack(side="left", padx=(0, 8))
+
         ctk.CTkButton(
             right_btns,
             text="保存设置",
-            width=110,
+            width=106,
             height=34,
             font=(FONT_FAMILY, 12, "bold"),
             fg_color=ACCENT_BLUE,
@@ -415,6 +489,49 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             self.tab_selector.set(self.current_tab)
             self.tab_selector.grid(row=0, column=1, sticky="e")
             row_cursor += 1
+
+        # Per-scene selector bar (visible on TAB_SPINE)
+        self._scene_bar_row = row_cursor
+        self.scene_bar = ctk.CTkFrame(self.visual_frame, fg_color="transparent")
+        self.scene_bar.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(
+            self.scene_bar,
+            text="展示场景",
+            font=(FONT_FAMILY, 11, "bold"),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+        ).grid(row=0, column=0, padx=(0, 10), sticky="w")
+        self.scene_selector = ctk.CTkSegmentedButton(
+            self.scene_bar,
+            values=[lbl for _key, lbl in self.SCENE_OPTIONS],
+            font=(FONT_FAMILY, 11, "bold"),
+            fg_color=BG_CARD,
+            selected_color=ACCENT_BLUE,
+            selected_hover_color=ACCENT_BLUE_HOVER,
+            unselected_color=BG_CARD,
+            unselected_hover_color=BG_CARD_HOVER,
+            text_color=TEXT_PRIMARY,
+            corner_radius=8,
+            command=self._on_scene_changed,
+        )
+        self.scene_selector.set(self._scene_key_to_label[self.spine_scene])
+        self.scene_selector.grid(row=0, column=1, sticky="w")
+        self.chk_auto_norm = ctk.CTkCheckBox(
+            self.scene_bar,
+            text="自动拉平放大场景",
+            variable=self.scene_auto_normalize_var,
+            font=(FONT_FAMILY, 11),
+            text_color=TEXT_SECONDARY,
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER,
+            border_color=BORDER_SUBTLE,
+            checkbox_width=16,
+            checkbox_height=16,
+            corner_radius=4,
+            command=self._on_auto_norm_toggled,
+        )
+        self.chk_auto_norm.grid(row=0, column=2, padx=(12, 0), sticky="e")
+        row_cursor += 1
 
         self.visual_frame.grid_rowconfigure(row_cursor, weight=1)
 
@@ -883,6 +1000,12 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self._stop_audio()
         self._stop_spinner()
         self._stop_anim_loop()
+        if self._live_status_job is not None:
+            try:
+                self.after_cancel(self._live_status_job)
+            except Exception:
+                pass
+            self._live_status_job = None
         if self._render_job is not None:
             try:
                 self.after_cancel(self._render_job)
@@ -1037,21 +1160,13 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             if metrics_warn:
                 self._spine_hint_text = f"⚠ {metrics_warn}（拖动/滚轮微调）"
                 self._spine_hint_color = TAG_WARN_TEXT
-            elif not has_assigned:
-                self._spine_hint_text = (
-                    f"⚠ 尚未分配角色，当前按「{hero_disp}」比例预览；分配目标角色后请确认位置"
-                )
-                self._spine_hint_color = TAG_WARN_TEXT
             else:
                 self._spine_hint_text = (
-                    f"目标角色：{hero_disp}（已对齐原版骨骼比例） · 左键拖动 · 滚轮缩放 · 方向键微调"
+                    "全角色统一缩放基准（8 位英雄通用） · 左键拖动 · 滚轮缩放 · 方向键微调"
                 )
                 self._spine_hint_color = TEXT_MUTED
             if self.current_tab == self.TAB_SPINE:
-                self.preview_hint.configure(
-                    text=self._spine_hint_text,
-                    text_color=self._spine_hint_color,
-                )
+                self._refresh_spine_hint()
             anims = list(ctx.get("animations") or [])
             if anims:
                 self.spine_animations = anims
@@ -1105,25 +1220,69 @@ class SkinSettingsDialog(ctk.CTkToplevel):
 
     # ---- Tab & Slider / Entry Synchronization ----------------------------
 
+    def _refresh_spine_hint(self) -> None:
+        if self.current_tab != self.TAB_SPINE:
+            return
+        if self.spine_scene == self.SCENE_BASE_KEY:
+            self.preview_hint.configure(
+                text=self._spine_hint_text,
+                text_color=self._spine_hint_color,
+            )
+        else:
+            scene_label = self._scene_key_to_label.get(self.spine_scene, self.spine_scene)
+            self.preview_hint.configure(
+                text=f"分场景微调【{scene_label}】（相对偏移，支持热更新免重装） · 左键拖动 · 滚轮缩放 · 方向键微调",
+                text_color=TAG_HERO_TEXT,
+            )
+
+    def _show_live_status(self, text: str, *, color: str = TAG_DEPLOYED_TEXT, duration_ms: int = 5000) -> None:
+        if self._live_status_job is not None:
+            try:
+                self.after_cancel(self._live_status_job)
+            except Exception:
+                pass
+            self._live_status_job = None
+        if hasattr(self, "live_status_lbl") and self.winfo_exists():
+            self.live_status_lbl.configure(text=text, text_color=color)
+            self._live_status_job = self.after(
+                duration_ms,
+                lambda: self.live_status_lbl.configure(text="") if self.winfo_exists() else None,
+            )
+
+    def _on_scene_changed(self, label: str) -> None:
+        for field in ("x", "y", "scale"):
+            self._commit_numeric_entry(field)
+        self.spine_scene = self._scene_label_to_key.get(label, self.SCENE_BASE_KEY)
+        self._sync_controls_from_state()
+        self._refresh_spine_hint()
+        self._schedule_render()
+
+    def _on_auto_norm_toggled(self) -> None:
+        enabled = bool(self.scene_auto_normalize_var.get())
+        live = self.service.set_scene_auto_normalize(enabled)
+        if live:
+            self._show_live_status("✓ 自动拉平已热更新到游戏（切场景生效）")
+        elif self.pack.deployed:
+            self._show_live_status("✓ 已保存设置（重新一键安装/重启游戏后生效）", color=TAG_WARN_TEXT)
+
     def _switch_tab(self, tab: str) -> None:
         self.current_tab = tab
         self._sync_controls_from_state()
         if tab == self.TAB_SPINE:
+            self.scene_bar.grid(row=self._scene_bar_row, column=0, sticky="ew", pady=(0, 8))
             self.anim_label.grid(row=1, column=3, padx=(4, 8), pady=(4, 8), sticky="w")
             self.anim_menu.grid(row=1, column=4, columnspan=2, sticky="w", pady=(4, 8))
             self.pvp_anim_label.grid(row=2, column=0, padx=(14, 8), pady=(0, 12), sticky="w")
             self.pvp_anim_menu.grid(row=2, column=1, columnspan=2, sticky="w", pady=(0, 12))
             self.pvp_anim_hint.grid(row=2, column=3, columnspan=3, padx=(4, 14), pady=(0, 12), sticky="w")
-            self.preview_hint.configure(
-                text=self._spine_hint_text,
-                text_color=self._spine_hint_color,
-            )
+            self._refresh_spine_hint()
             if self._gl_renderer is not None:
                 self.btn_toggle_play.grid(row=0, column=1, sticky="e")
                 if self._spine_playing and self.current_section == self.SECTION_VISUAL:
                     self._start_anim_loop()
         else:
             self._stop_anim_loop()
+            self.scene_bar.grid_forget()
             self.btn_toggle_play.grid_forget()
             self.anim_label.grid_forget()
             self.anim_menu.grid_forget()
@@ -1144,7 +1303,10 @@ class SkinSettingsDialog(ctk.CTkToplevel):
 
     def _get_active_values(self) -> tuple[float, float, float]:
         if self.current_tab == self.TAB_SPINE:
-            return self.spine_x, self.spine_y, self.spine_scale
+            if self.spine_scene == self.SCENE_BASE_KEY:
+                return self.spine_x, self.spine_y, self.spine_scale
+            cfg = self.scene_placements[self.spine_scene]
+            return cfg["offset_x"], cfg["offset_y"], cfg["scale_multiplier"]
         if self.current_tab == self.TAB_PORTRAIT:
             return self.portrait_x, self.portrait_y, self.portrait_scale
         return self.standing_x, self.standing_y, self.standing_scale
@@ -1154,7 +1316,14 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         y = round(max(-500.0, min(500.0, y)), 1)
         scale = round(max(0.15, min(3.0, scale)), 3)
         if self.current_tab == self.TAB_SPINE:
-            self.spine_x, self.spine_y, self.spine_scale = x, y, scale
+            if self.spine_scene == self.SCENE_BASE_KEY:
+                self.spine_x, self.spine_y, self.spine_scale = x, y, scale
+            else:
+                self.scene_placements[self.spine_scene] = {
+                    "offset_x": x,
+                    "offset_y": y,
+                    "scale_multiplier": scale,
+                }
         elif self.current_tab == self.TAB_PORTRAIT:
             self.portrait_x, self.portrait_y, self.portrait_scale = x, y, scale
         else:
@@ -1242,19 +1411,27 @@ class SkinSettingsDialog(ctk.CTkToplevel):
 
     def _reset_current_tab(self) -> None:
         if self.current_tab == self.TAB_SPINE:
-            d = self.placement["spine_default"]
-            self.spine_x = float(d["root_x_offset"])
-            self.spine_y = float(d["root_y_offset"])
-            self.spine_scale = float(d["scale_multiplier"])
-            self.spine_anim = str(d["animation"])
-            self.spine_pvp_anim = str(d.get("pvp_animation") or "")
-            if self.spine_anim in self.spine_animations:
-                self.anim_var.set(self.spine_anim)
-            self.pvp_anim_var.set(
-                self._pvp_value_to_label.get(self.spine_pvp_anim, self.PVP_SAME_LABEL)
-            )
-            self._spine_preview_anim = self.spine_anim
-            self._spine_anim_elapsed = 0.0
+            if self.spine_scene == self.SCENE_BASE_KEY:
+                d = self.placement["spine_default"]
+                self.spine_x = float(d["root_x_offset"])
+                self.spine_y = float(d["root_y_offset"])
+                self.spine_scale = float(d["scale_multiplier"])
+                self.spine_anim = str(d["animation"])
+                self.spine_pvp_anim = str(d.get("pvp_animation") or "")
+                if self.spine_anim in self.spine_animations:
+                    self.anim_var.set(self.spine_anim)
+                self.pvp_anim_var.set(
+                    self._pvp_value_to_label.get(self.spine_pvp_anim, self.PVP_SAME_LABEL)
+                )
+                self._spine_preview_anim = self.spine_anim
+                self._spine_anim_elapsed = 0.0
+            else:
+                sd = (self.placement.get("scene_placements_default") or {}).get(self.spine_scene) or {}
+                self.scene_placements[self.spine_scene] = {
+                    "offset_x": float(sd.get("offset_x", 0.0)),
+                    "offset_y": float(sd.get("offset_y", 0.0)),
+                    "scale_multiplier": float(sd.get("scale_multiplier", 1.0)),
+                }
         elif self.current_tab == self.TAB_PORTRAIT:
             self.portrait_x, self.portrait_y, self.portrait_scale = 0.0, 0.0, 1.0
         else:
@@ -1278,11 +1455,18 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         _cx, _cy, cur_scale = self._get_active_values()
 
         if self.current_tab == self.TAB_SPINE:
-            denom = self._spine_canvas_scale * self._spine_game_ppu
-            if denom <= 0:
-                return
-            nx = orig_x + dx / denom
-            ny = orig_y - dy / denom  # Spine Y axis points up
+            if self.spine_scene == self.SCENE_BASE_KEY:
+                denom = self._spine_canvas_scale * self._spine_game_ppu
+                if denom <= 0:
+                    return
+                nx = orig_x + dx / denom
+                ny = orig_y - dy / denom  # Spine Y axis points up
+            else:
+                denom = self._spine_canvas_scale * 2.16
+                if denom <= 0:
+                    return
+                nx = orig_x + dx / denom
+                ny = orig_y - dy / denom  # Unity world Y points up (100 UI units = 1.0 world unit = 216 ref px)
         else:
             preview_side = max(120, min(self.canvas.winfo_width(), self.canvas.winfo_height()) - 16)
             factor = 1024.0 / preview_side
@@ -1306,6 +1490,12 @@ class SkinSettingsDialog(ctk.CTkToplevel):
     # ---- Preview Rendering -----------------------------------------------
 
     def _schedule_render(self) -> None:
+        if self._live_status_job is not None:
+            try:
+                self.after_cancel(self._live_status_job)
+            except Exception:
+                pass
+            self._live_status_job = None
         if self._render_job is not None:
             try:
                 self.after_cancel(self._render_job)
@@ -1410,11 +1600,32 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             return frame
 
         metrics = self.spine_metrics
-        game_ppu = metrics.reference_pixels_per_spine_unit * self.spine_scale
         self._spine_canvas_scale = frame_scale
-        self._spine_game_ppu = game_ppu
-        root_x = ox + (HERO_ROOT_X + self.spine_x * game_ppu) * frame_scale
-        root_y = oy + (REFERENCE_HEIGHT - HERO_ROOT_Y - self.spine_y * game_ppu) * frame_scale
+        if self.spine_scene == self.SCENE_BASE_KEY:
+            game_ppu = metrics.reference_pixels_per_spine_unit * self.spine_scale
+            self._spine_game_ppu = game_ppu
+            root_x = ox + (HERO_ROOT_X + self.spine_x * game_ppu) * frame_scale
+            root_y = oy + (REFERENCE_HEIGHT - HERO_ROOT_Y - self.spine_y * game_ppu) * frame_scale
+        else:
+            scfg = self.scene_placements[self.spine_scene]
+            anchor_x, anchor_y_bottom = self.SCENE_PREVIEW_ANCHORS.get(
+                self.spine_scene, (HERO_ROOT_X, HERO_ROOT_Y)
+            )
+            game_ppu = (
+                metrics.reference_pixels_per_spine_unit
+                * self.spine_scale
+                * float(scfg["scale_multiplier"])
+            )
+            self._spine_game_ppu = game_ppu
+            root_x = ox + (
+                anchor_x + self.spine_x * game_ppu + float(scfg["offset_x"]) * 2.16
+            ) * frame_scale
+            root_y = oy + (
+                REFERENCE_HEIGHT
+                - anchor_y_bottom
+                - self.spine_y * game_ppu
+                - float(scfg["offset_y"]) * 2.16
+            ) * frame_scale
 
         if self._gl_renderer is not None and self.spine_runtime is not None:
             evaluated = self.spine_runtime.evaluate_frame(
@@ -1446,24 +1657,120 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             frame.alpha_composite(pose_img, (ix, iy))
 
         draw = ImageDraw.Draw(frame, "RGBA")
-        rcx = ox + READY_CENTER_X * frame_scale
-        rcy = oy + (REFERENCE_HEIGHT - READY_CENTER_Y) * frame_scale
-        rw = READY_WIDTH * frame_scale
-        rh = READY_HEIGHT * frame_scale
-        draw.rounded_rectangle(
-            (rcx - rw / 2, rcy - rh / 2, rcx + rw / 2, rcy + rh / 2),
-            radius=max(6, round(rh * 0.4)),
-            fill=(14, 102, 166, 210),
-            outline=(255, 207, 91, 240),
-            width=max(2, round(4 * frame_scale)),
-        )
-        draw.text(
-            (rcx, rcy),
-            "READY",
-            anchor="mm",
-            font=pil_font(max(12, round(18 * frame_scale * 4))),
-            fill=(255, 255, 255, 240),
-        )
+        if self.spine_scene == self.SCENE_BASE_KEY:
+            rcx = ox + READY_CENTER_X * frame_scale
+            rcy = oy + (REFERENCE_HEIGHT - READY_CENTER_Y) * frame_scale
+            rw = READY_WIDTH * frame_scale
+            rh = READY_HEIGHT * frame_scale
+            draw.rounded_rectangle(
+                (rcx - rw / 2, rcy - rh / 2, rcx + rw / 2, rcy + rh / 2),
+                radius=max(6, round(rh * 0.4)),
+                fill=(14, 102, 166, 210),
+                outline=(255, 207, 91, 240),
+                width=max(2, round(4 * frame_scale)),
+            )
+            draw.text(
+                (rcx, rcy),
+                "READY",
+                anchor="mm",
+                font=pil_font(max(12, round(18 * frame_scale * 4))),
+                fill=(255, 255, 255, 240),
+            )
+        elif self.spine_scene == "PvpScreen":
+            mid_x = ox + display_w / 2
+            draw.line(
+                [(mid_x, oy), (mid_x, oy + display_h)],
+                fill=(255, 207, 91, 180),
+                width=max(2, round(5 * frame_scale)),
+            )
+            draw.rounded_rectangle(
+                (mid_x + 12, oy + 12, ox + display_w - 12, oy + display_h - 12),
+                radius=10,
+                fill=(15, 20, 30, 120),
+                outline=(120, 140, 175, 110),
+                width=1,
+            )
+            draw.text(
+                (ox + display_w * 0.75, oy + display_h * 0.5),
+                "对手区域",
+                anchor="mm",
+                font=pil_font(max(12, round(16 * frame_scale * 4))),
+                fill=(180, 195, 220, 180),
+            )
+            # Bottom-left player nameplate reference
+            nx = ox + display_w * 0.24
+            ny = oy + display_h * 0.79
+            nw = display_w * 0.22
+            nh = display_h * 0.11
+            draw.rounded_rectangle(
+                (nx - nw / 2, ny - nh / 2, nx + nw / 2, ny + nh / 2),
+                radius=8,
+                fill=(24, 18, 12, 180),
+                outline=(255, 207, 91, 210),
+                width=2,
+            )
+            draw.text(
+                (nx, ny),
+                "玩家名牌区",
+                anchor="mm",
+                font=pil_font(max(11, round(13 * frame_scale * 4))),
+                fill=(255, 226, 150, 230),
+            )
+        elif self.spine_scene == "EndOfDayScreen":
+            cx = ox + display_w * 0.74
+            cy = oy + display_h * 0.48
+            rad = display_h * 0.18
+            draw.ellipse(
+                (cx - rad, cy - rad, cx + rad, cy + rad),
+                fill=(30, 22, 65, 110),
+                outline=(165, 130, 255, 220),
+                width=max(2, round(6 * frame_scale)),
+            )
+            draw.text(
+                (cx, cy),
+                "天数",
+                anchor="mm",
+                font=pil_font(max(13, round(18 * frame_scale * 4))),
+                fill=(235, 225, 255, 235),
+            )
+        elif self.spine_scene == "EndOfGameScreen":
+            px0 = ox + display_w * 0.30
+            py0 = oy + display_h * 0.24
+            px1 = ox + display_w * 0.94
+            py1 = oy + display_h * 0.78
+            draw.rounded_rectangle(
+                (px0, py0, px1, py1),
+                radius=12,
+                fill=(16, 22, 38, 150),
+                outline=(130, 155, 200, 170),
+                width=2,
+            )
+            draw.text(
+                ((px0 + px1) / 2, (py0 + py1) / 2),
+                "旅程结算面板参考区",
+                anchor="mm",
+                font=pil_font(max(12, round(16 * frame_scale * 4))),
+                fill=(210, 222, 245, 200),
+            )
+        elif self.spine_scene == "CollectionsScreen":
+            px0 = ox + display_w * 0.62
+            py0 = oy + display_h * 0.16
+            px1 = ox + display_w * 0.95
+            py1 = oy + display_h * 0.86
+            draw.rounded_rectangle(
+                (px0, py0, px1, py1),
+                radius=12,
+                fill=(16, 22, 38, 130),
+                outline=(130, 155, 200, 150),
+                width=2,
+            )
+            draw.text(
+                ((px0 + px1) / 2, (py0 + py1) / 2),
+                "收藏列表参考区",
+                anchor="mm",
+                font=pil_font(max(12, round(15 * frame_scale * 4))),
+                fill=(200, 215, 240, 190),
+            )
         return frame
 
     def _build_portrait_frame(self, width: int, height: int) -> Image.Image:
@@ -1808,14 +2115,15 @@ class SkinSettingsDialog(ctk.CTkToplevel):
 
     # ---- Unified Save & Export -------------------------------------------
 
-    def _persist_current_settings(self) -> bool:
+    def _persist_current_settings(self) -> dict | None:
         self._stop_audio()
         if self.has_visual:
             for field in ("x", "y", "scale"):
                 self._commit_numeric_entry(field)
+        saved_result: dict = {}
         try:
             if self.has_visual:
-                self.service.save_skin_placement(
+                saved_result = self.service.save_skin_placement(
                     self.pack.pack_id,
                     spine=(
                         {
@@ -1825,6 +2133,11 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                             "root_y_offset": self.spine_y,
                             "scale_multiplier": self.spine_scale,
                         }
+                        if self.placement["has_spine"]
+                        else None
+                    ),
+                    scene_placements=(
+                        {k: dict(v) for k, v in self.scene_placements.items()}
                         if self.placement["has_spine"]
                         else None
                     ),
@@ -1847,23 +2160,44 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                         else None
                     ),
                 )
-            if self.has_voices:
+            voices_changed = self.has_voices and (self._voices_snapshot() != self._saved_voices_snapshot)
+            if voices_changed:
                 self.service.save_skin_voices(self.pack.pack_id, self.slot_assignments)
+                self._saved_voices_snapshot = self._voices_snapshot()
+                saved_result["requires_reinstall"] = True
         except Exception as err:
             get_logger().exception("Failed saving skin settings for %s", self.pack.pack_id)
             messagebox.showerror("保存失败", str(err), parent=self)
-            return False
+            return None
         self._initial_snapshot = self._snapshot_state()
-        return True
+        return saved_result
+
+    def _live_apply_without_close(self) -> None:
+        res = self._persist_current_settings()
+        if res is None:
+            return
+        self.on_saved()
+        if res.get("live_synced") and not res.get("requires_reinstall"):
+            self._show_live_status("✓ 已实时热更新到游戏（切场景/1秒内生效，无需重装）")
+        elif res.get("live_synced") and res.get("requires_reinstall"):
+            self._show_live_status(
+                "✓ 分场景已热更新（主界面/头像改动需关闭游戏后一键安装）",
+                color=TAG_WARN_TEXT,
+            )
+        else:
+            self._show_live_status(
+                "✓ 已保存（请关闭游戏后点一次「一键安装」启用新版热更新插件）",
+                color=TAG_WARN_TEXT,
+            )
 
     def _save_and_close(self) -> None:
-        if not self._persist_current_settings():
+        if self._persist_current_settings() is None:
             return
         self.destroy()
         self.on_saved()
 
     def _export_pack_zip(self) -> None:
-        if not self._persist_current_settings():
+        if self._persist_current_settings() is None:
             return
         safe_name = re.sub(r'[<>:"/\\|?*]+', " ", self.pack.name).strip() or self.pack.pack_id
         dest = filedialog.asksaveasfilename(

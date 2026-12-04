@@ -17,7 +17,7 @@ namespace BazaarSpineTrigger
     {
         public const string PluginGuid = "bazaar-skin-lite.spine-pvp-trigger";
         public const string PluginName = "Bazaar Spine PvP Trigger";
-        public const string PluginVersion = "1.3.0";
+        public const string PluginVersion = "1.4.0";
 
         internal static BepInEx.Logging.ManualLogSource Log;
         internal static Plugin Instance;
@@ -26,6 +26,7 @@ namespace BazaarSpineTrigger
         private Behaviour _fallbackAudioListener;
         private bool _loggedFallbackAudioListener;
         private float _nextAudioListenerCheck;
+        private float _nextConfigHotReloadCheck;
 
         private void Awake()
         {
@@ -40,8 +41,10 @@ namespace BazaarSpineTrigger
             {
                 _harmony.PatchAll(typeof(Plugin).Assembly);
                 Logger.LogInfo(
-                    "BazaarSpineTrigger ready (" + TriggerConfig.RuleCount +
-                    " PvP rule(s), pvpPlayerOnly=" + TriggerConfig.PvpPlayerOnly + ").");
+                    "BazaarSpineTrigger v" + PluginVersion + " ready (" + TriggerConfig.RuleCount +
+                    " PvP rule(s), " + TriggerConfig.SceneRuleCount +
+                    " scene rule(s), autoNormalize=" + TriggerConfig.AutoNormalizeScenes +
+                    ", pvpPlayerOnly=" + TriggerConfig.PvpPlayerOnly + ").");
             }
             catch (Exception ex)
             {
@@ -60,6 +63,14 @@ namespace BazaarSpineTrigger
             {
                 _nextAudioListenerCheck = Time.unscaledTime + 2.0f;
                 EnsureAudioListener();
+            }
+            if (Time.unscaledTime >= _nextConfigHotReloadCheck)
+            {
+                _nextConfigHotReloadCheck = Time.unscaledTime + 0.75f;
+                if (TriggerConfig.ReloadIfNeeded())
+                {
+                    ScenePlacementHelper.ReapplyAllLive();
+                }
             }
         }
 
@@ -174,15 +185,39 @@ namespace BazaarSpineTrigger
         }
     }
 
+    internal struct ScenePlacementRule
+    {
+        public float OffsetX;
+        public float OffsetY;
+        public float ScaleMultiplier;
+
+        public static ScenePlacementRule Identity
+        {
+            get
+            {
+                ScenePlacementRule r;
+                r.OffsetX = 0f;
+                r.OffsetY = 0f;
+                r.ScaleMultiplier = 1f;
+                return r;
+            }
+        }
+    }
+
     internal static class TriggerConfig
     {
         private static readonly object Sync = new object();
         private static readonly Dictionary<string, string> Rules =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, ScenePlacementRule> SceneRules =
+            new Dictionary<string, ScenePlacementRule>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> ActivePrefixes =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private static DateTime _lastWriteUtc = DateTime.MinValue;
         private static bool _loadedOnce;
         private static bool _pvpPlayerOnly;
+        private static bool _autoNormalizeScenes = true;
         private static string _origDir = string.Empty;
 
         public static int RuleCount
@@ -196,6 +231,17 @@ namespace BazaarSpineTrigger
             }
         }
 
+        public static int SceneRuleCount
+        {
+            get
+            {
+                lock (Sync)
+                {
+                    return SceneRules.Count;
+                }
+            }
+        }
+
         public static bool PvpPlayerOnly
         {
             get
@@ -204,6 +250,18 @@ namespace BazaarSpineTrigger
                 lock (Sync)
                 {
                     return _pvpPlayerOnly;
+                }
+            }
+        }
+
+        public static bool AutoNormalizeScenes
+        {
+            get
+            {
+                ReloadIfNeeded();
+                lock (Sync)
+                {
+                    return _autoNormalizeScenes;
                 }
             }
         }
@@ -225,8 +283,57 @@ namespace BazaarSpineTrigger
             ReloadIfNeeded();
             lock (Sync)
             {
-                return Rules.Count > 0 || _pvpPlayerOnly;
+                return Rules.Count > 0 ||
+                    _pvpPlayerOnly ||
+                    SceneRules.Count > 0 ||
+                    (_autoNormalizeScenes && ActivePrefixes.Count > 0);
             }
+        }
+
+        public static bool IsManagedPrefix(string prefix)
+        {
+            if (string.IsNullOrEmpty(prefix))
+            {
+                return false;
+            }
+            ReloadIfNeeded();
+            string norm = NormalizePrefix(prefix);
+            lock (Sync)
+            {
+                if (ActivePrefixes.Contains(norm) || Rules.ContainsKey(norm))
+                {
+                    return true;
+                }
+                string needle = norm + "|";
+                foreach (string key in SceneRules.Keys)
+                {
+                    if (key.StartsWith(needle, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        public static bool TryGetSceneRule(string prefix, string sceneName, out ScenePlacementRule rule)
+        {
+            rule = ScenePlacementRule.Identity;
+            if (string.IsNullOrEmpty(prefix) || string.IsNullOrEmpty(sceneName))
+            {
+                return false;
+            }
+            ReloadIfNeeded();
+            string norm = NormalizePrefix(prefix);
+            string composite = norm + "|" + sceneName.Trim();
+            lock (Sync)
+            {
+                if (SceneRules.TryGetValue(composite, out rule))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         public static string ConfigFilePath()
@@ -234,32 +341,94 @@ namespace BazaarSpineTrigger
             return Path.Combine(Paths.ConfigPath, "bazaar-spine-triggers.cfg");
         }
 
-        public static void ReloadIfNeeded()
+        private static bool ParseBool(string val, bool fallback)
+        {
+            if (string.IsNullOrEmpty(val))
+            {
+                return fallback;
+            }
+            if (val == "1" || string.Equals(val, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if (val == "0" || string.Equals(val, "false", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            return fallback;
+        }
+
+        private static bool TryParseSceneRuleValue(string val, out ScenePlacementRule rule)
+        {
+            rule = ScenePlacementRule.Identity;
+            if (string.IsNullOrEmpty(val))
+            {
+                return false;
+            }
+            string[] parts = val.Split(',');
+            if (parts.Length < 3)
+            {
+                return false;
+            }
+            float dx;
+            float dy;
+            float sc;
+            if (!float.TryParse(parts[0].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out dx) ||
+                !float.TryParse(parts[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out dy) ||
+                !float.TryParse(parts[2].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out sc))
+            {
+                return false;
+            }
+            if (float.IsNaN(dx) || float.IsInfinity(dx) ||
+                float.IsNaN(dy) || float.IsInfinity(dy) ||
+                float.IsNaN(sc) || float.IsInfinity(sc))
+            {
+                return false;
+            }
+            dx = Math.Max(-500f, Math.Min(500f, dx));
+            dy = Math.Max(-500f, Math.Min(500f, dy));
+            sc = Math.Max(0.15f, Math.Min(3.5f, sc));
+            rule.OffsetX = dx;
+            rule.OffsetY = dy;
+            rule.ScaleMultiplier = sc;
+            return true;
+        }
+
+        public static bool ReloadIfNeeded()
         {
             string path = ConfigFilePath();
             lock (Sync)
             {
                 if (!File.Exists(path))
                 {
+                    bool hadData = _loadedOnce &&
+                        (Rules.Count > 0 || SceneRules.Count > 0 || ActivePrefixes.Count > 0 || _pvpPlayerOnly);
                     if (_loadedOnce)
                     {
                         Rules.Clear();
+                        SceneRules.Clear();
+                        ActivePrefixes.Clear();
                         _pvpPlayerOnly = false;
+                        _autoNormalizeScenes = true;
                         _origDir = string.Empty;
                     }
                     _loadedOnce = true;
                     _lastWriteUtc = DateTime.MinValue;
-                    return;
+                    return hadData;
                 }
 
                 DateTime writeUtc = File.GetLastWriteTimeUtc(path);
                 if (_loadedOnce && writeUtc == _lastWriteUtc)
                 {
-                    return;
+                    return false;
                 }
 
+                bool wasLoaded = _loadedOnce;
                 Rules.Clear();
+                SceneRules.Clear();
+                ActivePrefixes.Clear();
                 _pvpPlayerOnly = false;
+                _autoNormalizeScenes = true;
                 _origDir = string.Empty;
                 try
                 {
@@ -284,20 +453,58 @@ namespace BazaarSpineTrigger
                         string val = line.Substring(eq + 1).Trim();
                         if (string.Equals(key, "@pvp_player_only", StringComparison.OrdinalIgnoreCase))
                         {
-                            _pvpPlayerOnly = val == "1" ||
-                                string.Equals(val, "true", StringComparison.OrdinalIgnoreCase);
+                            _pvpPlayerOnly = ParseBool(val, false);
+                        }
+                        else if (string.Equals(key, "@scene_auto_normalize", StringComparison.OrdinalIgnoreCase))
+                        {
+                            _autoNormalizeScenes = ParseBool(val, true);
+                        }
+                        else if (string.Equals(key, "@active_prefixes", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string[] prefixes = val.Split(new[] { ',', ';', '|' }, StringSplitOptions.RemoveEmptyEntries);
+                            foreach (string p in prefixes)
+                            {
+                                string np = NormalizePrefix(p);
+                                if (np.Length > 0)
+                                {
+                                    ActivePrefixes.Add(np);
+                                }
+                            }
                         }
                         else if (string.Equals(key, "@orig_dir", StringComparison.OrdinalIgnoreCase))
                         {
                             _origDir = val;
                         }
-                        else if (key.Length > 0 && val.Length > 0)
+                        else if (key.StartsWith("@scene.", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string rest = key.Substring("@scene.".Length);
+                            int dot = rest.LastIndexOf('.');
+                            if (dot > 0 && dot < rest.Length - 1)
+                            {
+                                string pfx = NormalizePrefix(rest.Substring(0, dot));
+                                string scn = rest.Substring(dot + 1).Trim();
+                                ScenePlacementRule parsed;
+                                if (pfx.Length > 0 && scn.Length > 0 && TryParseSceneRuleValue(val, out parsed))
+                                {
+                                    SceneRules[pfx + "|" + scn] = parsed;
+                                    ActivePrefixes.Add(pfx);
+                                }
+                            }
+                        }
+                        else if (key.Length > 0 && val.Length > 0 && key[0] != '@')
                         {
                             Rules[key] = val;
                         }
                     }
                     _lastWriteUtc = writeUtc;
                     _loadedOnce = true;
+                    if (wasLoaded && Plugin.Log != null)
+                    {
+                        Plugin.Log.LogInfo(
+                            "Hot-reloaded bazaar-spine-triggers.cfg (" +
+                            SceneRules.Count + " scene rule(s), autoNormalize=" + _autoNormalizeScenes + ").");
+                    }
+                    return wasLoaded;
                 }
                 catch (Exception ex)
                 {
@@ -305,6 +512,7 @@ namespace BazaarSpineTrigger
                     {
                         Plugin.Log.LogWarning("Failed reading bazaar-spine-triggers.cfg: " + ex.Message);
                     }
+                    return false;
                 }
             }
         }
@@ -367,7 +575,21 @@ namespace BazaarSpineTrigger
         private static MethodInfo _updateMethod;
         private static MethodInfo _lateUpdateMethod;
 
-        private static bool EnsureBindings()
+        internal static Type SkeletonAnimationType
+        {
+            get { return EnsureBindings() ? _skeletonAnimationType : null; }
+        }
+
+        internal static UnityEngine.Object GetSkeletonDataAsset(Component skeleton)
+        {
+            if (skeleton == null || !EnsureBindings())
+            {
+                return null;
+            }
+            return _skeletonDataAssetField.GetValue(skeleton) as UnityEngine.Object;
+        }
+
+        internal static bool EnsureBindings()
         {
             if (_skeletonAnimationType != null)
             {
@@ -1181,6 +1403,325 @@ namespace BazaarSpineTrigger
         }
     }
 
+    internal sealed class ScenePlacementAnchor : MonoBehaviour
+    {
+        internal static readonly List<ScenePlacementAnchor> ActiveAnchors =
+            new List<ScenePlacementAnchor>();
+
+        public bool Captured;
+        public Vector3 OrigLocalPosition;
+        public Vector3 OrigLocalScale;
+        public GameObject SkinRoot;
+        public string PlacementName;
+        public string Prefix;
+        public bool IsLocalPlayer;
+        public string LastLoggedKey;
+
+        private void Awake()
+        {
+            if (!ActiveAnchors.Contains(this))
+            {
+                ActiveAnchors.Add(this);
+            }
+        }
+
+        private void OnDestroy()
+        {
+            ActiveAnchors.Remove(this);
+        }
+
+        public void EnsureCaptured()
+        {
+            if (Captured)
+            {
+                return;
+            }
+            OrigLocalPosition = transform.localPosition;
+            OrigLocalScale = transform.localScale;
+            Captured = true;
+        }
+
+        public void RestoreOriginal()
+        {
+            if (!Captured)
+            {
+                return;
+            }
+            transform.localPosition = OrigLocalPosition;
+            transform.localScale = OrigLocalScale;
+        }
+    }
+
+    internal static class ScenePlacementHelper
+    {
+        private const float WorldUnitsPerUiUnit = 0.01f;
+
+        private static Transform ResolveSceneSkeletonTransform(Transform placementNode, Component skeleton)
+        {
+            if (placementNode == null || skeleton == null)
+            {
+                return null;
+            }
+            Transform cur = skeleton.transform;
+            while (cur != null && cur.parent != placementNode)
+            {
+                cur = cur.parent;
+            }
+            return cur != null ? cur : skeleton.transform;
+        }
+
+        private static float GetMainMenuOrigScaleY(GameObject skinRoot, Type skelType)
+        {
+            if (skinRoot == null || skelType == null)
+            {
+                return 0f;
+            }
+            Transform mainNode = skinRoot.transform.Find("MainMenu");
+            if (mainNode == null)
+            {
+                return 0f;
+            }
+            Component[] skeletons = mainNode.GetComponentsInChildren(skelType, true);
+            if (skeletons == null || skeletons.Length == 0)
+            {
+                return 0f;
+            }
+            foreach (Component skeleton in skeletons)
+            {
+                if (skeleton == null)
+                {
+                    continue;
+                }
+                Transform target = ResolveSceneSkeletonTransform(mainNode, skeleton);
+                if (target == null)
+                {
+                    continue;
+                }
+                ScenePlacementAnchor anchor = target.GetComponent<ScenePlacementAnchor>();
+                if (anchor != null && anchor.Captured)
+                {
+                    float sy = Math.Abs(anchor.OrigLocalScale.y);
+                    if (sy > 0.001f)
+                    {
+                        return sy;
+                    }
+                }
+                else
+                {
+                    float sy = Math.Abs(target.localScale.y);
+                    if (sy > 0.001f)
+                    {
+                        return sy;
+                    }
+                }
+            }
+            return 0f;
+        }
+
+        public static void RestoreIfAnchored(GameObject skinRoot, string placementName)
+        {
+            if (skinRoot == null || string.IsNullOrEmpty(placementName))
+            {
+                return;
+            }
+            Transform placementNode = skinRoot.transform.Find(placementName);
+            if (placementNode == null)
+            {
+                return;
+            }
+            ScenePlacementAnchor[] anchors = placementNode.GetComponentsInChildren<ScenePlacementAnchor>(true);
+            if (anchors == null)
+            {
+                return;
+            }
+            foreach (ScenePlacementAnchor anchor in anchors)
+            {
+                if (anchor == null)
+                {
+                    continue;
+                }
+                anchor.IsLocalPlayer = false;
+                anchor.RestoreOriginal();
+            }
+        }
+
+        public static void ApplyToScreenRoot(GameObject skinRoot, string placementName, bool isLocalPlayer)
+        {
+            if (skinRoot == null || string.IsNullOrEmpty(placementName))
+            {
+                return;
+            }
+            Type skelType = SpineAnimationHelper.SkeletonAnimationType;
+            if (skelType == null)
+            {
+                return;
+            }
+
+            Transform placementNode = skinRoot.transform.Find(placementName);
+            if (placementNode == null)
+            {
+                return;
+            }
+
+            if (!isLocalPlayer)
+            {
+                RestoreIfAnchored(skinRoot, placementName);
+                return;
+            }
+
+            Component[] skeletons = placementNode.GetComponentsInChildren(skelType, true);
+            if (skeletons == null || skeletons.Length == 0)
+            {
+                return;
+            }
+
+            float mainMenuScaleY = GetMainMenuOrigScaleY(skinRoot, skelType);
+            foreach (Component skeleton in skeletons)
+            {
+                if (skeleton == null)
+                {
+                    continue;
+                }
+                UnityEngine.Object dataAsset = SpineAnimationHelper.GetSkeletonDataAsset(skeleton);
+                if (dataAsset == null)
+                {
+                    continue;
+                }
+                if (dataAsset.name != null &&
+                    dataAsset.name.StartsWith("OrigRuntime_", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                string prefix = TriggerConfig.NormalizePrefix(dataAsset.name);
+                if (string.IsNullOrEmpty(prefix) || !TriggerConfig.IsManagedPrefix(prefix))
+                {
+                    continue;
+                }
+
+                Transform target = ResolveSceneSkeletonTransform(placementNode, skeleton);
+                if (target == null)
+                {
+                    continue;
+                }
+
+                ScenePlacementAnchor anchor = target.GetComponent<ScenePlacementAnchor>();
+                if (anchor == null)
+                {
+                    anchor = target.gameObject.AddComponent<ScenePlacementAnchor>();
+                }
+                anchor.EnsureCaptured();
+                anchor.SkinRoot = skinRoot;
+                anchor.PlacementName = placementName;
+                anchor.Prefix = prefix;
+                anchor.IsLocalPlayer = true;
+
+                ApplyRuleToAnchor(anchor, mainMenuScaleY);
+            }
+        }
+
+        private static void ApplyRuleToAnchor(ScenePlacementAnchor anchor, float mainMenuScaleY)
+        {
+            if (anchor == null || !anchor.Captured)
+            {
+                return;
+            }
+            float baseMult = 1f;
+            if (TriggerConfig.AutoNormalizeScenes &&
+                !string.Equals(anchor.PlacementName, "MainMenu", StringComparison.OrdinalIgnoreCase) &&
+                mainMenuScaleY > 0.01f)
+            {
+                float sceneScaleY = Math.Abs(anchor.OrigLocalScale.y);
+                if (sceneScaleY > 0.01f)
+                {
+                    float ratio = mainMenuScaleY / sceneScaleY;
+                    if (ratio < 0.99f && ratio > 0.35f)
+                    {
+                        baseMult = ratio;
+                    }
+                }
+            }
+
+            ScenePlacementRule rule;
+            if (!TriggerConfig.TryGetSceneRule(anchor.Prefix, anchor.PlacementName, out rule))
+            {
+                rule = ScenePlacementRule.Identity;
+            }
+
+            float finalMult = baseMult * rule.ScaleMultiplier;
+            float dx = rule.OffsetX * WorldUnitsPerUiUnit;
+            float dy = rule.OffsetY * WorldUnitsPerUiUnit;
+
+            Vector3 newScale = new Vector3(
+                anchor.OrigLocalScale.x * finalMult,
+                anchor.OrigLocalScale.y * finalMult,
+                anchor.OrigLocalScale.z);
+            Vector3 newPos = new Vector3(
+                anchor.OrigLocalPosition.x + dx,
+                anchor.OrigLocalPosition.y + dy,
+                anchor.OrigLocalPosition.z);
+
+            anchor.transform.localScale = newScale;
+            anchor.transform.localPosition = newPos;
+
+            string logKey = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}|{1}|{2:F3}|{3:F2}|{4:F2}|{5:F3}",
+                anchor.Prefix,
+                anchor.PlacementName,
+                baseMult,
+                rule.OffsetX,
+                rule.OffsetY,
+                rule.ScaleMultiplier);
+            if (!string.Equals(anchor.LastLoggedKey, logKey, StringComparison.Ordinal))
+            {
+                anchor.LastLoggedKey = logKey;
+                if (Plugin.Log != null)
+                {
+                    Plugin.Log.LogInfo(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "ScenePlacement {0}.{1}: origPos=({2:F2},{3:F2}) origScale={4:F4} norm={5:F3} user=({6:F1},{7:F1},{8:F2}x) -> pos=({9:F2},{10:F2}) scale={11:F4}",
+                        anchor.Prefix,
+                        anchor.PlacementName,
+                        anchor.OrigLocalPosition.x,
+                        anchor.OrigLocalPosition.y,
+                        anchor.OrigLocalScale.y,
+                        baseMult,
+                        rule.OffsetX,
+                        rule.OffsetY,
+                        rule.ScaleMultiplier,
+                        newPos.x,
+                        newPos.y,
+                        newScale.y));
+                }
+            }
+        }
+
+        public static void ReapplyAllLive()
+        {
+            Type skelType = SpineAnimationHelper.SkeletonAnimationType;
+            for (int i = ScenePlacementAnchor.ActiveAnchors.Count - 1; i >= 0; i--)
+            {
+                ScenePlacementAnchor anchor = ScenePlacementAnchor.ActiveAnchors[i];
+                if (anchor == null)
+                {
+                    ScenePlacementAnchor.ActiveAnchors.RemoveAt(i);
+                    continue;
+                }
+                if (!anchor.IsLocalPlayer || !anchor.Captured)
+                {
+                    continue;
+                }
+                if (!TriggerConfig.IsManagedPrefix(anchor.Prefix))
+                {
+                    anchor.RestoreOriginal();
+                    continue;
+                }
+                float mainMenuScaleY = GetMainMenuOrigScaleY(anchor.SkinRoot, skelType);
+                ApplyRuleToAnchor(anchor, mainMenuScaleY);
+            }
+        }
+    }
+
     [HarmonyPatch]
     internal static class PvpScreenSpineTriggerPatch
     {
@@ -1238,38 +1779,55 @@ namespace BazaarSpineTrigger
             return root;
         }
 
-        private static bool IsPvpScreen(object display)
+        private static string GetPlacementName(object display)
         {
             object placement = _placementField.GetValue(display);
-            return placement != null &&
-                string.Equals(placement.ToString(), "PvpScreen", StringComparison.Ordinal);
+            return placement == null ? string.Empty : placement.ToString();
         }
 
         [HarmonyPriority(Priority.First)]
         private static void Prefix(object __instance)
         {
-            if (__instance == null || !TriggerConfig.PvpPlayerOnly)
+            if (__instance == null || !TriggerConfig.HasAnyFeatureEnabled())
             {
                 return;
             }
-            if (!IsPvpScreen(__instance))
+            string placementName = GetPlacementName(__instance);
+            if (string.IsNullOrEmpty(placementName))
             {
                 return;
             }
-
-            bool isHero;
-            if (!TryResolveOwnership(__instance, out isHero) || isHero)
-            {
-                return;
-            }
-
             GameObject root = ResolveSkinRoot(__instance);
             if (root == null)
             {
                 return;
             }
 
-            SpineAnimationHelper.RestoreOriginalOnOpponentPvpRoot(root);
+            if (string.Equals(placementName, "PvpScreen", StringComparison.Ordinal))
+            {
+                bool isHero;
+                if (!TryResolveOwnership(__instance, out isHero))
+                {
+                    return;
+                }
+                if (!isHero)
+                {
+                    ScenePlacementHelper.RestoreIfAnchored(root, "PvpScreen");
+                    if (TriggerConfig.PvpPlayerOnly)
+                    {
+                        SpineAnimationHelper.RestoreOriginalOnOpponentPvpRoot(root);
+                    }
+                }
+                else
+                {
+                    ScenePlacementHelper.ApplyToScreenRoot(root, "PvpScreen", true);
+                }
+                return;
+            }
+
+            // Non-PvpScreen SkinEdit placements (MainMenu, EndOfDayScreen, EndOfGameScreen, CollectionsScreen)
+            // are local-player-only surfaces.
+            ScenePlacementHelper.ApplyToScreenRoot(root, placementName, true);
         }
 
         [HarmonyPriority(Priority.Last)]
@@ -1279,24 +1837,33 @@ namespace BazaarSpineTrigger
             {
                 return;
             }
-            if (TriggerConfig.RuleCount == 0 || !IsPvpScreen(__instance))
+            string placementName = GetPlacementName(__instance);
+            if (string.IsNullOrEmpty(placementName))
             {
                 return;
             }
-
-            bool isHero;
-            if (!TryResolveOwnership(__instance, out isHero) || !isHero)
-            {
-                return;
-            }
-
             GameObject root = ResolveSkinRoot(__instance);
             if (root == null)
             {
                 return;
             }
 
-            SpineAnimationHelper.TriggerOnPvpRoot(root);
+            if (string.Equals(placementName, "PvpScreen", StringComparison.Ordinal))
+            {
+                bool isHero;
+                if (!TryResolveOwnership(__instance, out isHero) || !isHero)
+                {
+                    return;
+                }
+                ScenePlacementHelper.ApplyToScreenRoot(root, "PvpScreen", true);
+                if (TriggerConfig.RuleCount > 0)
+                {
+                    SpineAnimationHelper.TriggerOnPvpRoot(root);
+                }
+                return;
+            }
+
+            ScenePlacementHelper.ApplyToScreenRoot(root, placementName, true);
         }
 
         private static bool TryResolveOwnership(object display, out bool isHero)
@@ -1335,6 +1902,115 @@ namespace BazaarSpineTrigger
                 }
             }
             return false;
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class SkinEditLoadPlacementPatch
+    {
+        private const string SkinTypeName =
+            "TheBazaar.Assets.Scripts.ScriptableObjectsScripts.SkinAssetDataSO";
+
+        private static Type _skinType;
+
+        private static bool Prepare()
+        {
+            _skinType = AccessTools.TypeByName(SkinTypeName);
+            return TargetMethod() != null;
+        }
+
+        private static MethodBase TargetMethod()
+        {
+            return _skinType == null
+                ? null
+                : AccessTools.Method(_skinType, "LoadSkinEditSkinAsync");
+        }
+
+        private static void Postfix(object[] __args, object __result)
+        {
+            if (__result == null || !TriggerConfig.HasAnyFeatureEnabled())
+            {
+                return;
+            }
+            string placementName =
+                __args != null && __args.Length > 0 && __args[0] != null
+                    ? __args[0].ToString()
+                    : string.Empty;
+            if (string.IsNullOrEmpty(placementName) ||
+                string.Equals(placementName, "PvpScreen", StringComparison.Ordinal))
+            {
+                // PvpScreen waits for AnimateMaterialsIn so _isHero proves local ownership.
+                return;
+            }
+            Plugin.RunDelayed(WaitForSkinLoadAndApply(__result, placementName));
+        }
+
+        private static IEnumerator WaitForSkinLoadAndApply(object taskObj, string placementName)
+        {
+            PropertyInfo isCompletedProp = AccessTools.Property(taskObj.GetType(), "IsCompleted");
+            PropertyInfo isFaultedProp = AccessTools.Property(taskObj.GetType(), "IsFaulted");
+            PropertyInfo isCanceledProp = AccessTools.Property(taskObj.GetType(), "IsCanceled");
+            PropertyInfo resultProp = AccessTools.Property(taskObj.GetType(), "Result");
+            if (isCompletedProp == null || resultProp == null)
+            {
+                yield break;
+            }
+
+            for (int frame = 0; frame < 180; frame++)
+            {
+                bool completed = false;
+                try
+                {
+                    completed = Convert.ToBoolean(isCompletedProp.GetValue(taskObj, null));
+                }
+                catch
+                {
+                    yield break;
+                }
+                if (completed)
+                {
+                    break;
+                }
+                yield return null;
+            }
+
+            try
+            {
+                if (!Convert.ToBoolean(isCompletedProp.GetValue(taskObj, null)))
+                {
+                    yield break;
+                }
+                if (isFaultedProp != null && Convert.ToBoolean(isFaultedProp.GetValue(taskObj, null)))
+                {
+                    yield break;
+                }
+                if (isCanceledProp != null && Convert.ToBoolean(isCanceledProp.GetValue(taskObj, null)))
+                {
+                    yield break;
+                }
+                object res = resultProp.GetValue(taskObj, null);
+                GameObject root = res as GameObject;
+                if (root == null)
+                {
+                    Component comp = res as Component;
+                    if (comp != null)
+                    {
+                        root = comp.gameObject;
+                    }
+                }
+                if (root != null)
+                {
+                    ScenePlacementHelper.ApplyToScreenRoot(root, placementName, true);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (Plugin.Log != null)
+                {
+                    Plugin.Log.LogWarning(
+                        "Failed applying SkinEdit placement after load (" + placementName + "): " + ex.Message);
+                }
+            }
         }
     }
 }

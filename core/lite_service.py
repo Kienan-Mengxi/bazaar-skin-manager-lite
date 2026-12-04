@@ -19,12 +19,18 @@ _SPINE_PREVIEW_LOCK = threading.Lock()
 from adapter_registry import AdapterRecord, AdapterRegistry
 from app_logging import get_logger, translate_runtime_warning
 from bazaar_skin_manager import (
+    DEFAULT_SPINE_TRIGGER_DLL,
+    SCENE_PLACEMENT_KEYS,
+    SPINE_TRIGGER_CONFIG_FILENAME,
     GameInstall,
+    atomic_write_text,
     bepinex_status,
+    build_spine_trigger_config_text,
     detect_installs,
     existing_install_record,
     explicit_install,
     installation_diagnostics,
+    normalize_scene_placements,
     preferred_game_install,
     sha256_file,
     uninstall,
@@ -41,6 +47,7 @@ from paths import (
     adapters_dir,
     data_root,
     hero_catalog_path,
+    mods_root,
     settings_path,
     workspaces_root,
 )
@@ -303,6 +310,7 @@ class LiteSkinService:
                         "game_dir": loaded.get("game_dir") or None,
                         "enabled_packs": clean_enabled,
                         "pvp_player_only": bool(loaded.get("pvp_player_only", False)),
+                        "scene_auto_normalize": bool(loaded.get("scene_auto_normalize", True)),
                     }
                     return self._settings
             except (OSError, json.JSONDecodeError):
@@ -311,6 +319,7 @@ class LiteSkinService:
             "game_dir": None,
             "enabled_packs": {},
             "pvp_player_only": False,
+            "scene_auto_normalize": True,
         }
         return self._settings
 
@@ -329,6 +338,16 @@ class LiteSkinService:
     def set_pvp_player_only(self, enabled: bool) -> None:
         self._settings["pvp_player_only"] = bool(enabled)
         self.save_settings()
+        self.sync_live_trigger_config()
+
+    @property
+    def scene_auto_normalize(self) -> bool:
+        return bool(self._settings.get("scene_auto_normalize", True))
+
+    def set_scene_auto_normalize(self, enabled: bool) -> bool:
+        self._settings["scene_auto_normalize"] = bool(enabled)
+        self.save_settings()
+        return self.sync_live_trigger_config()
 
     @property
     def game_dir_override(self) -> Path | None:
@@ -618,6 +637,7 @@ class LiteSkinService:
         # Snapshot existing user customizations before overwriting the same pack_id
         prev_custom_spine: dict | None = None
         prev_hero_placements: dict[str, dict] | None = None
+        prev_scene_placements: dict[str, dict] | None = None
         prev_lite_transforms: dict | None = None
         prev_custom_voices: dict[str, list[str]] | None = None
         existing_ws = self._load_workspaces().get(pack_id)
@@ -625,6 +645,8 @@ class LiteSkinService:
             prev_anim = existing_ws.state.get("animation") or {}
             if "default_placement" in prev_anim and isinstance(prev_anim.get("placement"), dict):
                 prev_custom_spine = dict(prev_anim["placement"])
+            if "default_scene_placements" in prev_anim and isinstance(prev_anim.get("scene_placements"), dict):
+                prev_scene_placements = normalize_scene_placements(prev_anim.get("scene_placements"))
             if isinstance(prev_anim.get("hero_placements"), dict) and prev_anim["hero_placements"]:
                 prev_hero_placements = {
                     str(k): dict(v)
@@ -725,10 +747,13 @@ class LiteSkinService:
         # Re-apply preserved user customizations on re-import
         if existing_ws is not None and preserve_user_settings:
             changed = False
-            if prev_custom_spine or prev_hero_placements:
+            if prev_custom_spine or prev_hero_placements or prev_scene_placements is not None:
                 new_anim = dict(ws.state.get("animation") or {})
                 if new_anim.get("mode") == "spine" and new_anim.get("files"):
                     new_anim["default_placement"] = dict(new_anim.get("placement") or {})
+                    new_anim["default_scene_placements"] = normalize_scene_placements(
+                        new_anim.get("scene_placements")
+                    )
                     if prev_hero_placements:
                         merged_hp = dict(new_anim.get("hero_placements") or {})
                         merged_hp.update(prev_hero_placements)
@@ -745,6 +770,8 @@ class LiteSkinService:
                             if key in prev_custom_spine:
                                 merged[key] = prev_custom_spine[key]
                         new_anim["placement"] = merged
+                    if prev_scene_placements is not None:
+                        new_anim["scene_placements"] = dict(prev_scene_placements)
                     ws.state["animation"] = new_anim
                     changed = True
             if prev_lite_transforms:
@@ -821,37 +848,12 @@ class LiteSkinService:
                 )
 
         # Remove any existing assignment for this pack_id (a pack maps to at most one hero)
-        prev_adapter_for_pack: str | None = None
         for existing_adapter, existing_pid in list(enabled_map.items()):
             if existing_pid == pack_id:
-                prev_adapter_for_pack = existing_adapter
                 del enabled_map[existing_adapter]
 
         if adapter_id is not None:
             enabled_map[adapter_id] = pack_id
-
-        # Per-hero Spine placement memory: snapshot outgoing hero's placement and
-        # restore saved placement for the newly assigned hero (if previously tuned).
-        ws = workspaces.get(pack_id)
-        if ws is not None and adapter_id != prev_adapter_for_pack:
-            anim = dict(ws.state.get("animation") or {})
-            if anim.get("mode") == "spine" and anim.get("files"):
-                hero_placements = dict(anim.get("hero_placements") or {})
-                cur_pl = dict(anim.get("placement") or {})
-                ws_changed = False
-                if prev_adapter_for_pack and cur_pl and "default_placement" in anim:
-                    hero_placements[prev_adapter_for_pack] = dict(cur_pl)
-                    anim["hero_placements"] = hero_placements
-                    ws_changed = True
-                if adapter_id and isinstance(hero_placements.get(adapter_id), dict):
-                    restored = dict(cur_pl)
-                    restored.update(hero_placements[adapter_id])
-                    anim["placement"] = restored
-                    ws_changed = True
-                if ws_changed:
-                    ws.state["animation"] = anim
-                    ws.save()
-                    self._sync_workspace_manifest_placement(ws)
 
         self.save_settings()
         return replaced_name
@@ -889,6 +891,25 @@ class LiteSkinService:
                 "scale_multiplier": float(rec.get("scale_multiplier", 1.0)),
             }
 
+        def _expand_scenes(raw: dict | None) -> dict[str, dict[str, float]]:
+            norm = normalize_scene_placements(raw)
+            out: dict[str, dict[str, float]] = {}
+            for sk in SCENE_PLACEMENT_KEYS:
+                item = norm.get(sk)
+                out[sk] = (
+                    dict(item)
+                    if item is not None
+                    else {"offset_x": 0.0, "offset_y": 0.0, "scale_multiplier": 1.0}
+                )
+            return out
+
+        raw_scenes = anim.get("scene_placements")
+        raw_scenes_default = (
+            anim.get("default_scene_placements")
+            if "default_scene_placements" in anim
+            else raw_scenes
+        )
+
         transforms = ws.state.get("lite_transforms") or {}
         p_cfg = transforms.get("portrait_gameplay") or {}
         s_cfg = transforms.get("standing_overlay") or {}
@@ -901,6 +922,9 @@ class LiteSkinService:
             "has_spine": has_spine,
             "spine": _norm_spine(raw_placement),
             "spine_default": _norm_spine(raw_default),
+            "scene_placements": _expand_scenes(raw_scenes),
+            "scene_placements_default": _expand_scenes(raw_scenes_default),
+            "scene_auto_normalize": self.scene_auto_normalize,
             "has_portrait": portrait_path is not None,
             "portrait_path": portrait_path,
             "portrait": {
@@ -919,7 +943,7 @@ class LiteSkinService:
 
     @staticmethod
     def _sync_workspace_manifest_placement(ws: StudioWorkspace) -> None:
-        """Keep workspace/mod.json animation.placement in sync with studio.json."""
+        """Keep workspace/mod.json animation.placement & scene_placements in sync with studio.json."""
         manifest_path = ws.directory / "mod.json"
         if not manifest_path.is_file():
             return
@@ -931,6 +955,11 @@ class LiteSkinService:
         if anim.get("mode") == "spine" and isinstance(manifest.get("animation"), dict):
             if isinstance(anim.get("placement"), dict):
                 manifest["animation"]["placement"] = dict(anim["placement"])
+            norm_scenes = normalize_scene_placements(anim.get("scene_placements"))
+            if norm_scenes:
+                manifest["animation"]["scene_placements"] = norm_scenes
+            else:
+                manifest["animation"].pop("scene_placements", None)
             if isinstance(anim.get("hero_placements"), dict) and anim["hero_placements"]:
                 manifest["animation"]["hero_placements"] = {
                     str(k): dict(v)
@@ -942,11 +971,144 @@ class LiteSkinService:
                 encoding="utf-8",
             )
 
+    def sync_live_trigger_config(self) -> bool:
+        """Hot-sync bazaar-spine-triggers.cfg for currently deployed Spine skins.
+
+        Returns True when the live game config was updated AND the deployed
+        BazaarSpineTrigger.dll is up to date (hot-reloads within ~1s in-game).
+        """
+        record = existing_install_record()
+        if not isinstance(record, dict):
+            return False
+        game_info = record.get("game") or {}
+        raw_dir = str(game_info.get("game_dir") or "").strip()
+        if not raw_dir:
+            return False
+        game_dir = Path(raw_dir)
+        if not game_dir.is_dir():
+            return False
+
+        plugin_dest = (
+            game_dir
+            / "BepInEx"
+            / "plugins"
+            / "BazaarSkinManagerRuntime"
+            / DEFAULT_SPINE_TRIGGER_DLL.name
+        )
+        config_dest = (
+            game_dir / "BepInEx" / "config" / SPINE_TRIGGER_CONFIG_FILENAME
+        )
+
+        workspaces = self._load_workspaces()
+        ws_by_id = {pid.casefold(): ws for pid, ws in workspaces.items()}
+
+        rules: dict[str, str] = {}
+        scene_rules: dict[tuple[str, str], dict[str, float]] = {}
+        active_prefixes: set[str] = set()
+
+        # Map deployed adapter_id -> prefix from spine_replacements record
+        adapter_to_prefix: dict[str, str] = {}
+        for sr in record.get("spine_replacements") or []:
+            tgt = sr.get("target") or {}
+            aid = str(tgt.get("adapter_id") or "").strip()
+            pfx = str(tgt.get("prefix") or "").strip()
+            if not pfx:
+                for b in sr.get("bundles") or []:
+                    if b.get("prefix"):
+                        pfx = str(b["prefix"]).strip()
+                        break
+            if pfx:
+                active_prefixes.add(pfx)
+                if aid:
+                    adapter_to_prefix[aid.casefold()] = pfx
+                pvp = str(sr.get("pvp_animation") or "").strip()
+                if pvp and pvp != "idle":
+                    rules[pfx] = pvp
+                for sk, scfg in normalize_scene_placements(sr.get("scene_placements")).items():
+                    scene_rules[(pfx, sk)] = scfg
+
+        # Overlay latest workspace settings for every deployed pack
+        for p in record.get("packs") or []:
+            src = p.get("source_pack") or {}
+            pid = str(src.get("id") or p.get("id") or "").strip()
+            ws = ws_by_id.get(pid.casefold()) if pid else None
+            if ws is None:
+                continue
+            anim = ws.state.get("animation") or {}
+            if anim.get("mode") != "spine" or not anim.get("files"):
+                continue
+            tgt = p.get("target") or {}
+            adapter = self._registry.find(
+                str(tgt.get("hero") or ""),
+                str(tgt.get("skin") or ""),
+            )
+            pfx = ""
+            if adapter is not None:
+                pfx = adapter_to_prefix.get(adapter.adapter_id.casefold(), "")
+                if not pfx:
+                    tok = adapter.skin_name_contains
+                    pfx = tok if tok.startswith("Skin_") else "Skin_" + tok
+            if not pfx:
+                continue
+            active_prefixes.add(pfx)
+            placement = anim.get("placement") or {}
+            pvp = str(placement.get("pvp_animation") or "").strip()
+            if pvp and pvp != "idle":
+                rules[pfx] = pvp
+            else:
+                rules.pop(pfx, None)
+            # Clear stale scene rules for this prefix before applying latest workspace values
+            for k in [k for k in scene_rules if k[0].casefold() == pfx.casefold()]:
+                del scene_rules[k]
+            for sk, scfg in normalize_scene_placements(anim.get("scene_placements")).items():
+                scene_rules[(pfx, sk)] = scfg
+
+        if not active_prefixes:
+            return False
+
+        # Ensure trigger DLL is up to date when game is closed
+        plugin_current = False
+        if DEFAULT_SPINE_TRIGGER_DLL.is_file():
+            bundled_sha = sha256_file(DEFAULT_SPINE_TRIGGER_DLL)
+            if plugin_dest.is_file() and sha256_file(plugin_dest) == bundled_sha:
+                plugin_current = True
+            elif not is_game_running():
+                try:
+                    plugin_dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(DEFAULT_SPINE_TRIGGER_DLL, plugin_dest)
+                    plugin_current = True
+                except OSError as exc:
+                    get_logger().warning("Could not refresh BazaarSpineTrigger.dll live: %s", exc)
+
+        orig_dir = (mods_root() / "_orig_spine").resolve()
+        cfg_text = build_spine_trigger_config_text(
+            pvp_player_only=self.pvp_player_only,
+            scene_auto_normalize=self.scene_auto_normalize,
+            orig_dir=orig_dir,
+            active_prefixes=active_prefixes,
+            rules=rules,
+            scene_rules=scene_rules,
+        )
+        try:
+            config_dest.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_text(config_dest, cfg_text)
+        except OSError as exc:
+            get_logger().warning("Could not live-sync bazaar-spine-triggers.cfg: %s", exc)
+            return False
+        get_logger().info(
+            "Live-synced bazaar-spine-triggers.cfg (prefixes=%d, scene_rules=%d, plugin_current=%s)",
+            len(active_prefixes),
+            len(scene_rules),
+            plugin_current,
+        )
+        return plugin_current
+
     def save_skin_placement(
         self,
         pack_id: str,
         *,
         spine: dict | None = None,
+        scene_placements: dict | None = None,
         portrait: dict | None = None,
         standing: dict | None = None,
     ) -> dict:
@@ -955,34 +1117,64 @@ class LiteSkinService:
         if ws is None:
             raise ValueError(f"皮肤包不存在：{pack_id}")
 
-        if spine is not None:
+        base_changed = False
+        runtime_changed = False
+
+        if spine is not None or scene_placements is not None:
             anim = dict(ws.state.get("animation") or {})
             if anim.get("mode") == "spine" and anim.get("files"):
-                if "default_placement" not in anim:
-                    anim["default_placement"] = dict(anim.get("placement") or {})
-                scale = float(spine.get("scale_multiplier", 1.0))
-                if not (0.1 <= scale <= 4.0):
-                    raise ValueError("Spine 缩放比例必须在 0.1 到 4.0 之间。")
-                rx = max(-500.0, min(500.0, float(spine.get("root_x_offset", 0.0))))
-                ry = max(-500.0, min(500.0, float(spine.get("root_y_offset", 300.0))))
-                anim_name = str(spine.get("animation") or "idle").strip() or "idle"
-                pvp_anim_name = str(spine.get("pvp_animation") or "").strip()
-                existing_placement = dict(anim.get("placement") or {})
-                existing_placement.update(
-                    {
-                        "animation": anim_name,
-                        "pvp_animation": pvp_anim_name,
-                        "root_x_offset": round(rx, 1),
-                        "root_y_offset": round(ry, 1),
-                        "scale_multiplier": round(scale, 3),
-                    }
-                )
-                anim["placement"] = existing_placement
-                assigned = self._assigned_adapter_for_pack(pack_id)
-                if assigned is not None:
-                    hero_placements = dict(anim.get("hero_placements") or {})
-                    hero_placements[assigned.adapter_id] = dict(existing_placement)
-                    anim["hero_placements"] = hero_placements
+                if spine is not None:
+                    if "default_placement" not in anim:
+                        anim["default_placement"] = dict(anim.get("placement") or {})
+                    scale = float(spine.get("scale_multiplier", 1.0))
+                    if not (0.1 <= scale <= 4.0):
+                        raise ValueError("Spine 缩放比例必须在 0.1 到 4.0 之间。")
+                    rx = max(-500.0, min(500.0, float(spine.get("root_x_offset", 0.0))))
+                    ry = max(-500.0, min(500.0, float(spine.get("root_y_offset", 300.0))))
+                    anim_name = str(spine.get("animation") or "idle").strip() or "idle"
+                    pvp_anim_name = str(spine.get("pvp_animation") or "").strip()
+                    existing_placement = dict(anim.get("placement") or {})
+                    prev_base = (
+                        str(existing_placement.get("animation") or "idle").strip() or "idle",
+                        round(float(existing_placement.get("root_x_offset", 0.0)), 1),
+                        round(float(existing_placement.get("root_y_offset", 300.0)), 1),
+                        round(float(existing_placement.get("scale_multiplier", 1.0)), 3),
+                    )
+                    new_base = (anim_name, round(rx, 1), round(ry, 1), round(scale, 3))
+                    if prev_base != new_base:
+                        base_changed = True
+                    if str(existing_placement.get("pvp_animation") or "").strip() != pvp_anim_name:
+                        runtime_changed = True
+                    existing_placement.update(
+                        {
+                            "animation": anim_name,
+                            "pvp_animation": pvp_anim_name,
+                            "root_x_offset": round(rx, 1),
+                            "root_y_offset": round(ry, 1),
+                            "scale_multiplier": round(scale, 3),
+                        }
+                    )
+                    anim["placement"] = existing_placement
+                    assigned = self._assigned_adapter_for_pack(pack_id)
+                    if assigned is not None:
+                        hero_placements = dict(anim.get("hero_placements") or {})
+                        hero_placements[assigned.adapter_id] = dict(existing_placement)
+                        anim["hero_placements"] = hero_placements
+
+                if scene_placements is not None:
+                    if "default_scene_placements" not in anim:
+                        anim["default_scene_placements"] = normalize_scene_placements(
+                            anim.get("scene_placements")
+                        )
+                    prev_scenes = normalize_scene_placements(anim.get("scene_placements"))
+                    new_scenes = normalize_scene_placements(scene_placements)
+                    if prev_scenes != new_scenes:
+                        runtime_changed = True
+                    if new_scenes:
+                        anim["scene_placements"] = new_scenes
+                    else:
+                        anim.pop("scene_placements", None)
+
                 ws.state["animation"] = anim
 
         transforms = dict(ws.state.get("lite_transforms") or {})
@@ -990,25 +1182,44 @@ class LiteSkinService:
             p_scale = float(portrait.get("scale", 1.0))
             if not (0.2 <= p_scale <= 3.5):
                 raise ValueError("头像缩放比例必须在 0.2 到 3.5 之间。")
-            transforms["portrait_gameplay"] = {
+            new_portrait = {
                 "offset_x": round(max(-600.0, min(600.0, float(portrait.get("offset_x", 0.0)))), 1),
                 "offset_y": round(max(-600.0, min(600.0, float(portrait.get("offset_y", 0.0)))), 1),
                 "scale": round(p_scale, 3),
             }
+            if transforms.get("portrait_gameplay") != new_portrait:
+                base_changed = True
+            transforms["portrait_gameplay"] = new_portrait
         if standing is not None:
             s_scale = float(standing.get("scale", 1.0))
             if not (0.2 <= s_scale <= 3.5):
                 raise ValueError("立绘缩放比例必须在 0.2 到 3.5 之间。")
-            transforms["standing_overlay"] = {
+            new_standing = {
                 "offset_x": round(max(-600.0, min(600.0, float(standing.get("offset_x", 0.0)))), 1),
                 "offset_y": round(max(-600.0, min(600.0, float(standing.get("offset_y", 0.0)))), 1),
                 "scale": round(s_scale, 3),
             }
+            if transforms.get("standing_overlay") != new_standing:
+                base_changed = True
+            transforms["standing_overlay"] = new_standing
         ws.state["lite_transforms"] = transforms
-        ws.state["lite_settings_dirty"] = True
+
         ws.save()
         self._sync_workspace_manifest_placement(ws)
-        return self.get_skin_placement(pack_id)
+
+        deployed_map, _ = self._deployed_pack_map()
+        is_deployed = pack_id.casefold() in deployed_map
+        live_synced = self.sync_live_trigger_config() if (is_deployed and (runtime_changed or scene_placements is not None)) else False
+
+        requires_reinstall = bool(base_changed or (runtime_changed and not live_synced))
+        if requires_reinstall:
+            ws.state["lite_settings_dirty"] = True
+            ws.save()
+
+        result = self.get_skin_placement(pack_id)
+        result["live_synced"] = live_synced
+        result["requires_reinstall"] = requires_reinstall
+        return result
 
     def prepare_spine_preview(
         self,
@@ -1059,30 +1270,10 @@ class LiteSkinService:
             orig_hero = str((ws.state.get("target") or {}).get("hero") or "")
             assigned = self.find_default_adapter_for_hero(orig_hero) or self._registry.default()
 
-        spine_target = next(
-            (t for t in spine_targets() if t.adapter_id == assigned.adapter_id),
-            None,
-        )
-        game = self.resolve_game()
-        used_game_metrics = False
+        # Universal cross-hero normalized scale: preview matches patch_bundle() 1:1 on all 8 heroes.
+        metrics = fallback_preview_metrics(package)
+        used_game_metrics = True
         metrics_warning: str | None = None
-        if game is not None and spine_target is not None:
-            try:
-                metrics = calculate_preview_metrics(game, package, spine_target)
-                used_game_metrics = True
-            except Exception as exc:
-                get_logger().warning(
-                    "Spine preview metrics fallback for %s (%s): %s",
-                    pack_id,
-                    spine_target.adapter_id,
-                    exc,
-                )
-                metrics_warning = "未能读取目标英雄原版骨骼，当前预览使用近似比例"
-                metrics = fallback_preview_metrics(package)
-        else:
-            metrics = fallback_preview_metrics(package)
-            if game is None:
-                metrics_warning = "未识别游戏目录，当前预览使用近似比例"
 
         return {
             "package": package,
@@ -1402,6 +1593,7 @@ class LiteSkinService:
             assignments,
             game_dir=game.game_dir,
             pvp_player_only=self.pvp_player_only,
+            scene_auto_normalize=self.scene_auto_normalize,
         )
         # Clear pending-reinstall dirty markers for every installed workspace
         for ws, _target in assignments:

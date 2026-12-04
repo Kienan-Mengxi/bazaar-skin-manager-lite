@@ -1435,6 +1435,9 @@ class StudioWorkspace:
         pvp_anim = str(placement_record.get("pvp_animation") or "").strip()
         if pvp_anim:
             request["pvp_animation"] = pvp_anim
+        scene_placements = animation.get("scene_placements")
+        if isinstance(scene_placements, dict) and scene_placements:
+            request["scene_placements"] = deepcopy(scene_placements)
         return request
 
     def _declared_payload_paths(self, manifest: dict) -> list[Path]:
@@ -1563,6 +1566,7 @@ class StudioWorkspace:
         game_dir: Path | None = None,
         *,
         pvp_player_only: bool = False,
+        scene_auto_normalize: bool = True,
     ) -> dict:
         """Materialize reusable packs for target-specific verified adapters."""
         if not assignments:
@@ -1649,7 +1653,10 @@ class StudioWorkspace:
                     )
                 materialized.append(workspace)
             return StudioWorkspace.deploy_many(
-                materialized, game_dir, pvp_player_only=pvp_player_only
+                materialized,
+                game_dir,
+                pvp_player_only=pvp_player_only,
+                scene_auto_normalize=scene_auto_normalize,
             )
 
     @staticmethod
@@ -1658,6 +1665,7 @@ class StudioWorkspace:
         game_dir: Path | None = None,
         *,
         pvp_player_only: bool = False,
+        scene_auto_normalize: bool = True,
     ) -> dict:
         if not workspaces:
             raise ValueError("Select at least one workspace to deploy.")
@@ -1724,6 +1732,7 @@ class StudioWorkspace:
                 game,
                 spine_requests=spine_requests,
                 pvp_player_only=pvp_player_only,
+                scene_auto_normalize=scene_auto_normalize,
             )
 
     def undeploy(self) -> list[str]:
