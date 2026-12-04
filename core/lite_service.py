@@ -617,6 +617,7 @@ class LiteSkinService:
 
         # Snapshot existing user customizations before overwriting the same pack_id
         prev_custom_spine: dict | None = None
+        prev_hero_placements: dict[str, dict] | None = None
         prev_lite_transforms: dict | None = None
         prev_custom_voices: dict[str, list[str]] | None = None
         existing_ws = self._load_workspaces().get(pack_id)
@@ -624,6 +625,12 @@ class LiteSkinService:
             prev_anim = existing_ws.state.get("animation") or {}
             if "default_placement" in prev_anim and isinstance(prev_anim.get("placement"), dict):
                 prev_custom_spine = dict(prev_anim["placement"])
+            if isinstance(prev_anim.get("hero_placements"), dict) and prev_anim["hero_placements"]:
+                prev_hero_placements = {
+                    str(k): dict(v)
+                    for k, v in prev_anim["hero_placements"].items()
+                    if isinstance(v, dict)
+                }
             raw_tr = existing_ws.state.get("lite_transforms")
             if isinstance(raw_tr, dict) and raw_tr:
                 prev_lite_transforms = dict(raw_tr)
@@ -718,21 +725,26 @@ class LiteSkinService:
         # Re-apply preserved user customizations on re-import
         if existing_ws is not None and preserve_user_settings:
             changed = False
-            if prev_custom_spine:
+            if prev_custom_spine or prev_hero_placements:
                 new_anim = dict(ws.state.get("animation") or {})
                 if new_anim.get("mode") == "spine" and new_anim.get("files"):
                     new_anim["default_placement"] = dict(new_anim.get("placement") or {})
-                    merged = dict(new_anim.get("placement") or {})
-                    for key in (
-                        "animation",
-                        "pvp_animation",
-                        "root_x_offset",
-                        "root_y_offset",
-                        "scale_multiplier",
-                    ):
-                        if key in prev_custom_spine:
-                            merged[key] = prev_custom_spine[key]
-                    new_anim["placement"] = merged
+                    if prev_hero_placements:
+                        merged_hp = dict(new_anim.get("hero_placements") or {})
+                        merged_hp.update(prev_hero_placements)
+                        new_anim["hero_placements"] = merged_hp
+                    if prev_custom_spine:
+                        merged = dict(new_anim.get("placement") or {})
+                        for key in (
+                            "animation",
+                            "pvp_animation",
+                            "root_x_offset",
+                            "root_y_offset",
+                            "scale_multiplier",
+                        ):
+                            if key in prev_custom_spine:
+                                merged[key] = prev_custom_spine[key]
+                        new_anim["placement"] = merged
                     ws.state["animation"] = new_anim
                     changed = True
             if prev_lite_transforms:
@@ -740,6 +752,7 @@ class LiteSkinService:
                 changed = True
             if changed:
                 ws.save()
+                self._sync_workspace_manifest_placement(ws)
             if prev_custom_voices is not None:
                 available = {
                     v.file
@@ -808,12 +821,37 @@ class LiteSkinService:
                 )
 
         # Remove any existing assignment for this pack_id (a pack maps to at most one hero)
+        prev_adapter_for_pack: str | None = None
         for existing_adapter, existing_pid in list(enabled_map.items()):
             if existing_pid == pack_id:
+                prev_adapter_for_pack = existing_adapter
                 del enabled_map[existing_adapter]
 
         if adapter_id is not None:
             enabled_map[adapter_id] = pack_id
+
+        # Per-hero Spine placement memory: snapshot outgoing hero's placement and
+        # restore saved placement for the newly assigned hero (if previously tuned).
+        ws = workspaces.get(pack_id)
+        if ws is not None and adapter_id != prev_adapter_for_pack:
+            anim = dict(ws.state.get("animation") or {})
+            if anim.get("mode") == "spine" and anim.get("files"):
+                hero_placements = dict(anim.get("hero_placements") or {})
+                cur_pl = dict(anim.get("placement") or {})
+                ws_changed = False
+                if prev_adapter_for_pack and cur_pl and "default_placement" in anim:
+                    hero_placements[prev_adapter_for_pack] = dict(cur_pl)
+                    anim["hero_placements"] = hero_placements
+                    ws_changed = True
+                if adapter_id and isinstance(hero_placements.get(adapter_id), dict):
+                    restored = dict(cur_pl)
+                    restored.update(hero_placements[adapter_id])
+                    anim["placement"] = restored
+                    ws_changed = True
+                if ws_changed:
+                    ws.state["animation"] = anim
+                    ws.save()
+                    self._sync_workspace_manifest_placement(ws)
 
         self.save_settings()
         return replaced_name
@@ -879,6 +917,31 @@ class LiteSkinService:
             },
         }
 
+    @staticmethod
+    def _sync_workspace_manifest_placement(ws: StudioWorkspace) -> None:
+        """Keep workspace/mod.json animation.placement in sync with studio.json."""
+        manifest_path = ws.directory / "mod.json"
+        if not manifest_path.is_file():
+            return
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        anim = ws.state.get("animation") or {}
+        if anim.get("mode") == "spine" and isinstance(manifest.get("animation"), dict):
+            if isinstance(anim.get("placement"), dict):
+                manifest["animation"]["placement"] = dict(anim["placement"])
+            if isinstance(anim.get("hero_placements"), dict) and anim["hero_placements"]:
+                manifest["animation"]["hero_placements"] = {
+                    str(k): dict(v)
+                    for k, v in anim["hero_placements"].items()
+                    if isinstance(v, dict)
+                }
+            manifest_path.write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
     def save_skin_placement(
         self,
         pack_id: str,
@@ -915,6 +978,11 @@ class LiteSkinService:
                     }
                 )
                 anim["placement"] = existing_placement
+                assigned = self._assigned_adapter_for_pack(pack_id)
+                if assigned is not None:
+                    hero_placements = dict(anim.get("hero_placements") or {})
+                    hero_placements[assigned.adapter_id] = dict(existing_placement)
+                    anim["hero_placements"] = hero_placements
                 ws.state["animation"] = anim
 
         transforms = dict(ws.state.get("lite_transforms") or {})
@@ -939,6 +1007,7 @@ class LiteSkinService:
         ws.state["lite_transforms"] = transforms
         ws.state["lite_settings_dirty"] = True
         ws.save()
+        self._sync_workspace_manifest_placement(ws)
         return self.get_skin_placement(pack_id)
 
     def prepare_spine_preview(
@@ -985,6 +1054,7 @@ class LiteSkinService:
         pose = render_setup_pose(package) if render_static_pose else None
 
         assigned = self._assigned_adapter_for_pack(pack_id)
+        has_assigned_hero = assigned is not None
         if assigned is None:
             orig_hero = str((ws.state.get("target") or {}).get("hero") or "")
             assigned = self.find_default_adapter_for_hero(orig_hero) or self._registry.default()
@@ -995,14 +1065,24 @@ class LiteSkinService:
         )
         game = self.resolve_game()
         used_game_metrics = False
+        metrics_warning: str | None = None
         if game is not None and spine_target is not None:
             try:
                 metrics = calculate_preview_metrics(game, package, spine_target)
                 used_game_metrics = True
-            except Exception:
+            except Exception as exc:
+                get_logger().warning(
+                    "Spine preview metrics fallback for %s (%s): %s",
+                    pack_id,
+                    spine_target.adapter_id,
+                    exc,
+                )
+                metrics_warning = "未能读取目标英雄原版骨骼，当前预览使用近似比例"
                 metrics = fallback_preview_metrics(package)
         else:
             metrics = fallback_preview_metrics(package)
+            if game is None:
+                metrics_warning = "未识别游戏目录，当前预览使用近似比例"
 
         return {
             "package": package,
@@ -1013,8 +1093,75 @@ class LiteSkinService:
             "animations": list(package.animations),
             "default_animation": default_preview_animation(list(package.animations)),
             "target_hero_display": self.hero_display_name(assigned.hero),
+            "has_assigned_hero": has_assigned_hero,
             "used_game_metrics": used_game_metrics,
+            "metrics_warning": metrics_warning,
         }
+
+    def export_pack_zip(self, pack_id: str, destination: Path) -> Path:
+        """Export a self-contained ZIP baking current Spine placement, voices, and full voice bank."""
+        ws = self._load_workspaces().get(pack_id)
+        if ws is None:
+            raise ValueError(f"皮肤包不存在：{pack_id}")
+
+        ws.build_pack()
+        self._sync_workspace_manifest_placement(ws)
+
+        index_path = ws.directory / "asset-index.json"
+        asset_index = json.loads(index_path.read_text(encoding="utf-8"))
+        files_map = asset_index.setdefault("files", {})
+        all_relatives = set(files_map.keys()) | {"mod.json", "asset-index.json"}
+
+        # Preserve full audio voice bank (voice-catalog.json, silence.wav, all cn_*.wav)
+        audio_dir = ws.directory / "audio"
+        if audio_dir.is_dir():
+            for p in sorted(audio_dir.iterdir()):
+                if p.is_file():
+                    rel = f"audio/{p.name}"
+                    files_map[rel] = {
+                        "sha256": sha256_file(p),
+                        "bytes": p.stat().st_size,
+                    }
+                    all_relatives.add(rel)
+
+        # Refresh hashes of all indexed payload files
+        for rel in list(files_map.keys()):
+            fp = ws.directory / rel
+            if fp.is_file():
+                files_map[rel] = {
+                    "sha256": sha256_file(fp),
+                    "bytes": fp.stat().st_size,
+                }
+
+        index_path.write_text(
+            json.dumps(asset_index, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        errors = validate_pack(ws.directory)
+        if errors:
+            raise ValueError("导出前皮肤包校验失败：" + "; ".join(errors))
+
+        dest = Path(destination).resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        staged = dest.with_name(dest.name + ".staging")
+        if staged.exists():
+            staged.unlink()
+        try:
+            with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+                for rel in sorted(all_relatives):
+                    src = ws.directory / rel
+                    if not src.is_file():
+                        continue
+                    info = zipfile.ZipInfo(rel, date_time=(1980, 1, 1, 0, 0, 0))
+                    info.create_system = 3
+                    info.external_attr = 0o100644 << 16
+                    zf.writestr(info, src.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
+            os.replace(staged, dest)
+        finally:
+            if staged.exists():
+                staged.unlink()
+        get_logger().info("Exported skin pack %s -> %s", pack_id, dest)
+        return dest
 
     # ---- Voice Library & Slot Assignments --------------------------------
 

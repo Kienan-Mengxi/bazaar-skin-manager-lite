@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""Lightweight 60fps UI animation utilities: color transitions, hover frame steps, and smooth inertia scroll."""
+
+from __future__ import annotations
+
+import time
+import tkinter as tk
+from typing import Callable
+
+from ui.card_render import lerp_hex
+
+FRAME_MS = 16  # ~60fps
+
+
+def ease_out_cubic(t: float) -> float:
+    t = max(0.0, min(1.0, float(t)))
+    inv = 1.0 - t
+    return 1.0 - inv * inv * inv
+
+
+def ease_out_quad(t: float) -> float:
+    t = max(0.0, min(1.0, float(t)))
+    return 1.0 - (1.0 - t) * (1.0 - t)
+
+
+class ColorTransitionManager:
+    """Smoothly animates CTk widget hex color properties at ~60fps without timer leaks."""
+
+    def __init__(self, root: tk.Misc) -> None:
+        self._root = root
+        self._active: dict[tuple[int, str], dict] = {}
+        self._tick_job: str | None = None
+
+    def animate(
+        self,
+        widget,
+        attr: str,
+        start_hex: str,
+        end_hex: str,
+        *,
+        duration_ms: int = 140,
+        on_done: Callable[[], None] | None = None,
+    ) -> None:
+        key = (id(widget), attr)
+        if start_hex.lower() == end_hex.lower() or duration_ms <= 0:
+            self._active.pop(key, None)
+            self._apply(widget, attr, end_hex)
+            if on_done is not None:
+                on_done()
+            return
+        now = time.perf_counter()
+        self._active[key] = {
+            "widget": widget,
+            "attr": attr,
+            "start": start_hex,
+            "end": end_hex,
+            "t0": now,
+            "dur": duration_ms / 1000.0,
+            "on_done": on_done,
+        }
+        self._ensure_ticking()
+
+    def pulse(
+        self,
+        widget,
+        attr: str,
+        peak_hex: str,
+        rest_hex: str,
+        *,
+        duration_ms: int = 320,
+    ) -> None:
+        """Flash a widget attribute at peak_hex then ease smoothly to rest_hex."""
+        self._apply(widget, attr, peak_hex)
+        self.animate(widget, attr, peak_hex, rest_hex, duration_ms=duration_ms)
+
+    def cancel_widget(self, widget) -> None:
+        wid = id(widget)
+        for key in [k for k in self._active if k[0] == wid]:
+            self._active.pop(key, None)
+
+    def stop_all(self) -> None:
+        self._active.clear()
+        if self._tick_job is not None:
+            try:
+                self._root.after_cancel(self._tick_job)
+            except Exception:
+                pass
+            self._tick_job = None
+
+    def _apply(self, widget, attr: str, value: str) -> None:
+        try:
+            if widget.winfo_exists():
+                widget.configure(**{attr: value})
+        except Exception:
+            pass
+
+    def _ensure_ticking(self) -> None:
+        if self._tick_job is None:
+            self._tick_job = self._root.after(FRAME_MS, self._tick)
+
+    def _tick(self) -> None:
+        self._tick_job = None
+        try:
+            if not self._root.winfo_exists():
+                self._active.clear()
+                return
+        except Exception:
+            self._active.clear()
+            return
+
+        now = time.perf_counter()
+        finished: list[tuple[tuple[int, str], Callable[[], None] | None]] = []
+
+        for key, item in list(self._active.items()):
+            widget = item["widget"]
+            try:
+                if not widget.winfo_exists():
+                    self._active.pop(key, None)
+                    continue
+            except Exception:
+                self._active.pop(key, None)
+                continue
+
+            raw_t = (now - item["t0"]) / max(item["dur"], 0.001)
+            if raw_t >= 1.0:
+                self._apply(widget, item["attr"], item["end"])
+                finished.append((key, item.get("on_done")))
+            else:
+                eased = ease_out_cubic(raw_t)
+                col = lerp_hex(item["start"], item["end"], eased)
+                self._apply(widget, item["attr"], col)
+
+        for key, cb in finished:
+            self._active.pop(key, None)
+            if cb is not None:
+                try:
+                    cb()
+                except Exception:
+                    pass
+
+        if self._active:
+            self._tick_job = self._root.after(FRAME_MS, self._tick)
+
+
+class HoverFrameAnimator:
+    """Drives 60fps stepped frame animations for pre-rendered hover-lift PhotoImage frames."""
+
+    def __init__(self, root: tk.Misc) -> None:
+        self._root = root
+        self._states: dict[int, dict] = {}
+        self._tick_job: str | None = None
+
+    def set_target(
+        self,
+        label: tk.Label,
+        frames: list,
+        target_index: int,
+    ) -> None:
+        if not frames:
+            return
+        lid = id(label)
+        clamped = max(0, min(len(frames) - 1, target_index))
+        st = self._states.get(lid)
+        cur_idx = st["idx"] if st is not None else 0
+        cur_idx = max(0, min(len(frames) - 1, cur_idx))
+        if cur_idx == clamped:
+            self._states.pop(lid, None)
+            try:
+                if label.winfo_exists():
+                    label.configure(image=frames[clamped])
+                    label._current_photo = frames[clamped]  # type: ignore[attr-defined]
+            except Exception:
+                pass
+            return
+        self._states[lid] = {
+            "label": label,
+            "frames": frames,
+            "idx": cur_idx,
+            "target": clamped,
+        }
+        self._ensure_ticking()
+
+    def pulse(self, label: tk.Label, frames: list) -> None:
+        """Start at peak highlight frame and smoothly settle down to rest frame 0."""
+        if not frames:
+            return
+        peak = len(frames) - 1
+        try:
+            if label.winfo_exists():
+                label.configure(image=frames[peak])
+                label._current_photo = frames[peak]  # type: ignore[attr-defined]
+        except Exception:
+            return
+        self._states[id(label)] = {
+            "label": label,
+            "frames": frames,
+            "idx": peak,
+            "target": 0,
+        }
+        self._ensure_ticking()
+
+    def forget(self, label: tk.Label) -> None:
+        self._states.pop(id(label), None)
+
+    def stop_all(self) -> None:
+        self._states.clear()
+        if self._tick_job is not None:
+            try:
+                self._root.after_cancel(self._tick_job)
+            except Exception:
+                pass
+            self._tick_job = None
+
+    def _ensure_ticking(self) -> None:
+        if self._tick_job is None:
+            self._tick_job = self._root.after(FRAME_MS, self._tick)
+
+    def _tick(self) -> None:
+        self._tick_job = None
+        try:
+            if not self._root.winfo_exists():
+                self._states.clear()
+                return
+        except Exception:
+            self._states.clear()
+            return
+
+        for lid, st in list(self._states.items()):
+            lbl = st["label"]
+            frames = st["frames"]
+            try:
+                if not lbl.winfo_exists():
+                    self._states.pop(lid, None)
+                    continue
+            except Exception:
+                self._states.pop(lid, None)
+                continue
+
+            idx = st["idx"]
+            target = st["target"]
+            if idx < target:
+                idx += 1
+            elif idx > target:
+                idx -= 1
+            st["idx"] = idx
+            try:
+                lbl.configure(image=frames[idx])
+                lbl._current_photo = frames[idx]  # type: ignore[attr-defined]
+            except Exception:
+                self._states.pop(lid, None)
+                continue
+            if idx == target:
+                self._states.pop(lid, None)
+
+        if self._states:
+            self._tick_job = self._root.after(FRAME_MS, self._tick)
+
+
+class SmoothScrollController:
+    """60fps damped inertia mouse-wheel scrolling for CTkScrollableFrame viewports."""
+
+    def __init__(self, root: tk.Misc) -> None:
+        self._root = root
+        self._canvases: list[tk.Canvas] = []
+        self._velocity: dict[int, float] = {}
+        self._target_canvas: dict[int, tk.Canvas] = {}
+        self._tick_job: str | None = None
+        self._bound = False
+
+    def register(self, scrollable_frame) -> None:
+        canvas = getattr(scrollable_frame, "_parent_canvas", None)
+        if canvas is None:
+            return
+        if canvas not in self._canvases:
+            self._canvases.append(canvas)
+        if not self._bound:
+            self._root.bind_all("<MouseWheel>", self._on_mouse_wheel, add="+")
+            self._bound = True
+
+    def stop_all(self) -> None:
+        self._velocity.clear()
+        self._target_canvas.clear()
+        if self._tick_job is not None:
+            try:
+                self._root.after_cancel(self._tick_job)
+            except Exception:
+                pass
+            self._tick_job = None
+
+    def _canvas_under_pointer(self, x_root: int, y_root: int) -> tk.Canvas | None:
+        for canvas in self._canvases:
+            try:
+                if not canvas.winfo_exists() or not canvas.winfo_ismapped():
+                    continue
+                rx = canvas.winfo_rootx()
+                ry = canvas.winfo_rooty()
+                rw = canvas.winfo_width()
+                rh = canvas.winfo_height()
+                if rx <= x_root <= rx + rw and ry <= y_root <= ry + rh:
+                    return canvas
+            except Exception:
+                continue
+        return None
+
+    def _on_mouse_wheel(self, event):
+        canvas = self._canvas_under_pointer(int(event.x_root), int(event.y_root))
+        if canvas is None:
+            return None
+        try:
+            top, bottom = canvas.yview()
+            if bottom - top >= 0.999:
+                return "break"
+        except Exception:
+            return None
+
+        # Standard Windows wheel delta is +/-120 per notch
+        notches = -(event.delta / 120.0) if event.delta else 0.0
+        if abs(notches) < 0.01:
+            return "break"
+
+        cid = id(canvas)
+        # Convert pixel impulse to fractional scroll velocity
+        bbox = canvas.bbox("all")
+        total_h = max(1.0, float((bbox[3] - bbox[1]) if bbox else 800.0))
+        impulse = (notches * 36.0) / total_h
+        prev_v = self._velocity.get(cid, 0.0)
+        # Reset immediately when reversing scroll direction for snappy feel
+        if prev_v * impulse < 0:
+            prev_v = 0.0
+        self._velocity[cid] = max(-0.22, min(0.22, prev_v + impulse))
+        self._target_canvas[cid] = canvas
+        if self._tick_job is None:
+            self._tick_job = self._root.after(FRAME_MS, self._tick)
+        return "break"
+
+    def _tick(self) -> None:
+        self._tick_job = None
+        try:
+            if not self._root.winfo_exists():
+                self._velocity.clear()
+                return
+        except Exception:
+            self._velocity.clear()
+            return
+
+        for cid, vel in list(self._velocity.items()):
+            canvas = self._target_canvas.get(cid)
+            if canvas is None:
+                self._velocity.pop(cid, None)
+                continue
+            try:
+                if not canvas.winfo_exists():
+                    self._velocity.pop(cid, None)
+                    self._target_canvas.pop(cid, None)
+                    continue
+                top, bottom = canvas.yview()
+                span = bottom - top
+                if span >= 0.999:
+                    self._velocity.pop(cid, None)
+                    continue
+                max_top = max(0.0, 1.0 - span)
+                new_top = max(0.0, min(max_top, top + vel))
+                canvas.yview_moveto(new_top)
+                # Hit boundary -> damp immediately
+                if new_top <= 0.0001 or new_top >= max_top - 0.0001:
+                    self._velocity.pop(cid, None)
+                    continue
+                next_vel = vel * 0.78
+                if abs(next_vel) < 0.00045:
+                    self._velocity.pop(cid, None)
+                else:
+                    self._velocity[cid] = next_vel
+            except Exception:
+                self._velocity.pop(cid, None)
+                self._target_canvas.pop(cid, None)
+
+        if self._velocity:
+            self._tick_job = self._root.after(FRAME_MS, self._tick)

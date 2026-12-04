@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import json
 import math
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw
 
 from bazaar_skin_manager import GameInstall, existing_install_record
+from paths import mods_root
 from spine_manager_core import (
     SpinePackage,
     SpineTarget,
@@ -70,6 +72,33 @@ def fallback_preview_metrics(
     )
 
 
+def _raw_skel_bounds(script: bytes) -> tuple[float, float, float, float]:
+    """Parse (x, y, width, height) from a raw Spine 4.x binary .skel payload."""
+    if len(script) < 25:
+        raise RuntimeError("Original Spine binary .skel payload is truncated.")
+    version_length = script[8]
+    if version_length & 0x80:
+        raise RuntimeError("Unsupported original Spine binary header.")
+    bounds_offset = 9 + version_length - 1
+    if bounds_offset + 16 > len(script):
+        raise RuntimeError("Original Spine binary .skel bounds out of range.")
+    return struct.unpack_from(">ffff", script, bounds_offset)
+
+
+def _load_exported_orig_spine_metrics(prefix: str) -> tuple[float, float] | None:
+    """Read (original_height, original_atlas_scale) from mods/_orig_spine/<prefix>/ if present."""
+    orig_dir = mods_root() / "_orig_spine" / prefix
+    skel_path = orig_dir / "orig.skel"
+    atlas_path = orig_dir / "orig.atlas"
+    if not (skel_path.is_file() and atlas_path.is_file()):
+        return None
+    _x, _y, _width, original_height = _raw_skel_bounds(skel_path.read_bytes())
+    original_atlas_scale = atlas_scale(atlas_path.read_text(encoding="utf-8-sig"))
+    if original_height <= 0:
+        return None
+    return float(original_height), float(original_atlas_scale)
+
+
 def calculate_preview_metrics(
     game: GameInstall,
     package: SpinePackage,
@@ -77,7 +106,7 @@ def calculate_preview_metrics(
     scale_multiplier: float = 1.0,
 ) -> PreviewMetrics:
     bundle = (game.game_dir / target.bundle_relative).resolve()
-    source_bundle = bundle
+    source_bundle: Path | None = None
     unified = existing_install_record()
     if unified:
         for patch_entry in unified.get("native_patches") or []:
@@ -87,7 +116,7 @@ def calculate_preview_metrics(
                 if candidate.is_file():
                     source_bundle = candidate
                     break
-    if source_bundle == bundle:
+    if source_bundle is None:
         existing = installation_manifest()
         if existing:
             recorded_game = Path(existing.get("game_dir") or "")
@@ -96,11 +125,40 @@ def calculate_preview_metrics(
                 candidate = Path(existing.get("bundle_backup") or "")
                 if candidate.is_file():
                     source_bundle = candidate
-    UnityPy = _unitypy(target.unity_version)
-    environment = UnityPy.load(source_bundle.read_bytes())
-    _x, _y, _width, original_height = _binary_bounds(environment, target.prefix)
-    _atlas_item, original_atlas = _named(environment, "TextAsset", target.prefix + ".atlas")
-    original_atlas_scale = atlas_scale(original_atlas.m_Script)
+
+    original_height: float | None = None
+    original_atlas_scale: float | None = None
+
+    # Tier 1: verified original backup bundle (if hero is currently patched)
+    # Tier 2: untouched live game bundle (freshest source after game updates)
+    # Tier 3: exported original Spine files in mods/_orig_spine/<prefix>/
+    candidate_bundles: list[Path] = []
+    if source_bundle is not None:
+        candidate_bundles.append(source_bundle)
+    if bundle.is_file() and bundle not in candidate_bundles:
+        candidate_bundles.append(bundle)
+
+    last_error: Exception | None = None
+    for cand in candidate_bundles:
+        try:
+            UnityPy = _unitypy(target.unity_version)
+            environment = UnityPy.load(cand.read_bytes())
+            _x, _y, _width, original_height = _binary_bounds(environment, target.prefix)
+            _atlas_item, original_atlas = _named(environment, "TextAsset", target.prefix + ".atlas")
+            original_atlas_scale = atlas_scale(original_atlas.m_Script)
+            break
+        except Exception as err:
+            last_error = err
+
+    if original_height is None or original_atlas_scale is None:
+        exported = _load_exported_orig_spine_metrics(target.prefix)
+        if exported is not None:
+            original_height, original_atlas_scale = exported
+        elif last_error is not None:
+            raise last_error
+        else:
+            raise FileNotFoundError(f"Original Spine bundle not found: {bundle}")
+
     replacement = json.loads(package.json_path.read_text(encoding="utf-8-sig"))
     replacement_height = float(replacement["skeleton"]["height"])
     skeleton_data_scale = (

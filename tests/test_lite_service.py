@@ -1154,19 +1154,28 @@ class LiteSkinServiceTests(unittest.TestCase):
     def test_ui_smoke_custom_target_dropdown(self) -> None:
         from unittest.mock import patch
         import app as lite_app
+        from ui.card_render import short_hero_label, skin_card_title
         from ui.theme import truncate_display_text
 
         self.assertEqual(truncate_display_text("短名称", 10), "短名称")
         self.assertTrue(truncate_display_text("A" * 40, 20).endswith("…"))
+        self.assertEqual(
+            skin_card_title("Angelina the Mellow Wish - Elite 2（予愿安洁莉娜 - 精二动态）"),
+            "予愿安洁莉娜 - 精二动态",
+        )
+        self.assertEqual(skin_card_title("Custom Skin"), "Custom Skin")
+        self.assertEqual(short_hero_label("Vanessa-瓦内莎（海盗）"), "Vanessa · 瓦内莎")
+        self.assertEqual(short_hero_label("The Dragons（Rin&Jin）-双龙"), "双龙 · The Dragons")
 
         window = lite_app.BazaarSkinLiteApp()
         try:
             window.withdraw()
             window.update_idletasks()
-            self.assertFalse(hasattr(window, "import_target_menu"))
-            self.assertEqual(window.list_rule_hint.cget("text"), "一名角色只能安装一个皮肤")
+            self.assertEqual(len(window._hero_card_ui), 8)
             self.assertTrue(hasattr(window, "pvp_player_only_switch"))
             self.assertTrue(hasattr(window, "update_banner"))
+            self.assertTrue(hasattr(window, "hero_panel"))
+            self.assertTrue(hasattr(window, "skin_panel"))
 
             # Verify close is blocked when busy=True
             window.busy = True
@@ -1179,43 +1188,77 @@ class LiteSkinServiceTests(unittest.TestCase):
             window.pvp_player_only_var.set(True)
             window._on_pvp_player_only_toggled()
             self.assertTrue(window.service.pvp_player_only)
-            self.assertIn("一键安装已选", window.status_label.cget("text"))
+            self.assertIn("一键安装", window.status_label.cget("text"))
             window.pvp_player_only_var.set(False)
             window._on_pvp_player_only_toggled()
             self.assertFalse(window.service.pvp_player_only)
-            archive = _find_sample_spine_zip("ines")
-            if archive is not None:
-                # Default import leaves pack unassigned until user picks a hero in list
-                info, _ = window.service.import_zip(archive)
-                self.assertIsNone(info.assigned_adapter_id)
+
+            archive1 = _find_sample_spine_zip("ines")
+            archive2 = _find_sample_spine_zip("mlynar")
+            if archive1 is not None:
+                # Default import leaves pack unassigned in the right skin pool
+                info1, _ = window.service.import_zip(archive1)
+                self.assertIsNone(info1.assigned_adapter_id)
+                info2 = None
+                if archive2 is not None and archive2 != archive1:
+                    info2, _ = window.service.import_zip(archive2)
                 window.refresh_all()
                 window.update_idletasks()
-                self.assertEqual(len(window.packs), 1)
-                self.assertIsNone(window.packs[0].assigned_hero)
-                # Assign via per-card dropdown callback to Mak -> updates in-place (zero rebuild/flicker)
-                prev_card = window._pack_row_ui[window.packs[0].pack_id]["card"]
-                mak_label = window._adapter_to_label["mak-default"]
-                window._assign_pack_target(window.packs[0], mak_label)
-                window.update_idletasks()
-                self.assertIs(window._pack_row_ui[window.packs[0].pack_id]["card"], prev_card)
-                self.assertEqual(window.packs[0].assigned_hero, "Mak")
-                self.assertIn(window.packs[0].pack_id, window.selected_pack_ids)
+                self.assertIn(info1.pack_id, window._skin_tile_widgets)
+                self.assertIsNone(window._hero_card_ui["mak-default"]["pack_id"])
 
-                # Test multi-select checkbox & select-all toggle
-                window._on_pack_checked(window.packs[0].pack_id, False)
-                self.assertNotIn(window.packs[0].pack_id, window.selected_pack_ids)
-                window.select_all_var.set(True)
-                window._on_toggle_select_all()
-                self.assertIn(window.packs[0].pack_id, window.selected_pack_ids)
+                # Drag/drop skin 1 onto Mak hero slot -> moves from right pool to left slot
+                window._assign_pack_to_hero(info1.pack_id, "mak-default")
+                window.update_idletasks()
+                self.assertNotIn(info1.pack_id, window._skin_tile_widgets)
+                self.assertEqual(window._hero_card_ui["mak-default"]["pack_id"], info1.pack_id)
+                self.assertEqual(window.hero_summary_label.cget("text"), "1 / 8")
+                self.assertIn("1", window.btn_deploy.cget("text"))
+
+                # Verify context menu entries (equipped pack includes unassign, settings, export, delete)
+                p1_cur = window._pack_by_id(info1.pack_id)
+                self.assertIsNotNone(p1_cur)
+                menu = window._build_skin_context_menu(p1_cur)
+                labels = [
+                    str(menu.entrycget(i, "label")).strip()
+                    for i in range(menu.index("end") + 1)
+                    if menu.type(i) == "command"
+                ]
+                menu.destroy()
+                self.assertTrue(any("设置" in lb for lb in labels))
+                self.assertTrue(any("导出" in lb for lb in labels))
+                self.assertTrue(any("取消角色绑定" in lb for lb in labels))
+                self.assertTrue(any("删除" in lb for lb in labels))
+
+                # Dropping skin 2 onto occupied Mak slot auto-replaces skin 1 and returns skin 1 to right pool
+                if info2 is not None:
+                    window._assign_pack_to_hero(info2.pack_id, "mak-default")
+                    window.update_idletasks()
+                    self.assertEqual(window._hero_card_ui["mak-default"]["pack_id"], info2.pack_id)
+                    self.assertIn(info1.pack_id, window._skin_tile_widgets)
+                    self.assertNotIn(info2.pack_id, window._skin_tile_widgets)
+
+                    # Drag skin 2 back to right pool -> unassigns and restores to right grid
+                    window._unassign_pack(info2.pack_id)
+                    window.update_idletasks()
+                    self.assertIsNone(window._hero_card_ui["mak-default"]["pack_id"])
+                    self.assertIn(info2.pack_id, window._skin_tile_widgets)
+                    self.assertEqual(window.hero_summary_label.cget("text"), "0 / 8")
+
+                    # Re-assign skin 1 to Mak for SkinSettingsDialog smoke test below
+                    window._assign_pack_to_hero(info1.pack_id, "mak-default")
+                    window.update_idletasks()
 
                 # Smoke test unified SkinSettingsDialog (立绘调整 + 语音调整 + 微调 + 数值输入 + 防误关)
                 saved_flag = []
-                placement = window.service.get_skin_placement(window.packs[0].pack_id)
-                vdata = window.service.get_skin_voices(window.packs[0].pack_id)
+                p1_now = window._pack_by_id(info1.pack_id)
+                self.assertIsNotNone(p1_now)
+                placement = window.service.get_skin_placement(p1_now.pack_id)
+                vdata = window.service.get_skin_voices(p1_now.pack_id)
                 dlg = lite_app.SkinSettingsDialog(
                     window,
                     window.service,
-                    window.packs[0],
+                    p1_now,
                     placement,
                     vdata,
                     on_saved=lambda: saved_flag.append(True),
@@ -1244,7 +1287,7 @@ class LiteSkinServiceTests(unittest.TestCase):
                     dlg._on_voice_toggled(first_voice, True)
                 dlg._save_and_close()
                 self.assertEqual(saved_flag, [True])
-                reloaded = window.service.get_skin_placement(window.packs[0].pack_id)
+                reloaded = window.service.get_skin_placement(p1_now.pack_id)
                 self.assertEqual(reloaded["spine"]["root_x_offset"], 35.0)
                 self.assertEqual(reloaded["spine"]["root_y_offset"], -20.0)
                 self.assertEqual(reloaded["spine"]["scale_multiplier"], 1.1)
@@ -1252,13 +1295,156 @@ class LiteSkinServiceTests(unittest.TestCase):
                 self.assertEqual(reloaded["portrait"]["offset_x"], 25.0)
                 self.assertEqual(reloaded["portrait"]["scale"], 1.2)
                 if first_voice is not None:
-                    v_reloaded = window.service.get_skin_voices(window.packs[0].pack_id)
+                    v_reloaded = window.service.get_skin_voices(p1_now.pack_id)
                     pvp_r = next(
                         s for s in v_reloaded["slots"] if s["logical_slot"] == "PvP_Intro.Right"
                     )
                     self.assertIn(first_voice, pvp_r["assigned_files"])
         finally:
             window.destroy()
+
+    def test_per_hero_placement_memory_and_export_pack_zip(self) -> None:
+        mlynar_zip = _find_sample_spine_zip("mlynar")
+        if mlynar_zip is None:
+            self.skipTest("No sample Mlynar ZIP available")
+        svc = self.service
+        pack, _ = svc.import_zip(mlynar_zip, target_adapter_id="stelle-default")
+
+        # Tune for Stelle
+        svc.save_skin_placement(
+            pack.pack_id,
+            spine={
+                "animation": "idle",
+                "pvp_animation": "Interact,Special",
+                "root_x_offset": -93.3,
+                "root_y_offset": -247.9,
+                "scale_multiplier": 1.78,
+            },
+        )
+        # Verify mod.json stayed in sync with studio.json
+        ws_mod = json.loads((pack.workspace_dir / "mod.json").read_text(encoding="utf-8"))
+        self.assertEqual(ws_mod["animation"]["placement"]["scale_multiplier"], 1.78)
+
+        # Switch to Dooley and tune separately
+        svc.assign_pack(pack.pack_id, "dooley-default", allow_replace=True)
+        svc.save_skin_placement(
+            pack.pack_id,
+            spine={
+                "animation": "idle",
+                "pvp_animation": "Interact",
+                "root_x_offset": -27.3,
+                "root_y_offset": -479.2,
+                "scale_multiplier": 2.12,
+            },
+        )
+
+        # Switch back to Stelle -> Stelle's saved coordinates auto-restore!
+        svc.assign_pack(pack.pack_id, "stelle-default", allow_replace=True)
+        pl_stelle = svc.get_skin_placement(pack.pack_id)["spine"]
+        self.assertEqual(pl_stelle["root_x_offset"], -93.3)
+        self.assertEqual(pl_stelle["root_y_offset"], -247.9)
+        self.assertEqual(pl_stelle["scale_multiplier"], 1.78)
+
+        # Switch back to Dooley -> Dooley's saved coordinates auto-restore!
+        svc.assign_pack(pack.pack_id, "dooley-default", allow_replace=True)
+        pl_dooley = svc.get_skin_placement(pack.pack_id)["spine"]
+        self.assertEqual(pl_dooley["root_x_offset"], -27.3)
+        self.assertEqual(pl_dooley["root_y_offset"], -479.2)
+        self.assertEqual(pl_dooley["scale_multiplier"], 2.12)
+
+        # Export self-contained ZIP and clean-room re-import into a fresh data dir
+        exported_zip = Path(self._tmp.name) / "exported_dooley.zip"
+        svc.export_pack_zip(pack.pack_id, exported_zip)
+        self.assertTrue(exported_zip.is_file())
+
+        with zipfile.ZipFile(exported_zip, "r") as zf:
+            self.assertIsNone(zf.testzip())
+            names = set(zf.namelist())
+            self.assertIn("mod.json", names)
+            self.assertIn("asset-index.json", names)
+            self.assertIn("audio/voice-catalog.json", names)
+            exp_mod = json.loads(zf.read("mod.json").decode("utf-8"))
+            self.assertEqual(exp_mod["animation"]["placement"]["scale_multiplier"], 2.12)
+            self.assertIn("stelle-default", exp_mod["animation"].get("hero_placements") or {})
+
+        # Verify exported ZIP imports cleanly into a brand-new environment
+        fresh_data = Path(self._tmp.name) / "fresh_export_verify"
+        prev_env = os.environ.get("BAZAAR_SKIN_LITE_DATA_DIR")
+        os.environ["BAZAAR_SKIN_LITE_DATA_DIR"] = str(fresh_data)
+        try:
+            fresh_svc = LiteSkinService()
+            reimp, _ = fresh_svc.import_zip(exported_zip)
+            self.assertEqual(validate_pack(reimp.workspace_dir), [])
+            re_pl = fresh_svc.get_skin_placement(reimp.pack_id)["spine"]
+            self.assertEqual(re_pl["root_x_offset"], -27.3)
+            self.assertEqual(re_pl["root_y_offset"], -479.2)
+            self.assertEqual(re_pl["scale_multiplier"], 2.12)
+            # Re-imported pack also preserves per-hero Stelle placement!
+            fresh_svc.assign_pack(reimp.pack_id, "stelle-default", allow_replace=True)
+            re_stelle = fresh_svc.get_skin_placement(reimp.pack_id)["spine"]
+            self.assertEqual(re_stelle["scale_multiplier"], 1.78)
+        finally:
+            if prev_env is None:
+                os.environ.pop("BAZAAR_SKIN_LITE_DATA_DIR", None)
+            else:
+                os.environ["BAZAAR_SKIN_LITE_DATA_DIR"] = prev_env
+
+    def test_preview_metrics_orig_spine_fallback_and_warning_flag(self) -> None:
+        import struct
+        from core.bazaar_skin_manager import GameInstall
+        from spine_manager_core import SpineTarget
+        from spine_static_preview import _raw_skel_bounds, calculate_preview_metrics
+
+        # Construct a valid minimal Spine 4.x binary .skel header with height=4200.0
+        version = b"4.2.43"
+        skel_bytes = (
+            b"\x00" * 8
+            + bytes([len(version) + 1])
+            + version
+            + struct.pack(">ffff", -500.0, -100.0, 1200.0, 4200.0)
+        )
+        bx, by, bw, bh = _raw_skel_bounds(skel_bytes)
+        self.assertAlmostEqual(bh, 4200.0, places=2)
+
+        # Stage exported _orig_spine/<prefix>/ files while live game bundle is missing/unreadable
+        prefix = "Skin_TEST_01a"
+        orig_dir = Path(os.environ["BAZAAR_SKIN_LITE_DATA_DIR"]) / "mods" / "_orig_spine" / prefix
+        orig_dir.mkdir(parents=True, exist_ok=True)
+        (orig_dir / "orig.skel").write_bytes(skel_bytes)
+        (orig_dir / "orig.atlas").write_text("orig.png\nsize:1024,1024\nscale:0.5\n", encoding="utf-8")
+
+        mlynar_zip = _find_sample_spine_zip("mlynar")
+        if mlynar_zip is None:
+            self.skipTest("No sample Mlynar ZIP available")
+        svc = self.service
+        pack, _ = svc.import_zip(mlynar_zip)
+        # Unassigned pack reports has_assigned_hero=False
+        ctx = svc.prepare_spine_preview(pack.pack_id, render_static_pose=False)
+        self.assertFalse(ctx["has_assigned_hero"])
+
+        fake_game_dir = Path(self._tmp.name) / "fake_game"
+        fake_game_dir.mkdir(exist_ok=True)
+        fake_game = GameInstall(
+            game_dir=fake_game_dir,
+            manifest=fake_game_dir / "appmanifest.acf",
+            build_id="test",
+            complete=True,
+        )
+        fake_target = SpineTarget(
+            adapter_id="test-default",
+            hero="Test",
+            skin="Skin_TEST_01/A",
+            prefix=prefix,
+            bundle_relative="missing.bundle",
+            unity_version="6000.3.11f1",
+            supported_original_sha256=(),
+            supported_builds=(),
+        )
+        metrics = calculate_preview_metrics(fake_game, ctx["package"], fake_target)
+        # original_height / original_atlas_scale = 4200 / 0.5 = 8400
+        repl_h = float(json.loads(ctx["package"].json_path.read_text(encoding="utf-8-sig"))["skeleton"]["height"])
+        expected_scale = 0.01 * (4200.0 / 0.5) / (repl_h / ctx["package"].atlas_scale)
+        self.assertAlmostEqual(metrics.skeleton_data_scale, expected_scale, places=5)
 
 
 if __name__ == "__main__":

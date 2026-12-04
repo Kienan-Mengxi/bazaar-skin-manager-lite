@@ -3,11 +3,12 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import messagebox
+from tkinter import filedialog, messagebox
 
 try:
     import winsound
@@ -52,6 +53,7 @@ from ui.theme import (
     TAG_DEPLOYED_TEXT,
     TAG_HERO_TEXT,
     TAG_STATIC_BG,
+    TAG_WARN_TEXT,
     TEXT_MUTED,
     TEXT_PRIMARY,
     TEXT_SECONDARY,
@@ -163,6 +165,8 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self._cached_bg_dim: Image.Image | None = None
         self._spine_canvas_scale = 0.0
         self._spine_game_ppu = 0.0
+        self._spine_hint_text = "左键拖动 · 滚轮缩放 · 方向键微调（蓝框为 READY 按钮参考区）"
+        self._spine_hint_color = TEXT_MUTED
         self._spine_bg_image: Image.Image | None = None
         bg_path = spine_preview_background_path()
         if bg_path.is_file():
@@ -295,10 +299,13 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         footer.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 16))
         footer.grid_columnconfigure(1, weight=1)
 
+        left_btns = ctk.CTkFrame(footer, fg_color="transparent")
+        left_btns.grid(row=0, column=0, sticky="w")
+
         self.btn_reset_section = ctk.CTkButton(
-            footer,
+            left_btns,
             text="恢复默认",
-            width=112,
+            width=102,
             height=34,
             font=(FONT_FAMILY, 12),
             fg_color=BG_CARD,
@@ -309,7 +316,23 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             corner_radius=8,
             command=self._reset_active_section,
         )
-        self.btn_reset_section.grid(row=0, column=0, sticky="w")
+        self.btn_reset_section.pack(side="left", padx=(0, 8))
+
+        self.btn_export_zip = ctk.CTkButton(
+            left_btns,
+            text="导出皮肤包",
+            width=108,
+            height=34,
+            font=(FONT_FAMILY, 12),
+            fg_color=BG_CARD,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            corner_radius=8,
+            command=self._export_pack_zip,
+        )
+        self.btn_export_zip.pack(side="left")
 
         right_btns = ctk.CTkFrame(footer, fg_color="transparent")
         right_btns.grid(row=0, column=2, sticky="e")
@@ -525,9 +548,9 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         ).grid(row=1, column=0, padx=(14, 8), pady=(4, 12), sticky="w")
         self.slider_scale = ctk.CTkSlider(
             ctrl_card,
-            from_=0.2,
-            to=2.5,
-            number_of_steps=230,
+            from_=0.15,
+            to=3.0,
+            number_of_steps=285,
             progress_color=ACCENT_BLUE,
             command=self._on_slider_scale,
         )
@@ -1008,6 +1031,27 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             self.spine_runtime = ctx.get("runtime")
             self.spine_pose = ctx.get("pose")
             self.spine_metrics = ctx["metrics"]
+            hero_disp = str(ctx.get("target_hero_display") or "").strip()
+            has_assigned = bool(ctx.get("has_assigned_hero", True))
+            metrics_warn = ctx.get("metrics_warning")
+            if metrics_warn:
+                self._spine_hint_text = f"⚠ {metrics_warn}（拖动/滚轮微调）"
+                self._spine_hint_color = TAG_WARN_TEXT
+            elif not has_assigned:
+                self._spine_hint_text = (
+                    f"⚠ 尚未分配角色，当前按「{hero_disp}」比例预览；分配目标角色后请确认位置"
+                )
+                self._spine_hint_color = TAG_WARN_TEXT
+            else:
+                self._spine_hint_text = (
+                    f"目标角色：{hero_disp}（已对齐原版骨骼比例） · 左键拖动 · 滚轮缩放 · 方向键微调"
+                )
+                self._spine_hint_color = TEXT_MUTED
+            if self.current_tab == self.TAB_SPINE:
+                self.preview_hint.configure(
+                    text=self._spine_hint_text,
+                    text_color=self._spine_hint_color,
+                )
             anims = list(ctx.get("animations") or [])
             if anims:
                 self.spine_animations = anims
@@ -1071,7 +1115,8 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             self.pvp_anim_menu.grid(row=2, column=1, columnspan=2, sticky="w", pady=(0, 12))
             self.pvp_anim_hint.grid(row=2, column=3, columnspan=3, padx=(4, 14), pady=(0, 12), sticky="w")
             self.preview_hint.configure(
-                text="左键拖动 · 滚轮缩放 · 方向键微调（蓝框为 READY 按钮参考区）"
+                text=self._spine_hint_text,
+                text_color=self._spine_hint_color,
             )
             if self._gl_renderer is not None:
                 self.btn_toggle_play.grid(row=0, column=1, sticky="e")
@@ -1087,10 +1132,14 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             self.pvp_anim_hint.grid_forget()
             if tab == self.TAB_PORTRAIT:
                 self.preview_hint.configure(
-                    text="左键拖动 · 滚轮缩放 · 方向键微调（橙框内为游戏实机显示区域）"
+                    text="左键拖动 · 滚轮缩放 · 方向键微调（橙框内为游戏实机显示区域）",
+                    text_color=TEXT_MUTED,
                 )
             else:
-                self.preview_hint.configure(text="左键拖动 · 滚轮缩放 · 方向键微调")
+                self.preview_hint.configure(
+                    text="左键拖动 · 滚轮缩放 · 方向键微调",
+                    text_color=TEXT_MUTED,
+                )
         self._schedule_render()
 
     def _get_active_values(self) -> tuple[float, float, float]:
@@ -1103,7 +1152,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
     def _set_active_values(self, x: float, y: float, scale: float) -> None:
         x = round(max(-500.0, min(500.0, x)), 1)
         y = round(max(-500.0, min(500.0, y)), 1)
-        scale = round(max(0.2, min(2.5, scale)), 3)
+        scale = round(max(0.15, min(3.0, scale)), 3)
         if self.current_tab == self.TAB_SPINE:
             self.spine_x, self.spine_y, self.spine_scale = x, y, scale
         elif self.current_tab == self.TAB_PORTRAIT:
@@ -1757,9 +1806,9 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self._update_summary_badges()
         self._render_voice_list(sort_checked_first=True)
 
-    # ---- Unified Save ----------------------------------------------------
+    # ---- Unified Save & Export -------------------------------------------
 
-    def _save_and_close(self) -> None:
+    def _persist_current_settings(self) -> bool:
         self._stop_audio()
         if self.has_visual:
             for field in ("x", "y", "scale"):
@@ -1803,7 +1852,38 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         except Exception as err:
             get_logger().exception("Failed saving skin settings for %s", self.pack.pack_id)
             messagebox.showerror("保存失败", str(err), parent=self)
-            return
+            return False
         self._initial_snapshot = self._snapshot_state()
+        return True
+
+    def _save_and_close(self) -> None:
+        if not self._persist_current_settings():
+            return
         self.destroy()
+        self.on_saved()
+
+    def _export_pack_zip(self) -> None:
+        if not self._persist_current_settings():
+            return
+        safe_name = re.sub(r'[<>:"/\\|?*]+', " ", self.pack.name).strip() or self.pack.pack_id
+        dest = filedialog.asksaveasfilename(
+            parent=self,
+            title="导出固化当前配置的皮肤包 ZIP",
+            defaultextension=".zip",
+            initialfile=f"{safe_name}.zip",
+            filetypes=[("皮肤包 ZIP", "*.zip")],
+        )
+        if not dest:
+            return
+        try:
+            exported = self.service.export_pack_zip(self.pack.pack_id, Path(dest))
+        except Exception as err:
+            get_logger().exception("Failed exporting skin pack %s", self.pack.pack_id)
+            messagebox.showerror("导出失败", str(err), parent=self)
+            return
+        messagebox.showinfo(
+            "导出成功",
+            f"已将当前坐标与语音配置固化导出为皮肤包：\n{exported}",
+            parent=self,
+        )
         self.on_saved()
