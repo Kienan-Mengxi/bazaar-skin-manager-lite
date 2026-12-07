@@ -1542,6 +1542,7 @@ class SpineSkeletonRuntime:
         anim_name: str | None = None,
         time: float = 0.0,
         loop: bool = True,
+        allowed_slots: set[str] | None = None,
     ) -> EvaluatedFrame:
         self._reset_to_setup()
         if anim_name and anim_name in self._anim_cache:
@@ -1585,59 +1586,62 @@ class SpineSkeletonRuntime:
                             draw_items.append(DrawItem(kind="clip_start", vertices=verts))
                             active_clip_end = info["end_slot"]
                     elif itype in {"region", "mesh"}:
-                        sr, sg, sb, sa = self._slot_rgba[sidx]
-                        ar, ag, ab, aa = info["rgba"]
-                        fa = sa * aa
-                        if fa > 0.002:
-                            fr, fg, fb = sr * ar, sg * ag, sb * ab
-                            if itype == "region":
-                                a_m, b_m, c_m, d_m, wx, wy = (
-                                    slot_bone.a,
-                                    slot_bone.b,
-                                    slot_bone.c,
-                                    slot_bone.d,
-                                    slot_bone.wx,
-                                    slot_bone.wy,
-                                )
-                                verts = []
-                                for lx, ly in info["local_pts"]:
-                                    vx = lx * a_m + ly * b_m + wx
-                                    vy = lx * c_m + ly * d_m + wy
-                                    verts.extend((vx, vy))
-                            else:
-                                verts = self._compute_world_vertices(
-                                    info, slot_bone, self._deforms.get((sname, att_name))
-                                )
-                            if verts:
-                                for j in range(0, len(verts), 2):
-                                    vx = verts[j]
-                                    vy = verts[j + 1]
-                                    if vx < min_x:
-                                        min_x = vx
-                                    if vx > max_x:
-                                        max_x = vx
-                                    if vy < min_y:
-                                        min_y = vy
-                                    if vy > max_y:
-                                        max_y = vy
-                                draw_items.append(
-                                    DrawItem(
-                                        kind="mesh",
-                                        page_index=info["page_index"],
-                                        blend=self.slot_blend[sidx],
-                                        r=fr,
-                                        g=fg,
-                                        b=fb,
-                                        a=fa,
-                                        vertices=verts,
-                                        uvs=info["atlas_uvs"],
-                                        uvs_arr=info["atlas_uvs_arr"],
-                                        triangles=info["triangles"],
-                                        triangles_arr=info["triangles_arr"],
-                                        region_name=info["region_name"],
-                                        raw_uvs=info["raw_uvs"],
+                        if allowed_slots is not None and sname not in allowed_slots:
+                            pass
+                        else:
+                            sr, sg, sb, sa = self._slot_rgba[sidx]
+                            ar, ag, ab, aa = info["rgba"]
+                            fa = sa * aa
+                            if fa > 0.002:
+                                fr, fg, fb = sr * ar, sg * ag, sb * ab
+                                if itype == "region":
+                                    a_m, b_m, c_m, d_m, wx, wy = (
+                                        slot_bone.a,
+                                        slot_bone.b,
+                                        slot_bone.c,
+                                        slot_bone.d,
+                                        slot_bone.wx,
+                                        slot_bone.wy,
                                     )
-                                )
+                                    verts = []
+                                    for lx, ly in info["local_pts"]:
+                                        vx = lx * a_m + ly * b_m + wx
+                                        vy = lx * c_m + ly * d_m + wy
+                                        verts.extend((vx, vy))
+                                else:
+                                    verts = self._compute_world_vertices(
+                                        info, slot_bone, self._deforms.get((sname, att_name))
+                                    )
+                                if verts:
+                                    for j in range(0, len(verts), 2):
+                                        vx = verts[j]
+                                        vy = verts[j + 1]
+                                        if vx < min_x:
+                                            min_x = vx
+                                        if vx > max_x:
+                                            max_x = vx
+                                        if vy < min_y:
+                                            min_y = vy
+                                        if vy > max_y:
+                                            max_y = vy
+                                    draw_items.append(
+                                        DrawItem(
+                                            kind="mesh",
+                                            page_index=info["page_index"],
+                                            blend=self.slot_blend[sidx],
+                                            r=fr,
+                                            g=fg,
+                                            b=fb,
+                                            a=fa,
+                                            vertices=verts,
+                                            uvs=info["atlas_uvs"],
+                                            uvs_arr=info["atlas_uvs_arr"],
+                                            triangles=info["triangles"],
+                                            triangles_arr=info["triangles_arr"],
+                                            region_name=info["region_name"],
+                                            raw_uvs=info["raw_uvs"],
+                                        )
+                                    )
             if active_clip_end == sidx:
                 draw_items.append(DrawItem(kind="clip_end"))
                 active_clip_end = -1

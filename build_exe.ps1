@@ -56,6 +56,8 @@ New-Item -ItemType Directory -Force -Path $distDir, $workDir, $specDir | Out-Nul
     --hidden-import spine_static_preview `
     --hidden-import mod_studio_core `
     --hidden-import portrait_frame `
+    --hidden-import portrait_3d_generator `
+    --hidden-import core.portrait_3d_generator `
     --hidden-import voice_catalog `
     --hidden-import core.voice_catalog `
     --hidden-import lite_service `

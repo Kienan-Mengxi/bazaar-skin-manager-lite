@@ -5,6 +5,7 @@ using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Text.RegularExpressions;
+using System.Threading;
 using BepInEx;
 using HarmonyLib;
 using UnityEngine;
@@ -17,7 +18,7 @@ namespace BazaarSpineTrigger
     {
         public const string PluginGuid = "bazaar-skin-lite.spine-pvp-trigger";
         public const string PluginName = "Bazaar Spine PvP Trigger";
-        public const string PluginVersion = "1.5.1";
+        public const string PluginVersion = "1.6.0";
 
         internal static BepInEx.Logging.ManualLogSource Log;
         internal static Plugin Instance;
@@ -34,6 +35,7 @@ namespace BazaarSpineTrigger
             Instance = this;
             Log = Logger;
             TriggerConfig.ReloadIfNeeded();
+            AnimatedPortraitHelper.PreheatAsync();
             SceneManager.sceneLoaded += OnSceneLoaded;
             EnsureAudioListener();
 
@@ -72,6 +74,7 @@ namespace BazaarSpineTrigger
                 if (TriggerConfig.ReloadIfNeeded())
                 {
                     ScenePlacementHelper.ReapplyAllLive();
+                    AnimatedPortraitHelper.PreheatAsync();
                 }
             }
             if (AnimatedPortraitHelper.HasRegisteredSprites && Time.unscaledTime >= _nextPortraitScanCheck)
@@ -89,6 +92,7 @@ namespace BazaarSpineTrigger
         private void OnDestroy()
         {
             SceneManager.sceneLoaded -= OnSceneLoaded;
+            AnimatedPortraitHelper.ClearAll();
             if (_harmony != null)
             {
                 _harmony.UnpatchSelf();
@@ -106,7 +110,7 @@ namespace BazaarSpineTrigger
                 }
 
                 bool otherActiveListener = false;
-                UnityEngine.Object[] all = UnityEngine.Object.FindObjectsOfType(listenerType);
+                UnityEngine.Object[] all = UnityObjectHelper.FindSceneObjects(listenerType);
                 if (all != null)
                 {
                     foreach (UnityEngine.Object obj in all)
@@ -364,6 +368,24 @@ namespace BazaarSpineTrigger
                 }
             }
             return false;
+        }
+
+        public static List<string> GetAllPortraitAnimPaths()
+        {
+            ReloadIfNeeded();
+            List<string> paths = new List<string>();
+            HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            lock (Sync)
+            {
+                foreach (PortraitAnimRule rule in PortraitAnimRules.Values)
+                {
+                    if (!string.IsNullOrEmpty(rule.FilePath) && seen.Add(rule.FilePath))
+                    {
+                        paths.Add(rule.FilePath);
+                    }
+                }
+            }
+            return paths;
         }
 
         public static bool TryGetPortraitAnim(string skinAssetName, out PortraitAnimRule rule)
@@ -2133,6 +2155,74 @@ namespace BazaarSpineTrigger
         }
     }
 
+    internal static class UnityObjectHelper
+    {
+        private static bool _resolved;
+        private static MethodInfo _findByTypeMethod;
+        private static object _sortModeNone;
+        private static MethodInfo _findLegacyMethod;
+
+        private static void EnsureResolved()
+        {
+            if (_resolved)
+            {
+                return;
+            }
+            _resolved = true;
+            try
+            {
+                Type sortModeType = AccessTools.TypeByName("UnityEngine.FindObjectsSortMode");
+                if (sortModeType != null)
+                {
+                    _findByTypeMethod = AccessTools.Method(
+                        typeof(UnityEngine.Object),
+                        "FindObjectsByType",
+                        new[] { typeof(Type), sortModeType });
+                    if (_findByTypeMethod != null)
+                    {
+                        _sortModeNone = Enum.ToObject(sortModeType, 0);
+                    }
+                }
+            }
+            catch
+            {
+                _findByTypeMethod = null;
+            }
+
+            if (_findByTypeMethod == null)
+            {
+                _findLegacyMethod = AccessTools.Method(
+                    typeof(UnityEngine.Object),
+                    "FindObjectsOfType",
+                    new[] { typeof(Type) });
+            }
+        }
+
+        public static UnityEngine.Object[] FindSceneObjects(Type targetType)
+        {
+            if (targetType == null)
+            {
+                return null;
+            }
+            EnsureResolved();
+            try
+            {
+                if (_findByTypeMethod != null)
+                {
+                    return _findByTypeMethod.Invoke(null, new object[] { targetType, _sortModeNone }) as UnityEngine.Object[];
+                }
+                if (_findLegacyMethod != null)
+                {
+                    return _findLegacyMethod.Invoke(null, new object[] { targetType }) as UnityEngine.Object[];
+                }
+            }
+            catch
+            {
+            }
+            return null;
+        }
+    }
+
     internal sealed class AnimatedPortraitClip
     {
         public string Prefix;
@@ -2141,10 +2231,37 @@ namespace BazaarSpineTrigger
         public Texture2D Texture;
         public Sprite[] Frames;
         public float Fps;
+        public long LastUsedTick;
 
         public bool IsAlive()
         {
             return Texture != null && Frames != null && Frames.Length > 0 && Frames[0] != null;
+        }
+
+        public void Touch()
+        {
+            LastUsedTick = DateTime.UtcNow.Ticks;
+        }
+
+        public void DisposeResources()
+        {
+            if (Frames != null)
+            {
+                for (int i = 0; i < Frames.Length; i++)
+                {
+                    if (Frames[i] != null)
+                    {
+                        UnityEngine.Object.Destroy(Frames[i]);
+                        Frames[i] = null;
+                    }
+                }
+                Frames = null;
+            }
+            if (Texture != null)
+            {
+                UnityEngine.Object.Destroy(Texture);
+                Texture = null;
+            }
         }
     }
 
@@ -2268,10 +2385,23 @@ namespace BazaarSpineTrigger
 
     internal static class AnimatedPortraitHelper
     {
+        private sealed class PreloadedPngEntry
+        {
+            public DateTime WriteUtc;
+            public byte[] Bytes;
+        }
+
+        private const int MaxCachedClips = 2;
+        private const int MaxPreloadedFiles = 8;
+        private const long MaxPreloadFileBytes = 32L * 1024L * 1024L;
+
         private static readonly Dictionary<string, AnimatedPortraitClip> CachedClips =
             new Dictionary<string, AnimatedPortraitClip>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<int, AnimatedPortraitClip> RegisteredSprites =
             new Dictionary<int, AnimatedPortraitClip>();
+        private static readonly object PreloadSync = new object();
+        private static readonly Dictionary<string, PreloadedPngEntry> PreloadedPngBytes =
+            new Dictionary<string, PreloadedPngEntry>(StringComparer.OrdinalIgnoreCase);
 
         private static bool _checkedUiImageType;
         private static Type _uiImageType;
@@ -2280,6 +2410,164 @@ namespace BazaarSpineTrigger
         public static bool HasRegisteredSprites
         {
             get { return RegisteredSprites.Count > 0; }
+        }
+
+        public static void PreheatAsync()
+        {
+            List<string> paths = TriggerConfig.GetAllPortraitAnimPaths();
+            if (paths == null || paths.Count == 0)
+            {
+                return;
+            }
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int loaded = 0;
+                for (int i = 0; i < paths.Count && loaded < MaxPreloadedFiles; i++)
+                {
+                    string filePath = paths[i];
+                    if (string.IsNullOrEmpty(filePath))
+                    {
+                        continue;
+                    }
+                    try
+                    {
+                        FileInfo fi = new FileInfo(filePath);
+                        if (!fi.Exists || fi.Length <= 0 || fi.Length > MaxPreloadFileBytes)
+                        {
+                            continue;
+                        }
+                        DateTime writeUtc = fi.LastWriteTimeUtc;
+                        lock (PreloadSync)
+                        {
+                            PreloadedPngEntry existing;
+                            if (PreloadedPngBytes.TryGetValue(filePath, out existing) &&
+                                existing != null &&
+                                existing.WriteUtc == writeUtc &&
+                                existing.Bytes != null)
+                            {
+                                loaded++;
+                                continue;
+                            }
+                        }
+                        byte[] raw = File.ReadAllBytes(filePath);
+                        lock (PreloadSync)
+                        {
+                            if (PreloadedPngBytes.Count >= MaxPreloadedFiles &&
+                                !PreloadedPngBytes.ContainsKey(filePath))
+                            {
+                                break;
+                            }
+                            PreloadedPngEntry entry = new PreloadedPngEntry();
+                            entry.WriteUtc = writeUtc;
+                            entry.Bytes = raw;
+                            PreloadedPngBytes[filePath] = entry;
+                        }
+                        loaded++;
+                    }
+                    catch
+                    {
+                    }
+                }
+            });
+        }
+
+        private static byte[] TryConsumePreloadedBytes(string filePath, DateTime expectedWriteUtc)
+        {
+            lock (PreloadSync)
+            {
+                PreloadedPngEntry entry;
+                if (PreloadedPngBytes.TryGetValue(filePath, out entry))
+                {
+                    PreloadedPngBytes.Remove(filePath);
+                    if (entry != null && entry.WriteUtc == expectedWriteUtc && entry.Bytes != null)
+                    {
+                        return entry.Bytes;
+                    }
+                }
+            }
+            return null;
+        }
+
+        private static void RemoveRegisteredClipRefs(AnimatedPortraitClip evicted)
+        {
+            if (evicted == null || RegisteredSprites.Count == 0)
+            {
+                return;
+            }
+            List<int> staleIds = null;
+            foreach (KeyValuePair<int, AnimatedPortraitClip> kv in RegisteredSprites)
+            {
+                if (object.ReferenceEquals(kv.Value, evicted))
+                {
+                    if (staleIds == null)
+                    {
+                        staleIds = new List<int>();
+                    }
+                    staleIds.Add(kv.Key);
+                }
+            }
+            if (staleIds != null)
+            {
+                for (int i = 0; i < staleIds.Count; i++)
+                {
+                    RegisteredSprites.Remove(staleIds[i]);
+                }
+            }
+        }
+
+        private static void EvictOldestClipsIfNeeded(string keepCacheKey)
+        {
+            while (CachedClips.Count > MaxCachedClips)
+            {
+                string oldestKey = null;
+                long oldestTick = long.MaxValue;
+                foreach (KeyValuePair<string, AnimatedPortraitClip> kv in CachedClips)
+                {
+                    if (string.Equals(kv.Key, keepCacheKey, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    long tick = kv.Value != null ? kv.Value.LastUsedTick : 0L;
+                    if (tick < oldestTick)
+                    {
+                        oldestTick = tick;
+                        oldestKey = kv.Key;
+                    }
+                }
+                if (oldestKey == null)
+                {
+                    break;
+                }
+                AnimatedPortraitClip evicted = CachedClips[oldestKey];
+                CachedClips.Remove(oldestKey);
+                RemoveRegisteredClipRefs(evicted);
+                if (evicted != null)
+                {
+                    evicted.DisposeResources();
+                    if (Plugin.Log != null)
+                    {
+                        Plugin.Log.LogInfo(
+                            "Evicted cached animated portrait clip from VRAM: " + evicted.Prefix);
+                    }
+                }
+            }
+        }
+
+        public static void ClearAll()
+        {
+            foreach (AnimatedPortraitClip clip in CachedClips.Values)
+            {
+                if (clip != null)
+                {
+                    clip.DisposeResources();
+                }
+            }
+            CachedClips.Clear();
+            RegisteredSprites.Clear();
+            lock (PreloadSync)
+            {
+                PreloadedPngBytes.Clear();
+            }
         }
 
         public static bool AttachToSpriteRenderer(string skinAssetName, SpriteRenderer sr)
@@ -2389,14 +2677,29 @@ namespace BazaarSpineTrigger
             {
                 if (cached.IsAlive() && cached.FileWriteUtc == writeUtc)
                 {
+                    cached.Touch();
                     return cached;
                 }
                 CachedClips.Remove(cacheKey);
+                RemoveRegisteredClipRefs(cached);
+                if (cached != null)
+                {
+                    cached.DisposeResources();
+                }
             }
 
             try
             {
-                byte[] pngBytes = File.ReadAllBytes(rule.FilePath);
+                bool fromPreheat = false;
+                byte[] pngBytes = TryConsumePreloadedBytes(rule.FilePath, writeUtc);
+                if (pngBytes != null)
+                {
+                    fromPreheat = true;
+                }
+                else
+                {
+                    pngBytes = File.ReadAllBytes(rule.FilePath);
+                }
                 Texture2D tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
                 tex.name = "BazaarSpineTrigger/anim_sheet_" + prefix;
                 if (!SpineAnimationHelper.LoadImageIntoTexture(tex, pngBytes))
@@ -2444,13 +2747,15 @@ namespace BazaarSpineTrigger
                 clip.Texture = tex;
                 clip.Frames = frames;
                 clip.Fps = rule.Fps;
+                clip.Touch();
                 CachedClips[cacheKey] = clip;
+                EvictOldestClipsIfNeeded(cacheKey);
 
                 if (Plugin.Log != null)
                 {
                     Plugin.Log.LogInfo(string.Format(
                         CultureInfo.InvariantCulture,
-                        "Loaded 3D animated portrait sheet for {0}: {1}x{2} -> {3} frames ({4}x{5}) @ {6:F2} fps (ppu={7:F2})",
+                        "Loaded 3D animated portrait sheet for {0}: {1}x{2} -> {3} frames ({4}x{5}) @ {6:F2} fps (ppu={7:F2}, preheat={8})",
                         prefix,
                         tex.width,
                         tex.height,
@@ -2458,7 +2763,8 @@ namespace BazaarSpineTrigger
                         cellW,
                         cellH,
                         rule.Fps,
-                        framePpu));
+                        framePpu,
+                        fromPreheat));
                 }
                 return clip;
             }
@@ -2513,7 +2819,7 @@ namespace BazaarSpineTrigger
 
             try
             {
-                UnityEngine.Object[] srs = UnityEngine.Object.FindObjectsOfType(typeof(SpriteRenderer));
+                UnityEngine.Object[] srs = UnityObjectHelper.FindSceneObjects(typeof(SpriteRenderer));
                 if (srs != null)
                 {
                     foreach (UnityEngine.Object obj in srs)
@@ -2550,7 +2856,7 @@ namespace BazaarSpineTrigger
                 EnsureUiImageBindings();
                 if (_uiImageType != null && _uiImageSpriteProp != null)
                 {
-                    UnityEngine.Object[] imgs = UnityEngine.Object.FindObjectsOfType(_uiImageType);
+                    UnityEngine.Object[] imgs = UnityObjectHelper.FindSceneObjects(_uiImageType);
                     if (imgs != null)
                     {
                         foreach (UnityEngine.Object obj in imgs)

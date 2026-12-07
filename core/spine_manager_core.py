@@ -52,6 +52,8 @@ TARGET_SPINE_VERSION = "4.2.43"
 CONVERTIBLE_SPINE_VERSIONS = ("3.5", "3.6", "3.7", "3.8", "4.0", "4.1")
 SPINE_CONVERTER_VERSION = "v3.8"
 SPINE_CONVERTER_NAME = "SpineSkeletonDataConverter.exe"
+SPINE_BUNDLE_CACHE_VERSION = "v2-single-pma"
+SPINE_BUNDLE_CACHE_MAX_ENTRIES = 16
 
 
 @contextmanager
@@ -1034,6 +1036,126 @@ def spine_patch_plan_issues(requests: list[dict], game: GameInstall) -> list[str
     return issues
 
 
+def _spine_bundle_cache_dir() -> Path:
+    return manager_root() / "spine-bundle-cache"
+
+
+def _compute_spine_bundle_cache_key(
+    *,
+    source_sha256: str,
+    bundle_name: str,
+    contract_prefix: str,
+    unity_version: str,
+    normalized: dict,
+) -> str:
+    pkg = normalized.get("package") or {}
+    payload = {
+        "cache_version": SPINE_BUNDLE_CACHE_VERSION,
+        "source_sha256": str(source_sha256).casefold(),
+        "bundle_name": str(bundle_name),
+        "contract_prefix": str(contract_prefix or ""),
+        "unity_version": str(unity_version or ""),
+        "adapter_id": str(normalized.get("adapter_id") or ""),
+        "json_sha256": str(pkg.get("json_sha256") or "").casefold(),
+        "atlas_sha256": str(pkg.get("atlas_sha256") or "").casefold(),
+        "texture_sha256": str(pkg.get("texture_sha256") or "").casefold(),
+        "placement": normalized.get("placement") or {},
+        "universal_reference_height": UNIVERSAL_REFERENCE_HEIGHT,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _try_load_cached_spine_bundle(
+    cache_key: str,
+    output: Path,
+    orig_export_dir: Path | None,
+) -> tuple[str, dict] | None:
+    cache_dir = _spine_bundle_cache_dir()
+    meta_path = cache_dir / f"{cache_key}.json"
+    bundle_path = cache_dir / f"{cache_key}.bundle"
+    if not meta_path.is_file() or not bundle_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        prefix = str(meta.get("prefix") or "").strip()
+        expected_sha = str(meta.get("output_sha256") or "").casefold()
+        if not prefix or not expected_sha:
+            return None
+        if orig_export_dir is not None:
+            orig_skel = orig_export_dir / prefix / f"{prefix}.skel"
+            if not orig_skel.is_file():
+                return None
+        if sha256_file(bundle_path).casefold() != expected_sha:
+            return None
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(bundle_path, output)
+        now = time.time()
+        try:
+            os.utime(meta_path, (now, now))
+            os.utime(bundle_path, (now, now))
+        except OSError:
+            pass
+        result = {
+            "source_crc32": int(meta["source_crc32"]),
+            "output_crc32": int(meta["output_crc32"]),
+            "output_sha256": expected_sha,
+            "automatic_scale": float(meta["automatic_scale"]),
+            "final_scale": float(meta["final_scale"]),
+            "cache_hit": True,
+        }
+        return prefix, result
+    except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def _store_cached_spine_bundle(
+    cache_key: str,
+    prefix: str,
+    output: Path,
+    result: dict,
+) -> None:
+    try:
+        cache_dir = _spine_bundle_cache_dir()
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp_bundle = cache_dir / f".{cache_key}.bundle.tmp"
+        bundle_path = cache_dir / f"{cache_key}.bundle"
+        meta_path = cache_dir / f"{cache_key}.json"
+        shutil.copy2(output, tmp_bundle)
+        os.replace(tmp_bundle, bundle_path)
+        meta = {
+            "cache_version": SPINE_BUNDLE_CACHE_VERSION,
+            "prefix": prefix,
+            "source_crc32": int(result["source_crc32"]),
+            "output_crc32": int(result["output_crc32"]),
+            "output_sha256": str(result["output_sha256"]).casefold(),
+            "automatic_scale": float(result["automatic_scale"]),
+            "final_scale": float(result["final_scale"]),
+        }
+        tmp_meta = cache_dir / f".{cache_key}.json.tmp"
+        tmp_meta.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_meta, meta_path)
+        _prune_spine_bundle_cache(cache_dir)
+    except OSError as exc:
+        LOGGER.warning("spine_bundle_cache_store_failed key=%s err=%s", cache_key[:12], exc)
+
+
+def _prune_spine_bundle_cache(cache_dir: Path) -> None:
+    metas = sorted(
+        cache_dir.glob("*.json"),
+        key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
+        reverse=True,
+    )
+    for stale_meta in metas[SPINE_BUNDLE_CACHE_MAX_ENTRIES:]:
+        stale_bundle = stale_meta.with_suffix(".bundle")
+        for candidate in (stale_meta, stale_bundle):
+            try:
+                if candidate.is_file():
+                    candidate.unlink()
+            except OSError:
+                pass
+
+
 def prepare_spine_native_patches(
     requests: list[dict],
     game: GameInstall,
@@ -1087,15 +1209,6 @@ def prepare_spine_native_patches(
                     / original_sha256
                     / target_path.name
                 )
-            prefix = _resolve_contract_prefix(source, contract)
-            bundle_target = replace(
-                target,
-                prefix=prefix,
-                bundle_relative=contract.bundle_relative,
-                unity_version=contract.unity_version,
-                supported_original_sha256=contract.supported_original_sha256,
-                additional_bundles=(),
-            )
             output = staging / (
                 f"spine-{request_index:02d}-{bundle_index:02d}-{target_path.name}"
             )
@@ -1104,14 +1217,46 @@ def prepare_spine_native_patches(
                 if bundle_index == 0
                 else None
             )
-            result = patch_bundle(
-                source,
-                output,
-                package,
-                bundle_target,
-                placement,
-                orig_export_dir=orig_export_dir,
+            source_sha256 = (
+                str(current["patched_sha256"])
+                if current is not None
+                else original_sha256
             )
+            cache_key = _compute_spine_bundle_cache_key(
+                source_sha256=source_sha256,
+                bundle_name=target_path.name,
+                contract_prefix=contract.prefix or "",
+                unity_version=contract.unity_version,
+                normalized=normalized,
+            )
+            cached = _try_load_cached_spine_bundle(cache_key, output, orig_export_dir)
+            if cached is not None:
+                prefix, result = cached
+                LOGGER.info(
+                    "spine_bundle_cache_hit adapter=%s bundle=%s key=%s",
+                    target.adapter_id,
+                    target_path.name,
+                    cache_key[:12],
+                )
+            else:
+                prefix = _resolve_contract_prefix(source, contract)
+                bundle_target = replace(
+                    target,
+                    prefix=prefix,
+                    bundle_relative=contract.bundle_relative,
+                    unity_version=contract.unity_version,
+                    supported_original_sha256=contract.supported_original_sha256,
+                    additional_bundles=(),
+                )
+                result = patch_bundle(
+                    source,
+                    output,
+                    package,
+                    bundle_target,
+                    placement,
+                    orig_export_dir=orig_export_dir,
+                )
+                _store_cached_spine_bundle(cache_key, prefix, output, result)
             if not original_crc32:
                 original_crc32 = f"{int(result['source_crc32']):08x}"
             patched_crc32 = f"{int(result['output_crc32']):08x}"

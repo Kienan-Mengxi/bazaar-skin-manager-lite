@@ -81,13 +81,13 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         ("EndOfGameScreen", "旅程结算"),
         ("CollectionsScreen", "收藏图鉴"),
     )
-    # Approximate 3840x2160 reference anchor (x, y_from_bottom) derived from native Skin_*_SE_P
+    # Exact 3840x2160 reference anchors calibrated from live Skin_*_SE_P & MainCanvas bundles
     SCENE_PREVIEW_ANCHORS: dict[str, tuple[float, float]] = {
         "MainMenu": (HERO_ROOT_X, HERO_ROOT_Y),
-        "PvpScreen": (940.0, 210.0),
-        "EndOfDayScreen": (1200.0, 150.0),
-        "EndOfGameScreen": (520.0, 160.0),
-        "CollectionsScreen": (1430.0, 330.0),
+        "PvpScreen": (916.0, 160.0),
+        "EndOfDayScreen": (1245.0, 95.0),
+        "EndOfGameScreen": (512.0, 104.0),
+        "CollectionsScreen": (1462.0, 238.0),
     }
 
     def __init__(
@@ -230,6 +230,22 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         if bg_pt and Path(bg_pt).is_file():
             with Image.open(bg_pt) as loaded_pbg:
                 self._portrait_bg_src = loaded_pbg.convert("RGBA")
+        self._portrait_anim_meta: dict | None = placement.get("portrait_animation")
+        self._portrait_anim_path: Path | None = (
+            Path(placement["portrait_anim_path"])
+            if placement.get("portrait_anim_path")
+            else None
+        )
+        self._portrait_anim_frames: list[Image.Image] = []
+        self._portrait_anim_loaded: bool = False
+        self._portrait_anim_playing: bool = True
+        self._portrait_anim_elapsed: float = 0.0
+        self._portrait_anim_last_tick: float = 0.0
+        self._portrait_anim_job: str | None = None
+        self._generating_3d_portrait: bool = False
+        self._gen_3d_progress: str | None = None
+        self._gen_3d_result: tuple[dict | None, str | None] | None = None
+        self._gen_3d_poll_job: str | None = None
 
         # Standing state
         st = placement["standing"]
@@ -797,6 +813,27 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             corner_radius=6,
             command=self._choose_portrait_background,
         )
+        self.btn_gen_3d_portrait = ctk.CTkButton(
+            ctrl_card,
+            text="从 Spine 生成 3D 动态头像",
+            width=182,
+            height=26,
+            font=(FONT_FAMILY, 11, "bold"),
+            fg_color=TAG_DEPLOYED_BG,
+            hover_color="#1D4D38",
+            border_width=1,
+            border_color=TAG_DEPLOYED_TEXT,
+            text_color=TAG_DEPLOYED_TEXT,
+            corner_radius=6,
+            command=self._generate_3d_portrait_clicked,
+        )
+        self.gen_3d_portrait_hint = ctk.CTkLabel(
+            ctrl_card,
+            text="自动分离前景/背景并渲染 3D 破框循环动态头像",
+            font=(FONT_FAMILY, 11),
+            text_color=TEXT_MUTED,
+            anchor="w",
+        )
 
     def _build_voice_section(self) -> None:
         self.voice_frame = ctk.CTkFrame(self.section_container, fg_color="transparent")
@@ -1026,8 +1063,15 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                     and self._spine_playing
                 ):
                     self._start_anim_loop()
+                elif (
+                    self.current_tab == self.TAB_PORTRAIT
+                    and self._portrait_anim_frames
+                    and self._portrait_anim_playing
+                ):
+                    self._start_portrait_anim_loop()
         else:
             self._stop_anim_loop()
+            self._stop_portrait_anim_loop()
             self.visual_frame.grid_forget()
             self.voice_frame.grid(row=0, column=0, sticky="nsew")
             self.btn_reset_section.configure(
@@ -1049,6 +1093,13 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self._stop_audio()
         self._stop_spinner()
         self._stop_anim_loop()
+        self._stop_portrait_anim_loop()
+        if self._gen_3d_poll_job is not None:
+            try:
+                self.after_cancel(self._gen_3d_poll_job)
+            except Exception:
+                pass
+            self._gen_3d_poll_job = None
         if self._live_status_job is not None:
             try:
                 self.after_cancel(self._live_status_job)
@@ -1142,7 +1193,96 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         ):
             self._anim_job = self.after(33, self._tick_anim)
 
+    def _ensure_portrait_anim_frames(self, force_reload: bool = False) -> bool:
+        if self._portrait_anim_loaded and not force_reload:
+            return bool(self._portrait_anim_frames)
+        self._portrait_anim_loaded = True
+        self._portrait_anim_frames = []
+        meta = self._portrait_anim_meta
+        path = self._portrait_anim_path
+        if not meta or path is None or not path.is_file():
+            return False
+        try:
+            cols = max(1, int(meta.get("cols", 1)))
+            rows = max(1, int(meta.get("rows", 1)))
+            frame_count = max(1, min(cols * rows, int(meta.get("frames", 1))))
+            with Image.open(path) as sheet:
+                rgba = sheet.convert("RGBA")
+                cw = rgba.width // cols
+                ch = rgba.height // rows
+                if cw < 16 or ch < 16:
+                    return False
+                frames: list[Image.Image] = []
+                for idx in range(frame_count):
+                    c = idx % cols
+                    r = idx // cols
+                    crop = rgba.crop((c * cw, r * ch, (c + 1) * cw, (r + 1) * ch))
+                    frames.append(crop)
+                self._portrait_anim_frames = frames
+        except Exception as exc:
+            get_logger().warning("Failed loading animated portrait frames for preview: %s", exc)
+            self._portrait_anim_frames = []
+            return False
+        return bool(self._portrait_anim_frames)
+
+    def _start_portrait_anim_loop(self) -> None:
+        self._stop_portrait_anim_loop()
+        if (
+            not self._portrait_anim_frames
+            or not self._portrait_anim_playing
+            or self.current_section != self.SECTION_VISUAL
+            or self.current_tab != self.TAB_PORTRAIT
+        ):
+            return
+        self._portrait_anim_last_tick = time.perf_counter()
+        fps = float((self._portrait_anim_meta or {}).get("fps", 12.0))
+        interval_ms = max(40, min(120, int(round(1000.0 / max(fps, 1.0)))))
+        self._portrait_anim_job = self.after(interval_ms, self._tick_portrait_anim)
+
+    def _stop_portrait_anim_loop(self) -> None:
+        if self._portrait_anim_job is not None:
+            try:
+                self.after_cancel(self._portrait_anim_job)
+            except Exception:
+                pass
+            self._portrait_anim_job = None
+
+    def _tick_portrait_anim(self) -> None:
+        self._portrait_anim_job = None
+        if (
+            not self.winfo_exists()
+            or not self._portrait_anim_frames
+            or not self._portrait_anim_playing
+            or self.current_section != self.SECTION_VISUAL
+            or self.current_tab != self.TAB_PORTRAIT
+        ):
+            return
+        now = time.perf_counter()
+        dt = max(0.0, min(now - self._portrait_anim_last_tick, 0.25))
+        self._portrait_anim_last_tick = now
+        self._portrait_anim_elapsed += dt
+        self._render_preview()
+        if (
+            self.winfo_exists()
+            and self._portrait_anim_playing
+            and self.current_section == self.SECTION_VISUAL
+            and self.current_tab == self.TAB_PORTRAIT
+        ):
+            fps = float((self._portrait_anim_meta or {}).get("fps", 12.0))
+            interval_ms = max(40, min(120, int(round(1000.0 / max(fps, 1.0)))))
+            self._portrait_anim_job = self.after(interval_ms, self._tick_portrait_anim)
+
     def _toggle_play(self) -> None:
+        if self.current_tab == self.TAB_PORTRAIT:
+            self._portrait_anim_playing = not self._portrait_anim_playing
+            self.btn_toggle_play.configure(
+                text="⏸ 暂停" if self._portrait_anim_playing else "▶ 播放"
+            )
+            if self._portrait_anim_playing:
+                self._start_portrait_anim_loop()
+            else:
+                self._stop_portrait_anim_loop()
+            return
         self._spine_playing = not self._spine_playing
         self.btn_toggle_play.configure(text="⏸ 暂停" if self._spine_playing else "▶ 播放")
         if self._spine_playing:
@@ -1364,15 +1504,107 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self._schedule_render()
         self._show_live_status("✓ 头像背景已更新（保存后重新一键安装即可生效）", color=TAG_WARN_TEXT)
 
+    def _generate_3d_portrait_clicked(self) -> None:
+        if self._generating_3d_portrait:
+            return
+        if self._portrait_anim_path is not None and self._portrait_anim_path.is_file():
+            if not messagebox.askyesno(
+                "重新生成 3D 动态头像",
+                "该皮肤包已存在动态头像，是否使用 Spine 模型重新自动生成 3D 破框动态头像与背景？\n（将覆盖当前局内头像与背景图）",
+                parent=self,
+            ):
+                return
+        self._generating_3d_portrait = True
+        self._gen_3d_progress = "正在准备生成 3D 动态头像…"
+        self._gen_3d_result = None
+        self.btn_gen_3d_portrait.configure(state="disabled", text="正在生成…")
+        self._show_live_status("正在从 Spine 渲染 3D 动态头像…", color=TAG_HERO_TEXT, duration_ms=60000)
+
+        def _worker() -> None:
+            try:
+                meta = self.service.generate_3d_animated_portrait(
+                    self.pack.pack_id,
+                    animation=self.spine_anim,
+                    progress_callback=lambda m: setattr(self, "_gen_3d_progress", m),
+                )
+            except Exception as exc:
+                get_logger().exception("Failed generating 3D portrait for %s", self.pack.pack_id)
+                self._gen_3d_result = (None, str(exc))
+            else:
+                self._gen_3d_result = (meta, None)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        self._gen_3d_poll_job = self.after(120, self._poll_generate_3d_portrait)
+
+    def _poll_generate_3d_portrait(self) -> None:
+        self._gen_3d_poll_job = None
+        if not self.winfo_exists():
+            return
+        if self._gen_3d_result is None:
+            if self._gen_3d_progress and hasattr(self, "live_status_lbl"):
+                self.live_status_lbl.configure(text=self._gen_3d_progress, text_color=TAG_HERO_TEXT)
+            self._gen_3d_poll_job = self.after(120, self._poll_generate_3d_portrait)
+            return
+
+        meta, err = self._gen_3d_result
+        self._gen_3d_result = None
+        self._generating_3d_portrait = False
+        self.btn_gen_3d_portrait.configure(state="normal", text="从 Spine 生成 3D 动态头像")
+        if err or meta is None:
+            self._show_live_status("生成 3D 动态头像失败", color=TAG_WARN_TEXT)
+            messagebox.showerror("生成失败", err or "无法生成 3D 动态头像。", parent=self)
+            return
+
+        # Reload updated portrait, backdrop, and animated sheet immediately
+        fresh = self.service.get_skin_placement(self.pack.pack_id)
+        self.placement = fresh
+        if fresh.get("portrait_path") and Path(fresh["portrait_path"]).is_file():
+            with Image.open(fresh["portrait_path"]) as loaded:
+                self._portrait_src = loaded.convert("RGBA")
+        if fresh.get("portrait_background_path") and Path(fresh["portrait_background_path"]).is_file():
+            with Image.open(fresh["portrait_background_path"]) as loaded_bg:
+                self._portrait_bg_src = loaded_bg.convert("RGBA")
+        self._portrait_anim_meta = fresh.get("portrait_animation")
+        self._portrait_anim_path = (
+            Path(fresh["portrait_anim_path"]) if fresh.get("portrait_anim_path") else None
+        )
+        self.portrait_x = 0.0
+        self.portrait_y = 0.0
+        self.portrait_scale = 1.0
+        self.portrait_pop_out_var.set(True)
+        self._portrait_anim_elapsed = 0.0
+        self._portrait_anim_playing = True
+        self._ensure_portrait_anim_frames(force_reload=True)
+        self._sync_controls_from_state()
+        if self.current_tab == self.TAB_PORTRAIT:
+            self._update_portrait_hint()
+            if self._portrait_anim_frames:
+                self.btn_toggle_play.configure(text="⏸ 暂停")
+                self.btn_toggle_play.grid(row=0, column=1, sticky="e")
+                self._start_portrait_anim_loop()
+        self._schedule_render()
+        bg_note = "（已提取原皮肤场景背景）" if meta.get("has_scenic_bg") else "（已生成配色氛围背景）"
+        self._show_live_status(
+            f"✓ 已生成 {meta['frames']} 帧 3D 动态头像{bg_note}，请重新一键安装生效",
+            color=TAG_DEPLOYED_TEXT,
+            duration_ms=8000,
+        )
+
     def _update_portrait_hint(self) -> None:
+        has_anim = bool(self._portrait_anim_frames) or bool(
+            self._portrait_anim_path and self._portrait_anim_path.is_file()
+        )
+        anim_tag = ""
+        if has_anim and self._portrait_anim_meta:
+            anim_tag = f" · 动态头像 {self._portrait_anim_meta['frames']}帧 @ {self._portrait_anim_meta['fps']:.1f}fps 实时预览中"
         if bool(self.portrait_pop_out_var.get()):
             self.preview_hint.configure(
-                text="顶部破框 (3D) 已开启 · 头顶/发饰可探出金框上方，左/下/右仍紧贴框内",
+                text=f"顶部破框 (3D) 已开启{anim_tag} · 头顶/发饰可探出金框上方",
                 text_color=TAG_HERO_TEXT,
             )
         else:
             self.preview_hint.configure(
-                text="左键拖动 · 滚轮缩放 · 方向键微调（橙框内为游戏实机显示区域）",
+                text=f"左键拖动 · 滚轮缩放 · 方向键微调{anim_tag}",
                 text_color=TEXT_MUTED,
             )
 
@@ -1380,8 +1612,11 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self.current_tab = tab
         self._sync_controls_from_state()
         if tab == self.TAB_SPINE:
+            self._stop_portrait_anim_loop()
             self.chk_portrait_pop_out.grid_forget()
             self.btn_portrait_bg.grid_forget()
+            self.btn_gen_3d_portrait.grid_forget()
+            self.gen_3d_portrait_hint.grid_forget()
             self.scene_bar.grid(row=self._scene_bar_row, column=0, sticky="ew", pady=(0, 8))
             self.anim_label.grid(row=1, column=3, padx=(4, 8), pady=(4, 8), sticky="w")
             self.anim_menu.grid(row=1, column=4, columnspan=2, sticky="w", pady=(4, 8))
@@ -1390,9 +1625,12 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             self.pvp_anim_hint.grid(row=2, column=3, columnspan=3, padx=(4, 14), pady=(0, 12), sticky="w")
             self._refresh_spine_hint()
             if self._gl_renderer is not None:
+                self.btn_toggle_play.configure(text="⏸ 暂停" if self._spine_playing else "▶ 播放")
                 self.btn_toggle_play.grid(row=0, column=1, sticky="e")
                 if self._spine_playing and self.current_section == self.SECTION_VISUAL:
                     self._start_anim_loop()
+            else:
+                self.btn_toggle_play.grid_forget()
         else:
             self._stop_anim_loop()
             self.scene_bar.grid_forget()
@@ -1404,15 +1642,35 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             self.pvp_anim_hint.grid_forget()
             if tab == self.TAB_PORTRAIT:
                 self.chk_portrait_pop_out.grid(
-                    row=1, column=3, columnspan=2, padx=(4, 8), pady=(4, 12), sticky="w"
+                    row=1, column=3, columnspan=2, padx=(4, 8), pady=(4, 8), sticky="w"
                 )
                 self.btn_portrait_bg.grid(
-                    row=1, column=5, padx=(0, 14), pady=(4, 12), sticky="e"
+                    row=1, column=5, padx=(0, 14), pady=(4, 8), sticky="e"
                 )
+                if self.placement.get("has_spine"):
+                    self.btn_gen_3d_portrait.grid(
+                        row=2, column=0, columnspan=2, padx=(14, 8), pady=(0, 12), sticky="w"
+                    )
+                    self.gen_3d_portrait_hint.grid(
+                        row=2, column=2, columnspan=4, padx=(4, 14), pady=(0, 12), sticky="w"
+                    )
+                else:
+                    self.btn_gen_3d_portrait.grid_forget()
+                    self.gen_3d_portrait_hint.grid_forget()
+                if self._ensure_portrait_anim_frames():
+                    self.btn_toggle_play.configure(
+                        text="⏸ 暂停" if self._portrait_anim_playing else "▶ 播放"
+                    )
+                    self.btn_toggle_play.grid(row=0, column=1, sticky="e")
+                    if self._portrait_anim_playing and self.current_section == self.SECTION_VISUAL:
+                        self._start_portrait_anim_loop()
                 self._update_portrait_hint()
             else:
+                self._stop_portrait_anim_loop()
                 self.chk_portrait_pop_out.grid_forget()
                 self.btn_portrait_bg.grid_forget()
+                self.btn_gen_3d_portrait.grid_forget()
+                self.gen_3d_portrait_hint.grid_forget()
                 self.preview_hint.configure(
                     text="左键拖动 · 滚轮缩放 · 方向键微调",
                     text_color=TEXT_MUTED,
@@ -1896,11 +2154,16 @@ class SkinSettingsDialog(ctk.CTkToplevel):
 
     def _build_portrait_frame(self, width: int, height: int) -> Image.Image:
         frame = Image.new("RGBA", (width, height), (17, 21, 28, 255))
-        if self._portrait_src is None:
+        src_img = self._portrait_src
+        if self._portrait_anim_frames:
+            fps = float((self._portrait_anim_meta or {}).get("fps", 12.0))
+            idx = int(self._portrait_anim_elapsed * fps) % len(self._portrait_anim_frames)
+            src_img = self._portrait_anim_frames[idx]
+        if src_img is None:
             return frame
         side = max(120, min(width, height) - 16)
         preview = render_portrait_preview_with_frame(
-            self._portrait_src,
+            src_img,
             offset_x=self.portrait_x,
             offset_y=self.portrait_y,
             scale=self.portrait_scale,

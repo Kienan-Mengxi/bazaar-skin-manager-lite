@@ -12,7 +12,9 @@ import tempfile
 import threading
 import zipfile
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
+import platform
 
 _SPINE_PREVIEW_LOCK = threading.Lock()
 
@@ -45,8 +47,10 @@ from mod_studio_core import (
 )
 from paths import (
     adapters_dir,
+    app_log_path,
     data_root,
     hero_catalog_path,
+    manager_root,
     mods_root,
     settings_path,
     workspaces_root,
@@ -918,6 +922,21 @@ class LiteSkinService:
         portrait_background_path = ws.visual_path("portrait_background")
         standing_path = ws.visual_path("standing_overlay")
 
+        portrait_anim_meta: dict | None = None
+        portrait_anim_path: Path | None = None
+        raw_pa = ws.state.get("portrait_animation")
+        if isinstance(raw_pa, dict) and raw_pa.get("file"):
+            cand = (ws.directory / str(raw_pa["file"])).resolve()
+            if cand.is_file():
+                portrait_anim_path = cand
+                portrait_anim_meta = {
+                    "file": str(raw_pa["file"]),
+                    "cols": max(1, int(raw_pa.get("cols", 1))),
+                    "rows": max(1, int(raw_pa.get("rows", 1))),
+                    "frames": max(1, int(raw_pa.get("frames", 1))),
+                    "fps": max(1.0, float(raw_pa.get("fps", 12.0))),
+                }
+
         portrait_auto_pop_out = False
         if portrait_path is not None and portrait_path.is_file():
             try:
@@ -945,6 +964,8 @@ class LiteSkinService:
             "has_portrait": portrait_path is not None,
             "portrait_path": portrait_path,
             "portrait_background_path": portrait_background_path,
+            "portrait_animation": portrait_anim_meta,
+            "portrait_anim_path": portrait_anim_path,
             "portrait": {
                 "offset_x": float(p_cfg.get("offset_x", 0.0)),
                 "offset_y": float(p_cfg.get("offset_y", 0.0)),
@@ -1265,9 +1286,10 @@ class LiteSkinService:
         """Replace or set a skin's portrait_background.png (center-cropped to 1024x1024 PNG)."""
         from PIL import Image
 
-        ws_dir = self._workspace_dir(pack_id)
-        if not ws_dir.is_dir():
+        ws = self._load_workspaces().get(pack_id)
+        if ws is None or not ws.directory.is_dir():
             raise FileNotFoundError(f"找不到皮肤工作区：{pack_id}")
+        ws_dir = ws.directory
         src = Path(source_image)
         if not src.is_file():
             raise FileNotFoundError(f"找不到背景图片：{src}")
@@ -1331,6 +1353,136 @@ class LiteSkinService:
                 idx_path.write_text(json.dumps(idx, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
         return dest
+
+    def generate_3d_animated_portrait(
+        self,
+        pack_id: str,
+        *,
+        animation: str | None = None,
+        progress_callback=None,
+    ) -> dict:
+        """Auto-generate 1024x1024 3D open-top portrait, scenic backdrop, and 256px animated sheet from Spine."""
+        from portrait_3d_generator import generate_3d_portrait_assets
+        from spine_manager_core import import_spine_package
+
+        ws = self._load_workspaces().get(pack_id)
+        if ws is None or not ws.directory.is_dir():
+            raise FileNotFoundError(f"找不到皮肤工作区：{pack_id}")
+        ws_dir = ws.directory
+        anim = ws.state.get("animation") or {}
+        if anim.get("mode") != "spine" or not anim.get("files"):
+            raise ValueError("该皮肤包不包含动态 Spine 模型，无法自动生成 3D 动态头像。")
+
+        out_portrait = ws_dir / "assets" / "portrait_gameplay.png"
+        out_bg = ws_dir / "assets" / "portrait_background.png"
+        out_anim = ws_dir / "assets" / "portrait_gameplay_anim.png"
+
+        with _SPINE_PREVIEW_LOCK:
+            package = import_spine_package(
+                ws_dir / "animation",
+                workspace=ws_dir / "animation-preview",
+            )
+            meta = generate_3d_portrait_assets(
+                package.json_path,
+                package.atlas_path,
+                package.texture_path,
+                out_portrait_path=out_portrait,
+                out_background_path=out_bg,
+                out_anim_sheet_path=out_anim,
+                animation=animation or (anim.get("placement") or {}).get("animation"),
+                cell_size=256,
+                target_fps=12.0,
+                progress_callback=progress_callback,
+            )
+
+        # Update workspace state (studio.json)
+        sources = dict(ws.state.get("sources") or {})
+        sources["portrait_gameplay"] = "assets/portrait_gameplay.png"
+        sources["portrait_background"] = "assets/portrait_background.png"
+        ws.state["sources"] = sources
+        ws.state["portrait_animation"] = {
+            "file": "assets/portrait_gameplay_anim.png",
+            "cols": int(meta["cols"]),
+            "rows": int(meta["rows"]),
+            "frames": int(meta["frames"]),
+            "fps": float(meta["fps"]),
+        }
+        transforms = dict(ws.state.get("lite_transforms") or {})
+        transforms["portrait_gameplay"] = {
+            "offset_x": 0.0,
+            "offset_y": 0.0,
+            "scale": 1.0,
+            "pop_out_top": True,
+        }
+        ws.state["lite_transforms"] = transforms
+        ws.state["lite_settings_dirty"] = True
+        ws.save()
+
+        # Sync mod.json
+        mod_path = ws_dir / "mod.json"
+        if mod_path.is_file():
+            mod = json.loads(mod_path.read_text(encoding="utf-8-sig"))
+            vrs = list(mod.get("visual_replacements") or [])
+            if not any(isinstance(v, dict) and v.get("slot") == "portrait_gameplay" for v in vrs):
+                vrs.insert(
+                    0,
+                    {
+                        "slot": "portrait_gameplay",
+                        "direct_only": True,
+                        "match_mode": "exact",
+                        "match_names": [],
+                        "file": "assets/portrait_gameplay.png",
+                    },
+                )
+            if not any(isinstance(v, dict) and v.get("slot") == "portrait_background" for v in vrs):
+                bg_entry = {
+                    "slot": "portrait_background",
+                    "direct_only": True,
+                    "match_mode": "exact",
+                    "match_names": [],
+                    "file": "assets/portrait_background.png",
+                }
+                pg_idx = next(
+                    (i for i, v in enumerate(vrs) if isinstance(v, dict) and v.get("slot") == "portrait_gameplay"),
+                    -1,
+                )
+                if pg_idx >= 0:
+                    vrs.insert(pg_idx + 1, bg_entry)
+                else:
+                    vrs.append(bg_entry)
+            mod["visual_replacements"] = vrs
+            mod["portrait_animation"] = dict(ws.state["portrait_animation"])
+            mod_path.write_text(json.dumps(mod, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        # Sync asset-index.json
+        idx_path = ws_dir / "asset-index.json"
+        if idx_path.is_file():
+            idx = json.loads(idx_path.read_text(encoding="utf-8-sig"))
+            files_map = idx.get("files") if isinstance(idx, dict) else None
+            if isinstance(files_map, dict):
+                for rel, fp in (
+                    ("assets/portrait_gameplay.png", out_portrait),
+                    ("assets/portrait_background.png", out_bg),
+                    ("assets/portrait_gameplay_anim.png", out_anim),
+                ):
+                    if fp.is_file():
+                        files_map[rel] = {
+                            "sha256": sha256_file(fp),
+                            "size": fp.stat().st_size,
+                        }
+                idx["files"] = dict(sorted(files_map.items()))
+                idx_path.write_text(json.dumps(idx, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        get_logger().info(
+            "Generated 3D animated portrait for %s (%dx%d=%d frames @ %.2ffps, scenic_bg=%s)",
+            pack_id,
+            meta["cols"],
+            meta["rows"],
+            meta["frames"],
+            meta["fps"],
+            meta["has_scenic_bg"],
+        )
+        return meta
 
     def prepare_spine_preview(
         self,
@@ -1756,3 +1908,117 @@ class LiteSkinService:
         root = data_root()
         root.mkdir(parents=True, exist_ok=True)
         return root
+
+    def export_diagnostics_zip(self, dest_path: Path) -> Path:
+        """Bundle manager + BepInEx logs/configs and environment summary into a ZIP."""
+        dest = Path(dest_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+
+        try:
+            from updater import APP_VERSION as _app_version
+        except Exception:
+            _app_version = "unknown"
+
+        status = self.get_game_status()
+        packs = self.list_packs()
+        game = self.resolve_game()
+
+        file_candidates: list[tuple[str, Path]] = [
+            ("app/app.log", app_log_path()),
+            ("app/settings.json", settings_path()),
+            ("app/install-manifest.json", manager_root() / "install-manifest.json"),
+        ]
+
+        plugin_files_info: dict[str, dict] = {}
+        if game is not None and game.game_dir.is_dir():
+            bep_dir = game.game_dir / "BepInEx"
+            file_candidates.extend([
+                ("bepinex/LogOutput.log", bep_dir / "LogOutput.log"),
+                (
+                    "bepinex/bazaar-spine-triggers.cfg",
+                    bep_dir / "config" / SPINE_TRIGGER_CONFIG_FILENAME,
+                ),
+                (
+                    "bepinex/bazaar-skin-manager.the-bazaar.runtime.cfg",
+                    bep_dir / "config" / "bazaar-skin-manager.the-bazaar.runtime.cfg",
+                ),
+            ])
+            for label, dll_path in (
+                (
+                    "BazaarSkinManager.Runtime.dll",
+                    bep_dir / "plugins" / "BazaarSkinManagerRuntime" / "BazaarSkinManager.Runtime.dll",
+                ),
+                (
+                    "BazaarSpineTrigger.dll",
+                    bep_dir / "plugins" / "BazaarSpineTrigger" / "BazaarSpineTrigger.dll",
+                ),
+            ):
+                if dll_path.is_file():
+                    st = dll_path.stat()
+                    plugin_files_info[label] = {
+                        "exists": True,
+                        "size": st.st_size,
+                        "sha256": sha256_file(dll_path),
+                        "mtime_utc": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
+                    }
+                else:
+                    plugin_files_info[label] = {"exists": False}
+
+        included_files: list[str] = []
+        summary = {
+            "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "app_version": _app_version,
+            "platform": platform.platform(),
+            "python_version": platform.python_version(),
+            "pvp_player_only": self.pvp_player_only,
+            "scene_auto_normalize": self.scene_auto_normalize,
+            "game": {
+                "found": status.found,
+                "game_dir": str(status.game_dir) if status.game_dir else "",
+                "build_id": status.build_id,
+                "bepinex_ready": status.bepinex_ready,
+                "bepinex_version": status.bepinex_version,
+                "deployed": status.deployed,
+                "deployed_count": len(status.deployed_pack_ids),
+                "external_manager_conflict": status.external_manager_conflict,
+                "game_update_detected": status.game_update_detected,
+            },
+            "plugins": plugin_files_info,
+            "packs": [
+                {
+                    "pack_id": p.pack_id,
+                    "name": p.name,
+                    "has_spine": p.has_spine,
+                    "assigned_hero": p.assigned_hero_display,
+                    "deployed": p.deployed,
+                    "settings_dirty": p.settings_dirty,
+                    "voice_file_count": p.voice_file_count,
+                }
+                for p in packs
+            ],
+            "included_files": included_files,
+        }
+
+        tmp_zip = dest.with_name(f".{dest.name}.tmp")
+        try:
+            with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for arcname, src in file_candidates:
+                    if src.is_file():
+                        try:
+                            zf.write(src, arcname=arcname)
+                            included_files.append(arcname)
+                        except OSError:
+                            pass
+                zf.writestr(
+                    "diagnostics-summary.json",
+                    json.dumps(summary, ensure_ascii=False, indent=2) + "\n",
+                )
+            os.replace(tmp_zip, dest)
+        finally:
+            if tmp_zip.exists():
+                try:
+                    tmp_zip.unlink()
+                except OSError:
+                    pass
+        get_logger().info("Exported diagnostics bundle to %s (%d files)", dest, len(included_files) + 1)
+        return dest

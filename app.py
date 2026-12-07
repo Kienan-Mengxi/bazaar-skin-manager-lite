@@ -384,6 +384,22 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         )
         self.btn_check_update.pack(side="left", padx=(0, 6))
 
+        self.btn_export_diag = ctk.CTkButton(
+            right_header,
+            text="导出诊断",
+            width=72,
+            height=26,
+            font=(FONT_FAMILY, 11),
+            fg_color=BG_CARD,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_SECONDARY,
+            corner_radius=8,
+            command=self._export_diagnostics_clicked,
+        )
+        self.btn_export_diag.pack(side="left", padx=(0, 6))
+
         self.btn_open_data = ctk.CTkButton(
             right_header,
             text="数据目录",
@@ -2589,12 +2605,50 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         else:
             self.check_updates_async(silent=False)
 
+    def _export_diagnostics_clicked(self) -> None:
+        if self.busy:
+            return
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        default_name = f"bazaar-skin-diagnostics-{stamp}.zip"
+        dest = filedialog.asksaveasfilename(
+            parent=self,
+            title="导出诊断日志包",
+            defaultextension=".zip",
+            initialfile=default_name,
+            filetypes=[("ZIP 压缩包", "*.zip")],
+        )
+        if not dest:
+            return
+        dest_path = Path(dest)
+
+        def _done(saved: Path) -> None:
+            self.status_label.configure(
+                text=f"已导出诊断包：{saved.name}",
+                text_color=TAG_DEPLOYED_TEXT,
+            )
+            if messagebox.askyesno(
+                "诊断包导出完成",
+                f"已将管理器日志、BepInEx 日志与运行配置打包至：\n{saved}\n\n是否打开所在文件夹？",
+                parent=self,
+            ):
+                try:
+                    os.startfile(str(saved.parent))
+                except Exception:
+                    pass
+
+        self._run_async(
+            "正在打包诊断日志…",
+            lambda p=dest_path: self.service.export_diagnostics_zip(p),
+            _done,
+        )
+
 
 def _run_self_check(output_file: Path | None = None) -> int:
     """Verify bundled resources, dependencies, and isolated service inside EXE."""
     import json
     import UnityPy  # noqa: F401
     from core.app_logging import get_logger as _get_logger  # noqa: F401
+    from core.portrait_3d_generator import generate_3d_portrait_assets as _gen_3d  # noqa: F401
     from core.spine_gl_renderer import SpineGLRenderer  # noqa: F401
     from core.spine_runtime import SpineSkeletonRuntime  # noqa: F401
     from core.updater import APP_VERSION as _AppVer  # noqa: F401

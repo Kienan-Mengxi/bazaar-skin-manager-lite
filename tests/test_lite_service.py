@@ -1651,6 +1651,141 @@ class LiteSkinServiceTests(unittest.TestCase):
         self.assertAlmostEqual(g2, single_pma.getpixel((10, 10))[1], delta=3)
         self.assertLessEqual(max(r2, g2, b2), a2)
 
+    def test_spine_bundle_cache_roundtrip_and_invalidation(self) -> None:
+        from core.spine_manager_core import (
+            _compute_spine_bundle_cache_key,
+            _store_cached_spine_bundle,
+            _try_load_cached_spine_bundle,
+        )
+
+        normalized = {
+            "adapter_id": "vanessa-default",
+            "package": {
+                "json_sha256": "a" * 64,
+                "atlas_sha256": "b" * 64,
+                "texture_sha256": "c" * 64,
+            },
+            "placement": {
+                "animation": "Idle",
+                "root_x_offset": 0.0,
+                "root_y_offset": 300.0,
+                "scale_multiplier": 1.0,
+            },
+        }
+        key1 = _compute_spine_bundle_cache_key(
+            source_sha256="1" * 64,
+            bundle_name="skin_van_01_assets_all.bundle",
+            contract_prefix="Skin_VAN_01a",
+            unity_version="6000.3.11f1",
+            normalized=normalized,
+        )
+        # Changing placement must invalidate the cache key
+        normalized_moved = json.loads(json.dumps(normalized))
+        normalized_moved["placement"]["root_x_offset"] = 12.5
+        key2 = _compute_spine_bundle_cache_key(
+            source_sha256="1" * 64,
+            bundle_name="skin_van_01_assets_all.bundle",
+            contract_prefix="Skin_VAN_01a",
+            unity_version="6000.3.11f1",
+            normalized=normalized_moved,
+        )
+        self.assertNotEqual(key1, key2)
+
+        sample_bundle = Path(self._tmp.name) / "patched.bundle"
+        sample_bytes = b"UnityFS-fake-cached-bundle-payload"
+        sample_bundle.write_bytes(sample_bytes)
+        expected_sha = _sha256_bytes(sample_bytes)
+
+        _store_cached_spine_bundle(
+            key1,
+            "Skin_VAN_01a",
+            sample_bundle,
+            {
+                "source_crc32": 0x11223344,
+                "output_crc32": 0x55667788,
+                "output_sha256": expected_sha,
+                "automatic_scale": 0.85,
+                "final_scale": 0.85,
+            },
+        )
+
+        # Without _orig_spine export present when orig_export_dir is required -> cache miss
+        orig_dir = Path(self._tmp.name) / "orig_spine"
+        out_bundle = Path(self._tmp.name) / "reused.bundle"
+        self.assertIsNone(_try_load_cached_spine_bundle(key1, out_bundle, orig_dir))
+
+        # Once _orig_spine exists -> instant cache hit with identical bytes & metadata
+        skel_file = orig_dir / "Skin_VAN_01a" / "Skin_VAN_01a.skel"
+        skel_file.parent.mkdir(parents=True, exist_ok=True)
+        skel_file.write_bytes(b"skel")
+        hit = _try_load_cached_spine_bundle(key1, out_bundle, orig_dir)
+        self.assertIsNotNone(hit)
+        prefix, res = hit
+        self.assertEqual(prefix, "Skin_VAN_01a")
+        self.assertTrue(res["cache_hit"])
+        self.assertEqual(res["output_crc32"], 0x55667788)
+        self.assertEqual(out_bundle.read_bytes(), sample_bytes)
+
+    def test_export_diagnostics_zip(self) -> None:
+        from unittest.mock import patch
+        from core.bazaar_skin_manager import GameInstall
+
+        fake_game_dir = Path(self._tmp.name) / "fake_diag_game"
+        (fake_game_dir / "BepInEx" / "config").mkdir(parents=True, exist_ok=True)
+        (fake_game_dir / "BepInEx" / "LogOutput.log").write_text("BepInEx test log\n", encoding="utf-8")
+        (fake_game_dir / "BepInEx" / "config" / "bazaar-spine-triggers.cfg").write_text(
+            "@pvp_player_only=1\n", encoding="utf-8"
+        )
+        fake_game = GameInstall(
+            game_dir=fake_game_dir,
+            manifest=None,
+            build_id="26592248",
+            complete=True,
+        )
+        dest_zip = Path(self._tmp.name) / "diag.zip"
+        with patch.object(self.service, "resolve_game", return_value=fake_game):
+            out = self.service.export_diagnostics_zip(dest_zip)
+        self.assertEqual(out, dest_zip)
+        self.assertTrue(dest_zip.is_file())
+        with zipfile.ZipFile(dest_zip, "r") as zf:
+            names = set(zf.namelist())
+            self.assertIn("diagnostics-summary.json", names)
+            self.assertIn("bepinex/LogOutput.log", names)
+            self.assertIn("bepinex/bazaar-spine-triggers.cfg", names)
+            summary = json.loads(zf.read("diagnostics-summary.json").decode("utf-8"))
+            self.assertEqual(summary["game"]["build_id"], "26592248")
+
+    def test_save_portrait_background_and_generate_3d_portrait(self) -> None:
+        from PIL import Image
+
+        archive = _find_sample_spine_zip("ines")
+        if archive is None:
+            self.skipTest("Sample Spine ZIP not present")
+
+        info, _ = self.service.import_zip(archive, target_adapter_id="vanessa-default")
+
+        # 1. Custom portrait background replacement
+        custom_bg = Path(self._tmp.name) / "custom_bg.png"
+        Image.new("RGB", (600, 400), (40, 90, 160)).save(custom_bg, format="PNG")
+        saved_bg = self.service.save_portrait_background(info.pack_id, custom_bg)
+        self.assertTrue(saved_bg.is_file())
+        with Image.open(saved_bg) as bg_im:
+            self.assertEqual(bg_im.size, (1024, 1024))
+
+        # 2. Built-in 1-click 3D animated portrait generator from Spine
+        meta = self.service.generate_3d_animated_portrait(info.pack_id)
+        self.assertGreaterEqual(meta["frames"], 16)
+        self.assertEqual(meta["cell_size"], 256)
+        pl = self.service.get_skin_placement(info.pack_id)
+        self.assertIsNotNone(pl["portrait_animation"])
+        self.assertTrue(pl["portrait_anim_path"] and Path(pl["portrait_anim_path"]).is_file())
+        with Image.open(pl["portrait_anim_path"]) as sheet:
+            self.assertLessEqual(sheet.width, 4096)
+            self.assertLessEqual(sheet.height, 4096)
+            self.assertEqual(sheet.width // meta["cols"], 256)
+            self.assertEqual(sheet.height // meta["rows"], 256)
+        self.assertEqual(validate_pack(info.workspace_dir), [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
