@@ -21,7 +21,7 @@ from typing import Callable
 from app_logging import get_logger
 from paths import app_dir, data_root
 
-APP_VERSION = "2.6.0"
+APP_VERSION = "2.6.1"
 GITHUB_REPO = "Kienan-Mengxi/bazaar-skin-manager-lite"
 GITHUB_WEB_BASE = "https://github.com"
 GITHUB_RELEASES_PAGE = f"{GITHUB_WEB_BASE}/{GITHUB_REPO}/releases"
@@ -93,6 +93,113 @@ def extract_sha256_from_notes(body: str) -> str | None:
     if m:
         return m.group(1).lower()
     return None
+
+
+_KEEP_SECTION_RE = re.compile(
+    r"(新增|新功能|新特性|功能|修复|修正|问题修复|优化|改进|变更|更新内容|亮点|features?|added|fixed|bug\s*fix|improved?|changed|what'?s\s*new)",
+    re.IGNORECASE,
+)
+_DROP_SECTION_RE = re.compile(
+    r"(校验|sha[- ]?256|checksum|文件|下载|安装|使用说明|使用方法|验证|测试|构建|完整变更|full\s*changelog|assets|注意|说明|环境|兼容)",
+    re.IGNORECASE,
+)
+_DROP_LINE_RE = re.compile(
+    r"(sha[- ]?256|full\s*changelog|https?://github\.com/\S+/compare/|`[0-9a-f]{32,64}`|\b[0-9a-f]{64}\b|\.exe\s*\(|校验值|下载文件)",
+    re.IGNORECASE,
+)
+
+
+def _clean_md_inline(text: str) -> str:
+    """Strip noisy markdown formatting while keeping clean Chinese/English summary text."""
+    s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    s = s.replace("**", "").replace("__", "").replace("`", "")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+def summarize_release_notes(body: str) -> str:
+    """Extract only concise '新增内容与修复问题' bullet items for the update prompt dialog."""
+    raw = str(body or "").strip()
+    if not raw:
+        return "• 包含功能优化与问题修复，建议更新至最新版本。"
+
+    kept_sections: list[tuple[str | None, list[str]]] = []
+    cur_heading: str | None = None
+    cur_keep: bool | None = None  # None = before first heading
+    cur_items: list[str] = []
+
+    def _flush() -> None:
+        if cur_items:
+            kept_sections.append((cur_heading, list(cur_items)))
+            cur_items.clear()
+
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line or re.match(r"^[-*_]{3,}$", line):
+            continue
+
+        # Detect Markdown heading (## ...) or short standalone section title
+        hm = re.match(r"^#{1,6}\s+(.+)$", line)
+        is_bullet = bool(re.match(r"^(?:[-*•+]|\d+\.)\s+", line))
+        is_plain_heading = (
+            (not hm)
+            and (not is_bullet)
+            and len(line) <= 28
+            and (not line.endswith(("。", ".", "；", ";", "！", "!")))
+            and (_KEEP_SECTION_RE.search(line) or _DROP_SECTION_RE.search(line))
+        )
+
+        if hm or is_plain_heading:
+            _flush()
+            title = _clean_md_inline(hm.group(1) if hm else line).rstrip("：:")
+            if _DROP_SECTION_RE.search(title) and not _KEEP_SECTION_RE.search(title):
+                cur_heading = None
+                cur_keep = False
+            elif _KEEP_SECTION_RE.search(title):
+                cur_heading = title
+                cur_keep = True
+            else:
+                cur_heading = None
+                cur_keep = False
+            continue
+
+        if cur_keep is False:
+            continue
+        if _DROP_LINE_RE.search(line):
+            continue
+
+        if is_bullet:
+            # Skip deeply indented sub-detail lines if raw_line has >= 4 leading spaces
+            if len(raw_line) - len(raw_line.lstrip(" ")) >= 4:
+                continue
+            item = re.sub(r"^(?:[-*•+]|\d+\.)\s+", "", line)
+            item = _clean_md_inline(item)
+            if not item or _DROP_LINE_RE.search(item):
+                continue
+            # If bullet has "标题：长篇技术细节", keep concise first clause if overly long
+            if len(item) > 90 and "：" in item:
+                head, tail = item.split("：", 1)
+                first_sent = re.split(r"[。；;]", tail, maxsplit=1)[0].strip()
+                item = f"{head}：{first_sent}" if first_sent else head
+            cur_items.append(f"• {item}")
+        elif cur_keep is True and len(line) <= 80:
+            cleaned = _clean_md_inline(line)
+            if cleaned and not _DROP_LINE_RE.search(cleaned):
+                cur_items.append(f"• {cleaned}")
+
+    _flush()
+
+    if not kept_sections:
+        return "• 包含功能优化与问题修复，建议更新至最新版本。"
+
+    out_lines: list[str] = []
+    for heading, items in kept_sections:
+        if heading:
+            if out_lines:
+                out_lines.append("")
+            out_lines.append(f"【{heading}】")
+        out_lines.extend(items)
+    return "\n".join(out_lines).strip()
 
 
 def pick_exe_asset(assets: list[dict] | None) -> dict | None:

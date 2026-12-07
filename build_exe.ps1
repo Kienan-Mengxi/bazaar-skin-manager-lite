@@ -61,6 +61,8 @@ New-Item -ItemType Directory -Force -Path $distDir, $workDir, $specDir | Out-Nul
     --hidden-import voice_catalog `
     --hidden-import core.voice_catalog `
     --hidden-import lite_service `
+    --hidden-import single_instance `
+    --hidden-import core.single_instance `
     --hidden-import skin_store `
     --hidden-import core.skin_store `
     --hidden-import updater `

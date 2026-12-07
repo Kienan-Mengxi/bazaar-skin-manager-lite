@@ -1890,6 +1890,127 @@ class LiteSkinServiceTests(unittest.TestCase):
         hashes = self.service.get_local_pack_hashes()
         self.assertEqual(hashes.get("local.vanessa.ines.boc8.planb"), good_sha)
 
+    def test_single_instance_guard_blocks_duplicate_and_releases(self) -> None:
+        from core.single_instance import SingleInstanceGuard
+
+        state_file = Path(self._tmp.name) / ".test_instance.json"
+        mutex_name = f"Local\\BazaarSkinManagerLite_Test_{os.getpid()}_{id(self)}"
+        g1 = SingleInstanceGuard(mutex_name=mutex_name, state_file=state_file)
+        g2 = SingleInstanceGuard(mutex_name=mutex_name, state_file=state_file)
+        g3 = SingleInstanceGuard(mutex_name=mutex_name, state_file=state_file)
+        try:
+            self.assertTrue(g1.acquire())
+            self.assertFalse(g2.acquire())
+            g1.register_window(987654)
+            self.assertTrue(state_file.is_file())
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["hwnd"], 987654)
+            self.assertEqual(saved["pid"], os.getpid())
+
+            g1.release()
+            self.assertFalse(state_file.exists())
+            self.assertTrue(g3.acquire())
+        finally:
+            g1.release()
+            g2.release()
+            g3.release()
+
+    def test_startup_update_check_prompts_dialog_only_when_newer(self) -> None:
+        import app as app_mod
+        from core.updater import ReleaseUpdateInfo
+
+        newer_info = ReleaseUpdateInfo(
+            tag_name="v9.9.9",
+            version="9.9.9",
+            title="v9.9.9",
+            body="测试更新日志",
+            html_url="https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases/tag/v9.9.9",
+            asset_name="BazaarSkinManagerLite-v9.9.9.exe",
+            download_url="https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases/download/v9.9.9/BazaarSkinManagerLite-v9.9.9.exe",
+            asset_size=28 * 1024 * 1024,
+            expected_sha256=None,
+            is_newer=True,
+        )
+        same_info = ReleaseUpdateInfo(**{**newer_info.__dict__, "tag_name": "v2.6.1", "version": "2.6.1", "is_newer": False})
+
+        shown_calls: list[tuple[ReleaseUpdateInfo, bool]] = []
+
+        class _DummyWidget:
+            def __init__(self) -> None:
+                self._packed = False
+                self.cfg: dict = {}
+
+            def configure(self, **kw) -> None:
+                self.cfg.update(kw)
+
+            def winfo_manager(self) -> str:
+                return "pack" if self._packed else ""
+
+            def pack(self, **kw) -> None:
+                self._packed = True
+
+        dummy = object.__new__(app_mod.BazaarSkinLiteApp)
+        dummy.winfo_exists = lambda: True  # type: ignore[method-assign]
+        dummy._update_poll_job = None
+        dummy._checking_update = False
+        dummy._available_update = None
+        dummy.btn_check_update = _DummyWidget()
+        dummy.update_pill = _DummyWidget()
+        dummy.deploy_badge = _DummyWidget()
+        dummy.status_label = _DummyWidget()
+        dummy._update_buttons = lambda: None  # type: ignore[method-assign]
+        dummy._show_update_dialog = lambda info, *, startup_prompt=False: shown_calls.append((info, startup_prompt))  # type: ignore[method-assign]
+
+        # 1. Startup silent check with newer release -> MUST prompt update dialog with startup_prompt=True
+        dummy._pending_update_result = (True, True, newer_info, None)
+        app_mod.BazaarSkinLiteApp._poll_update_check(dummy)
+        self.assertEqual(len(shown_calls), 1)
+        self.assertEqual(shown_calls[0][0].tag_name, "v9.9.9")
+        self.assertTrue(shown_calls[0][1])
+
+        # 2. Startup silent check when already up-to-date -> stays quiet (no popup)
+        shown_calls.clear()
+        dummy._pending_update_result = (True, True, same_info, None)
+        app_mod.BazaarSkinLiteApp._poll_update_check(dummy)
+        self.assertEqual(len(shown_calls), 0)
+
+        # 3. Startup silent check on network error -> stays quiet (no popup)
+        dummy._pending_update_result = (True, True, None, "network timeout")
+        app_mod.BazaarSkinLiteApp._poll_update_check(dummy)
+        self.assertEqual(len(shown_calls), 0)
+
+    def test_summarize_release_notes_keeps_only_features_and_fixes(self) -> None:
+        from core.updater import extract_sha256_from_notes, summarize_release_notes
+
+        raw_body = (
+            "## 新增内容\n"
+            "- **启动自动更新弹窗**：启动时直接检测新版本并弹窗询问取消或立即更新。\n"
+            "    - 内部实现细节：使用 200ms 延迟与线程轮询。\n"
+            "\n"
+            "## 修复问题\n"
+            "- 修复重复双击 EXE 会打开多个窗口的问题，改为激活已有窗口。\n"
+            "\n"
+            "## 安装说明与文件校验\n"
+            "- 下载 `BazaarSkinManagerLite-v2.6.1.exe` 直接运行即可。\n"
+            "- SHA-256: `5926e352f87b078ddc87c55ce698977262d154e3dd732f91711d0a05244adb1c`\n"
+            "**Full Changelog**: https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/compare/v2.6.0...v2.6.1\n"
+        )
+        # Raw body still retains SHA-256 for security verification
+        self.assertEqual(
+            extract_sha256_from_notes(raw_body),
+            "5926e352f87b078ddc87c55ce698977262d154e3dd732f91711d0a05244adb1c",
+        )
+        summary = summarize_release_notes(raw_body)
+        self.assertIn("【新增内容】", summary)
+        self.assertIn("启动自动更新弹窗", summary)
+        self.assertIn("【修复问题】", summary)
+        self.assertIn("修复重复双击 EXE 会打开多个窗口的问题", summary)
+        self.assertNotIn("内部实现细节", summary)
+        self.assertNotIn("安装说明", summary)
+        self.assertNotIn("SHA-256", summary)
+        self.assertNotIn("5926e352", summary)
+        self.assertNotIn("Full Changelog", summary)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

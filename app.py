@@ -50,6 +50,11 @@ from core.lite_service import (
     PackInfo,
 )
 from core.paths import app_icon_path, app_log_path
+from core.single_instance import (
+    SingleInstanceGuard,
+    release_active_instance,
+    set_active_guard,
+)
 from core.updater import (
     APP_VERSION,
     GITHUB_RELEASES_PAGE,
@@ -193,9 +198,10 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         self._checking_update = False
         self._available_update: ReleaseUpdateInfo | None = None
-        self._pending_update_result: tuple[bool, ReleaseUpdateInfo | None, str | None] | None = None
+        self._pending_update_result: tuple[bool, bool, ReleaseUpdateInfo | None, str | None] | None = None
         self._update_poll_job: str | None = None
         self._startup_update_job: str | None = None
+        self._update_dialog: UpdateDialog | None = None
         self._startup_cleanup_job: str | None = None
         self._grid_resize_job: str | None = None
         self._drag_tick_job: str | None = None
@@ -239,7 +245,7 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._startup_cleanup_job = self.after(350, self._run_startup_cleanup)
         if os.environ.get("BAZAAR_SKIN_LITE_DISABLE_UPDATE_CHECK") != "1":
             self._startup_update_job = self.after(
-                1500, lambda: self.check_updates_async(silent=True)
+                200, lambda: self.check_updates_async(silent=True, prompt_on_update=True)
             )
 
     def destroy(self) -> None:
@@ -2532,11 +2538,17 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
                     text_color=TEXT_SECONDARY,
                 )
 
-    def check_updates_async(self, *, silent: bool = False) -> None:
+    def check_updates_async(
+        self,
+        *,
+        silent: bool = False,
+        prompt_on_update: bool | None = None,
+    ) -> None:
         """Check GitHub Releases for a newer version in a background thread."""
         self._startup_update_job = None
         if self._checking_update:
             return
+        should_prompt = (not silent) if prompt_on_update is None else bool(prompt_on_update)
         self._checking_update = True
         self._pending_update_result = None
         if not silent:
@@ -2548,9 +2560,9 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 info = check_latest_release(current_version=APP_VERSION)
             except Exception as exc:
                 get_logger().info("检查更新失败 (silent=%s): %s", silent, exc)
-                self._pending_update_result = (silent, None, str(exc))
+                self._pending_update_result = (silent, should_prompt, None, str(exc))
             else:
-                self._pending_update_result = (silent, info, None)
+                self._pending_update_result = (silent, should_prompt, info, None)
 
         threading.Thread(target=_worker, daemon=True).start()
         self._schedule_update_poll()
@@ -2577,7 +2589,7 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.btn_check_update.configure(text="检查更新")
         self._update_buttons()
 
-        silent, info, err = pending
+        silent, should_prompt, info, err = pending
         if err is not None or info is None:
             if not silent:
                 self.status_label.configure(text="检查更新失败", text_color=TAG_WARN_TEXT)
@@ -2597,12 +2609,12 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self.update_pill.configure(text=f"发现新版 {info.tag_name}")
             if not self.update_pill.winfo_manager():
                 self.update_pill.pack(side="left", padx=(0, 8), before=self.deploy_badge)
-            if not silent:
-                self.status_label.configure(
-                    text=f"发现新版本 {info.tag_name}",
-                    text_color=TAG_DEPLOYED_TEXT,
-                )
-                UpdateDialog(self, info)
+            self.status_label.configure(
+                text=f"发现新版本 {info.tag_name}",
+                text_color=TAG_DEPLOYED_TEXT,
+            )
+            if should_prompt:
+                self._show_update_dialog(info, startup_prompt=silent)
         else:
             if not silent:
                 self.status_label.configure(
@@ -2614,6 +2626,23 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
                     f"当前版本 v{APP_VERSION} 已是最新（GitHub 最新版本：{info.tag_name}）。",
                     parent=self,
                 )
+
+    def _show_update_dialog(
+        self,
+        info: ReleaseUpdateInfo,
+        *,
+        startup_prompt: bool = False,
+    ) -> None:
+        if self._update_dialog is not None:
+            try:
+                if self._update_dialog.winfo_exists():
+                    self._update_dialog.lift()
+                    self._update_dialog.focus_force()
+                    return
+            except Exception:
+                pass
+            self._update_dialog = None
+        self._update_dialog = UpdateDialog(self, info, startup_prompt=startup_prompt)
 
     def _open_skin_store(self) -> None:
         if self._store_dialog is not None:
@@ -2633,7 +2662,7 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
     def _open_available_update(self) -> None:
         if self._available_update is not None:
-            UpdateDialog(self, self._available_update)
+            self._show_update_dialog(self._available_update, startup_prompt=False)
         else:
             self.check_updates_async(silent=False)
 
@@ -2681,6 +2710,7 @@ def _run_self_check(output_file: Path | None = None) -> int:
     import UnityPy  # noqa: F401
     from core.app_logging import get_logger as _get_logger  # noqa: F401
     from core.portrait_3d_generator import generate_3d_portrait_assets as _gen_3d  # noqa: F401
+    from core.single_instance import SingleInstanceGuard as _SingleGuard  # noqa: F401
     from core.skin_store import fetch_skin_catalog as _fetch_store  # noqa: F401
     from core.spine_gl_renderer import SpineGLRenderer  # noqa: F401
     from core.spine_runtime import SpineSkeletonRuntime  # noqa: F401
@@ -2737,14 +2767,41 @@ def _run_self_check(output_file: Path | None = None) -> int:
     return 0 if report["ok"] else 1
 
 
+def _register_main_window_hwnd(app: BazaarSkinLiteApp, guard: SingleInstanceGuard) -> None:
+    try:
+        if not app.winfo_exists():
+            return
+        app.update_idletasks()
+        frame_hex = app.wm_frame()
+        hwnd = int(frame_hex, 16) if frame_hex else int(app.winfo_id())
+        guard.register_window(hwnd)
+    except Exception:
+        pass
+
+
 def main() -> int:
     if "--self-check" in sys.argv:
         idx = sys.argv.index("--self-check")
         out = Path(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) else None
         return _run_self_check(out)
-    get_logger().info("启动 %s", APP_TITLE)
-    app = BazaarSkinLiteApp()
-    app.mainloop()
+
+    guard: SingleInstanceGuard | None = None
+    if os.environ.get("BAZAAR_SKIN_LITE_ALLOW_MULTI_INSTANCE") != "1":
+        guard = SingleInstanceGuard()
+        if not guard.acquire():
+            guard.focus_existing_window(fallback_title=APP_TITLE)
+            get_logger().info("检测到程序已在运行，已激活现有窗口并退出重复启动进程。")
+            return 0
+        set_active_guard(guard)
+
+    get_logger().info("启动 %s v%s", APP_TITLE, APP_VERSION)
+    try:
+        app = BazaarSkinLiteApp()
+        if guard is not None:
+            app.after(60, lambda g=guard: _register_main_window_hwnd(app, g))
+        app.mainloop()
+    finally:
+        release_active_instance()
     return 0
 
 

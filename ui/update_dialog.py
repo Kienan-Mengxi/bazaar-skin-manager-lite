@@ -12,12 +12,14 @@ from tkinter import messagebox
 import customtkinter as ctk
 
 from core.app_logging import get_logger
+from core.single_instance import release_active_instance
 from core.updater import (
     APP_VERSION,
     ReleaseUpdateInfo,
     download_release_exe,
     is_frozen_exe,
     launch_self_replace_updater,
+    summarize_release_notes,
 )
 from ui.theme import (
     ACCENT_BLUE,
@@ -47,17 +49,28 @@ def _format_mb(num_bytes: int) -> str:
 class UpdateDialog(ctk.CTkToplevel):
     """Modal dialog presenting GitHub Release notes and one-click download/replace."""
 
-    def __init__(self, parent, info: ReleaseUpdateInfo) -> None:
+    def __init__(
+        self,
+        parent,
+        info: ReleaseUpdateInfo,
+        *,
+        startup_prompt: bool = False,
+    ) -> None:
         super().__init__(parent)
         self.parent_app = parent
         self.info = info
+        self.startup_prompt = bool(startup_prompt)
         self._downloading = False
         self._cancel_requested = False
         self._progress_state: tuple[int, int] = (0, info.asset_size)
         self._download_result: tuple[Path | None, str | None] | None = None
         self._poll_job: str | None = None
 
-        self.title(f"发现新版本 {info.tag_name}")
+        self.title(
+            f"发现新版本 {info.tag_name} — 是否立即更新？"
+            if self.startup_prompt
+            else f"发现新版本 {info.tag_name}"
+        )
         self.geometry("560x440")
         self.minsize(500, 380)
         self.configure(fg_color=BG_ROOT)
@@ -67,6 +80,8 @@ class UpdateDialog(ctk.CTkToplevel):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self._build_ui()
+        self.lift()
+        self.focus_force()
 
     def _build_ui(self) -> None:
         self.grid_columnconfigure(0, weight=1)
@@ -79,8 +94,12 @@ class UpdateDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             header,
-            text=f"发现新版本：{self.info.tag_name}",
-            font=(FONT_FAMILY, 17, "bold"),
+            text=(
+                f"检测到新版本 {self.info.tag_name}，此次是否需要更新？"
+                if self.startup_prompt
+                else f"发现新版本：{self.info.tag_name}"
+            ),
+            font=(FONT_FAMILY, 16, "bold"),
             text_color=TEXT_PRIMARY,
             anchor="w",
         ).grid(row=0, column=0, sticky="w")
@@ -132,7 +151,7 @@ class UpdateDialog(ctk.CTkToplevel):
             border_width=0,
         )
         self.notes_box.grid(row=0, column=0, sticky="nsew", padx=10, pady=10)
-        notes_text = self.info.body or "该版本包含稳定性与体验更新，建议升级至最新版本。"
+        notes_text = summarize_release_notes(self.info.body)
         self.notes_box.insert("1.0", notes_text)
         self.notes_box.configure(state="disabled")
 
@@ -185,7 +204,7 @@ class UpdateDialog(ctk.CTkToplevel):
 
         self.btn_cancel = ctk.CTkButton(
             right_btns,
-            text="稍后提醒",
+            text="取消",
             width=88,
             height=34,
             font=(FONT_FAMILY, 12),
@@ -202,8 +221,8 @@ class UpdateDialog(ctk.CTkToplevel):
         can_direct_download = bool(self.info.download_url)
         self.btn_download = ctk.CTkButton(
             right_btns,
-            text="立即下载并更新" if is_frozen_exe() else "下载新版 EXE",
-            width=136,
+            text="立即更新" if is_frozen_exe() else "立即更新（下载 EXE）",
+            width=136 if is_frozen_exe() else 164,
             height=34,
             font=(FONT_FAMILY, 12, "bold"),
             fg_color=ACCENT_BLUE if can_direct_download else BG_CARD,
@@ -317,7 +336,7 @@ class UpdateDialog(ctk.CTkToplevel):
                 state="normal",
                 text="重试下载",
             )
-            self.btn_cancel.configure(text="稍后提醒")
+            self.btn_cancel.configure(text="取消")
             self.status_label.configure(text=f"下载失败：{err}", text_color=DANGER_TEXT)
             if not self._cancel_requested:
                 messagebox.showerror(
@@ -368,6 +387,7 @@ class UpdateDialog(ctk.CTkToplevel):
 
         self.destroy()
         self.parent_app.destroy()
+        release_active_instance()
         try:
             from core.app_logging import close_logger
 
