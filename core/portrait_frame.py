@@ -83,6 +83,76 @@ def build_arched_portrait_mask(
     return mask.resize(size, Image.Resampling.LANCZOS)
 
 
+def build_open_top_portrait_mask(
+    size: tuple[int, int],
+    *,
+    supersample: int = 4,
+) -> Image.Image:
+    """Return an antialiased L-mode mask clipped on left/bottom/right with the top arch left open (3D pop-out)."""
+    width, height = size
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid portrait image size: {size}")
+    w = float(width * supersample)
+    h = float(height * supersample)
+    sx = w / REF_SIZE
+    sy = h / REF_SIZE
+    left = INNER_LEFT * sx
+    right = INNER_RIGHT * sx
+    bottom = INNER_BOTTOM * sy
+    r_bot = BOTTOM_CORNER_RADIUS * min(sx, sy)
+
+    pts: list[tuple[float, float]] = [
+        (left, 0.0),
+        (right, 0.0),
+        (right, bottom - r_bot),
+    ]
+    for i in range(1, 17):
+        ang = (math.pi * 0.5) * (i / 16.0)
+        pts.append(
+            (
+                right - r_bot + r_bot * math.cos(ang),
+                bottom - r_bot + r_bot * math.sin(ang),
+            )
+        )
+    pts.append((left + r_bot, bottom))
+    for i in range(1, 17):
+        ang = math.pi * 0.5 + (math.pi * 0.5) * (i / 16.0)
+        pts.append(
+            (
+                left + r_bot + r_bot * math.cos(ang),
+                bottom - r_bot + r_bot * math.sin(ang),
+            )
+        )
+    pts.append((left, 0.0))
+
+    mask = Image.new("L", (int(w), int(h)), 0)
+    ImageDraw.Draw(mask).polygon(pts, fill=255)
+    return mask.resize(size, Image.Resampling.LANCZOS)
+
+
+def has_transparent_portrait_backdrop(source: Image.Image) -> bool:
+    """Detect whether a portrait image is a transparent cutout suitable for 3D open-top pop-out."""
+    rgba = source.convert("RGBA")
+    w, h = rgba.size
+    if w < 16 or h < 16:
+        return False
+    alpha = rgba.getchannel("A")
+    # Sample top corners & top edge band: cutouts have transparent upper corners/sky
+    band_h = max(4, int(h * 0.10))
+    samples = [
+        alpha.getpixel((2, 2)),
+        alpha.getpixel((w - 3, 2)),
+        alpha.getpixel((int(w * 0.12), 2)),
+        alpha.getpixel((int(w * 0.88), 2)),
+        alpha.getpixel((2, band_h)),
+        alpha.getpixel((w - 3, band_h)),
+        alpha.getpixel((int(w * 0.12), band_h)),
+        alpha.getpixel((int(w * 0.88), band_h)),
+    ]
+    transparent_count = sum(1 for a in samples if a < 24)
+    return transparent_count >= 6
+
+
 def transform_image_on_canvas(
     source: Image.Image,
     *,
@@ -115,10 +185,18 @@ def transform_image_on_canvas(
     return canvas
 
 
-def apply_arched_portrait_mask(source: Image.Image) -> Image.Image:
-    """Clip an RGBA image to the in-match arched portrait frame while preserving existing alpha."""
+def apply_arched_portrait_mask(
+    source: Image.Image,
+    *,
+    pop_out_top: bool = False,
+) -> Image.Image:
+    """Clip an RGBA image to the in-match portrait frame (closed arch or open-top 3D pop-out)."""
     image = source.convert("RGBA")
-    mask = build_arched_portrait_mask(image.size)
+    mask = (
+        build_open_top_portrait_mask(image.size)
+        if pop_out_top
+        else build_arched_portrait_mask(image.size)
+    )
     image.putalpha(ImageChops.multiply(image.getchannel("A"), mask))
     return image
 
@@ -129,8 +207,9 @@ def apply_portrait_transform_and_clip(
     offset_x: float = 0.0,
     offset_y: float = 0.0,
     scale: float = 1.0,
+    pop_out_top: bool = False,
 ) -> Image.Image:
-    """Apply user position/scale transform then clip cleanly to the arched inner frame."""
+    """Apply user position/scale transform then clip cleanly to the portrait frame."""
     transformed = transform_image_on_canvas(
         source,
         offset_x=offset_x,
@@ -138,7 +217,7 @@ def apply_portrait_transform_and_clip(
         scale=scale,
         anchor=(0.5, 0.5),
     )
-    return apply_arched_portrait_mask(transformed)
+    return apply_arched_portrait_mask(transformed, pop_out_top=pop_out_top)
 
 
 def render_portrait_preview_with_frame(
@@ -148,10 +227,17 @@ def render_portrait_preview_with_frame(
     offset_y: float = 0.0,
     scale: float = 1.0,
     preview_size: int = 360,
+    pop_out_top: bool = False,
+    background_image: Image.Image | None = None,
 ) -> Image.Image:
-    """Render an interactive dark-theme preview showing the clipped portrait + arch guide."""
+    """Render an interactive dark-theme preview showing the clipped portrait + arch guide.
+
+    When ``pop_out_top`` is True, draws the optional ``background_image`` inside the
+    closed arch, then the gold arch frame, and finally the open-top character ON TOP
+    of the arch to faithfully preview the in-game 3D pop-out layering.
+    """
     canvas = Image.new("RGBA", (preview_size, preview_size), (19, 24, 34, 255))
-    # Subtle dark checkerboard inside the arched area
+    # Subtle dark checkerboard inside the preview area
     draw = ImageDraw.Draw(canvas, "RGBA")
     tile = 16
     for y in range(0, preview_size, tile):
@@ -159,7 +245,17 @@ def render_portrait_preview_with_frame(
             if ((x // tile) + (y // tile)) % 2:
                 draw.rectangle([x, y, x + tile, y + tile], fill=(24, 30, 42, 255))
 
-    # Draw dim ghost of unclipped image so user sees what lies outside the arch
+    arch_mask = build_arched_portrait_mask((preview_size, preview_size), supersample=2)
+
+    # Layer 1: Optional portrait_background clipped to the closed inner arch
+    if background_image is not None:
+        bg_resized = background_image.convert("RGBA").resize(
+            (preview_size, preview_size), Image.Resampling.LANCZOS
+        )
+        bg_resized.putalpha(ImageChops.multiply(bg_resized.getchannel("A"), arch_mask))
+        canvas.alpha_composite(bg_resized)
+
+    # Transform foreground portrait
     transformed = transform_image_on_canvas(
         source,
         offset_x=offset_x,
@@ -171,16 +267,27 @@ def render_portrait_preview_with_frame(
     ghost.putalpha(ghost.getchannel("A").point(lambda a: int(a * 0.22)))
     canvas.alpha_composite(ghost)
 
-    # Composite crisp arch-clipped portrait on top
-    mask = build_arched_portrait_mask((preview_size, preview_size), supersample=2)
-    clipped = transformed.copy()
-    clipped.putalpha(ImageChops.multiply(clipped.getchannel("A"), mask))
-    canvas.alpha_composite(clipped)
-
-    # Draw warm gold-orange frame outline matching The Bazaar's in-match hero frame
     pts = _arch_outline_points(float(preview_size), float(preview_size))
     pts.append(pts[0])
-    draw.line(pts, fill=(245, 158, 11, 230), width=3)
+
+    if pop_out_top:
+        # Layer 2 (behind character): Gold-orange arch frame
+        draw = ImageDraw.Draw(canvas, "RGBA")
+        draw.line(pts, fill=(180, 108, 12, 235), width=7)
+        draw.line(pts, fill=(245, 168, 28, 245), width=3)
+
+        # Layer 3 (in front of arch): Open-top 3D pop-out character
+        fg_mask = build_open_top_portrait_mask((preview_size, preview_size), supersample=2)
+        clipped = transformed.copy()
+        clipped.putalpha(ImageChops.multiply(clipped.getchannel("A"), fg_mask))
+        canvas.alpha_composite(clipped)
+    else:
+        # Standard closed-arch clip with frame drawn on top
+        clipped = transformed.copy()
+        clipped.putalpha(ImageChops.multiply(clipped.getchannel("A"), arch_mask))
+        canvas.alpha_composite(clipped)
+        draw = ImageDraw.Draw(canvas, "RGBA")
+        draw.line(pts, fill=(245, 158, 11, 230), width=3)
     return canvas
 
 
@@ -228,16 +335,23 @@ def clip_portrait_file_in_place(
     offset_x: float = 0.0,
     offset_y: float = 0.0,
     scale: float = 1.0,
+    pop_out_top: bool | None = None,
 ) -> bool:
-    """Apply optional position/scale transform and arched clipping to a PNG file in place."""
+    """Apply optional position/scale transform and arched/open-top clipping to a PNG file in place."""
     if not path.is_file():
         return False
     with Image.open(path) as loaded:
+        use_pop_out = (
+            has_transparent_portrait_backdrop(loaded)
+            if pop_out_top is None
+            else bool(pop_out_top)
+        )
         clipped = apply_portrait_transform_and_clip(
             loaded,
             offset_x=offset_x,
             offset_y=offset_y,
             scale=scale,
+            pop_out_top=use_pop_out,
         )
     clipped.save(path, format="PNG")
     return True

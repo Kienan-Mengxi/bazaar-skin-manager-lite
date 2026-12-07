@@ -915,7 +915,24 @@ class LiteSkinService:
         s_cfg = transforms.get("standing_overlay") or {}
 
         portrait_path = ws.visual_path("portrait_gameplay")
+        portrait_background_path = ws.visual_path("portrait_background")
         standing_path = ws.visual_path("standing_overlay")
+
+        portrait_auto_pop_out = False
+        if portrait_path is not None and portrait_path.is_file():
+            try:
+                from PIL import Image
+                from portrait_frame import has_transparent_portrait_backdrop
+
+                with Image.open(portrait_path) as _pim:
+                    portrait_auto_pop_out = has_transparent_portrait_backdrop(_pim)
+            except Exception:
+                portrait_auto_pop_out = False
+        portrait_pop_out = (
+            bool(p_cfg["pop_out_top"])
+            if "pop_out_top" in p_cfg and p_cfg["pop_out_top"] is not None
+            else portrait_auto_pop_out
+        )
 
         return {
             "pack_id": pack_id,
@@ -927,10 +944,13 @@ class LiteSkinService:
             "scene_auto_normalize": self.scene_auto_normalize,
             "has_portrait": portrait_path is not None,
             "portrait_path": portrait_path,
+            "portrait_background_path": portrait_background_path,
             "portrait": {
                 "offset_x": float(p_cfg.get("offset_x", 0.0)),
                 "offset_y": float(p_cfg.get("offset_y", 0.0)),
                 "scale": float(p_cfg.get("scale", 1.0)),
+                "pop_out_top": portrait_pop_out,
+                "default_pop_out_top": portrait_auto_pop_out,
             },
             "has_standing": standing_path is not None,
             "standing_path": standing_path,
@@ -1187,6 +1207,12 @@ class LiteSkinService:
                 "offset_y": round(max(-600.0, min(600.0, float(portrait.get("offset_y", 0.0)))), 1),
                 "scale": round(p_scale, 3),
             }
+            if "pop_out_top" in portrait and portrait["pop_out_top"] is not None:
+                new_portrait["pop_out_top"] = bool(portrait["pop_out_top"])
+            elif "pop_out_top" in (transforms.get("portrait_gameplay") or {}):
+                new_portrait["pop_out_top"] = bool(
+                    (transforms.get("portrait_gameplay") or {})["pop_out_top"]
+                )
             if transforms.get("portrait_gameplay") != new_portrait:
                 base_changed = True
             transforms["portrait_gameplay"] = new_portrait

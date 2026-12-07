@@ -1639,6 +1639,7 @@ class StudioWorkspace:
                         offset_x=float(p_cfg.get("offset_x", 0.0)),
                         offset_y=float(p_cfg.get("offset_y", 0.0)),
                         scale=float(p_cfg.get("scale", 1.0)),
+                        pop_out_top=p_cfg.get("pop_out_top"),
                     )
                 standing_overlay = workspace.visual_path("standing_overlay")
                 if standing_overlay is not None:

@@ -334,9 +334,15 @@ class LiteSkinServiceTests(unittest.TestCase):
         self.assertEqual(validate_pack(info.workspace_dir), [])
 
     def test_arched_portrait_clipping_geometry(self) -> None:
-        from core.portrait_frame import apply_arched_portrait_mask, clip_portrait_file_in_place
+        from core.portrait_frame import (
+            apply_arched_portrait_mask,
+            clip_portrait_file_in_place,
+            has_transparent_portrait_backdrop,
+            render_portrait_preview_with_frame,
+        )
 
         solid = Image.new("RGBA", (1024, 1024), (200, 120, 80, 255))
+        self.assertFalse(has_transparent_portrait_backdrop(solid))
         clipped = apply_arched_portrait_mask(solid)
         # Above arch peak & top-left/top-right shoulder corners must be transparent
         self.assertEqual(clipped.getpixel((512, 100))[3], 0)
@@ -351,6 +357,20 @@ class LiteSkinServiceTests(unittest.TestCase):
         self.assertEqual(clipped.getpixel((512, 512))[3], 255)
         self.assertEqual(clipped.getpixel((200, 400))[3], 255)
         self.assertEqual(clipped.getpixel((824, 400))[3], 255)
+
+        # 3D open-top pop-out mode keeps top open while still clipping left/right/bottom
+        cutout = Image.new("RGBA", (1024, 1024), (0, 0, 0, 0))
+        from PIL import ImageDraw as _ID
+        _ID.Draw(cutout).rectangle((300, 40, 720, 1000), fill=(255, 180, 200, 255))
+        self.assertTrue(has_transparent_portrait_backdrop(cutout))
+        pop_clipped = apply_arched_portrait_mask(cutout, pop_out_top=True)
+        self.assertEqual(pop_clipped.getpixel((512, 80))[3], 255)
+        self.assertEqual(pop_clipped.getpixel((512, 980))[3], 0)
+        self.assertEqual(pop_clipped.getpixel((30, 512))[3], 0)
+        preview_3d = render_portrait_preview_with_frame(
+            cutout, pop_out_top=True, background_image=solid, preview_size=256
+        )
+        self.assertEqual(preview_3d.size, (256, 256))
 
         # Verify file-level clip + build_pack + validate_pack on real pack
         archive = _find_sample_spine_zip("ines")

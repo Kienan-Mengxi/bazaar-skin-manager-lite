@@ -215,10 +215,19 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self.portrait_x = float(pt["offset_x"])
         self.portrait_y = float(pt["offset_y"])
         self.portrait_scale = float(pt["scale"])
+        self.portrait_default_pop_out = bool(pt.get("default_pop_out_top", False))
+        self.portrait_pop_out_var = ctk.BooleanVar(
+            value=bool(pt.get("pop_out_top", self.portrait_default_pop_out))
+        )
         self._portrait_src: Image.Image | None = None
         if placement["portrait_path"] and Path(placement["portrait_path"]).is_file():
             with Image.open(placement["portrait_path"]) as loaded:
                 self._portrait_src = loaded.convert("RGBA")
+        self._portrait_bg_src: Image.Image | None = None
+        bg_pt = placement.get("portrait_background_path")
+        if bg_pt and Path(bg_pt).is_file():
+            with Image.open(bg_pt) as loaded_pbg:
+                self._portrait_bg_src = loaded_pbg.convert("RGBA")
 
         # Standing state
         st = placement["standing"]
@@ -279,6 +288,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             round(self.portrait_x, 1),
             round(self.portrait_y, 1),
             round(self.portrait_scale, 3),
+            bool(self.portrait_pop_out_var.get()),
             round(self.standing_x, 1),
             round(self.standing_y, 1),
             round(self.standing_scale, 3),
@@ -747,6 +757,20 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             font=(FONT_FAMILY, 11),
             text_color=TEXT_MUTED,
             anchor="w",
+        )
+        self.chk_portrait_pop_out = ctk.CTkCheckBox(
+            ctrl_card,
+            text="顶部破框（类 3D 立体，仅建议透明底人物头像开启）",
+            variable=self.portrait_pop_out_var,
+            font=(FONT_FAMILY, 11),
+            text_color=TEXT_PRIMARY,
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER,
+            border_color=BORDER_SUBTLE,
+            checkbox_width=16,
+            checkbox_height=16,
+            corner_radius=4,
+            command=self._on_portrait_pop_out_toggled,
         )
 
     def _build_voice_section(self) -> None:
@@ -1265,10 +1289,28 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         elif self.pack.deployed:
             self._show_live_status("✓ 已保存设置（重新一键安装/重启游戏后生效）", color=TAG_WARN_TEXT)
 
+    def _on_portrait_pop_out_toggled(self) -> None:
+        if self.current_tab == self.TAB_PORTRAIT:
+            self._update_portrait_hint()
+            self._schedule_render()
+
+    def _update_portrait_hint(self) -> None:
+        if bool(self.portrait_pop_out_var.get()):
+            self.preview_hint.configure(
+                text="顶部破框 (3D) 已开启 · 头顶/发饰可探出金框上方，左/下/右仍紧贴框内",
+                text_color=TAG_HERO_TEXT,
+            )
+        else:
+            self.preview_hint.configure(
+                text="左键拖动 · 滚轮缩放 · 方向键微调（橙框内为游戏实机显示区域）",
+                text_color=TEXT_MUTED,
+            )
+
     def _switch_tab(self, tab: str) -> None:
         self.current_tab = tab
         self._sync_controls_from_state()
         if tab == self.TAB_SPINE:
+            self.chk_portrait_pop_out.grid_forget()
             self.scene_bar.grid(row=self._scene_bar_row, column=0, sticky="ew", pady=(0, 8))
             self.anim_label.grid(row=1, column=3, padx=(4, 8), pady=(4, 8), sticky="w")
             self.anim_menu.grid(row=1, column=4, columnspan=2, sticky="w", pady=(4, 8))
@@ -1290,11 +1332,12 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             self.pvp_anim_menu.grid_forget()
             self.pvp_anim_hint.grid_forget()
             if tab == self.TAB_PORTRAIT:
-                self.preview_hint.configure(
-                    text="左键拖动 · 滚轮缩放 · 方向键微调（橙框内为游戏实机显示区域）",
-                    text_color=TEXT_MUTED,
+                self.chk_portrait_pop_out.grid(
+                    row=1, column=3, columnspan=3, padx=(4, 14), pady=(4, 12), sticky="w"
                 )
+                self._update_portrait_hint()
             else:
+                self.chk_portrait_pop_out.grid_forget()
                 self.preview_hint.configure(
                     text="左键拖动 · 滚轮缩放 · 方向键微调",
                     text_color=TEXT_MUTED,
@@ -1434,6 +1477,8 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                 }
         elif self.current_tab == self.TAB_PORTRAIT:
             self.portrait_x, self.portrait_y, self.portrait_scale = 0.0, 0.0, 1.0
+            self.portrait_pop_out_var.set(self.portrait_default_pop_out)
+            self._update_portrait_hint()
         else:
             self.standing_x, self.standing_y, self.standing_scale = 0.0, 0.0, 1.0
         self._sync_controls_from_state()
@@ -1784,6 +1829,8 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             offset_y=self.portrait_y,
             scale=self.portrait_scale,
             preview_size=side,
+            pop_out_top=bool(self.portrait_pop_out_var.get()),
+            background_image=self._portrait_bg_src,
         )
         frame.alpha_composite(preview, ((width - side) // 2, (height - side) // 2))
         return frame
@@ -2146,6 +2193,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                             "offset_x": self.portrait_x,
                             "offset_y": self.portrait_y,
                             "scale": self.portrait_scale,
+                            "pop_out_top": bool(self.portrait_pop_out_var.get()),
                         }
                         if self.placement["has_portrait"]
                         else None
