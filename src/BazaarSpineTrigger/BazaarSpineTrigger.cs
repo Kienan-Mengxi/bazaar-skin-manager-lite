@@ -18,7 +18,7 @@ namespace BazaarSpineTrigger
     {
         public const string PluginGuid = "bazaar-skin-lite.spine-pvp-trigger";
         public const string PluginName = "Bazaar Spine PvP Trigger";
-        public const string PluginVersion = "1.6.0";
+        public const string PluginVersion = "1.6.1";
 
         internal static BepInEx.Logging.ManualLogSource Log;
         internal static Plugin Instance;
@@ -1591,6 +1591,22 @@ namespace BazaarSpineTrigger
             transform.localPosition = OrigLocalPosition;
             transform.localScale = OrigLocalScale;
         }
+
+        private void LateUpdate()
+        {
+            if (!Captured || !IsLocalPlayer)
+            {
+                return;
+            }
+            // Prevent original left-facing hero prefabs (Mak/Pygmalien/Stelle/Karnok)
+            // or PvP transition timelines from horizontally mirroring the local player's custom skin.
+            if (transform.lossyScale.x < 0f)
+            {
+                Vector3 s = transform.localScale;
+                s.x = -s.x;
+                transform.localScale = s;
+            }
+        }
     }
 
     internal static class ScenePlacementHelper
@@ -1792,8 +1808,17 @@ namespace BazaarSpineTrigger
             float dx = rule.OffsetX * WorldUnitsPerUiUnit;
             float dy = rule.OffsetY * WorldUnitsPerUiUnit;
 
+            // Official prefabs for Mak/Pygmalien/Stelle/Karnok use negative localScale.x
+            // in PvpScreen (and Karnok in EndOfDay/EndOfGame) to flip left-facing vanilla art.
+            // Keep the local player's custom Spine skin un-mirrored (world lossyScale.x > 0).
+            float parentSignX =
+                (anchor.transform.parent != null && anchor.transform.parent.lossyScale.x < 0f)
+                    ? -1f
+                    : 1f;
+            float unmirroredScaleX = Math.Abs(anchor.OrigLocalScale.x) * finalMult * parentSignX;
+
             Vector3 newScale = new Vector3(
-                anchor.OrigLocalScale.x * finalMult,
+                unmirroredScaleX,
                 anchor.OrigLocalScale.y * finalMult,
                 anchor.OrigLocalScale.z);
             Vector3 newPos = new Vector3(
@@ -1806,13 +1831,14 @@ namespace BazaarSpineTrigger
 
             string logKey = string.Format(
                 CultureInfo.InvariantCulture,
-                "{0}|{1}|{2:F3}|{3:F2}|{4:F2}|{5:F3}",
+                "{0}|{1}|{2:F3}|{3:F2}|{4:F2}|{5:F3}|{6:F4}",
                 anchor.Prefix,
                 anchor.PlacementName,
                 baseMult,
                 rule.OffsetX,
                 rule.OffsetY,
-                rule.ScaleMultiplier);
+                rule.ScaleMultiplier,
+                newScale.x);
             if (!string.Equals(anchor.LastLoggedKey, logKey, StringComparison.Ordinal))
             {
                 anchor.LastLoggedKey = logKey;
@@ -1820,11 +1846,12 @@ namespace BazaarSpineTrigger
                 {
                     Plugin.Log.LogInfo(string.Format(
                         CultureInfo.InvariantCulture,
-                        "ScenePlacement {0}.{1}: origPos=({2:F2},{3:F2}) origScale={4:F4} norm={5:F3} user=({6:F1},{7:F1},{8:F2}x) -> pos=({9:F2},{10:F2}) scale={11:F4}",
+                        "ScenePlacement {0}.{1}: origPos=({2:F2},{3:F2}) origScale=({4:F4},{5:F4}) norm={6:F3} user=({7:F1},{8:F1},{9:F2}x) -> pos=({10:F2},{11:F2}) scale=({12:F4},{13:F4})",
                         anchor.Prefix,
                         anchor.PlacementName,
                         anchor.OrigLocalPosition.x,
                         anchor.OrigLocalPosition.y,
+                        anchor.OrigLocalScale.x,
                         anchor.OrigLocalScale.y,
                         baseMult,
                         rule.OffsetX,
@@ -1832,6 +1859,7 @@ namespace BazaarSpineTrigger
                         rule.ScaleMultiplier,
                         newPos.x,
                         newPos.y,
+                        newScale.x,
                         newScale.y));
                 }
             }
