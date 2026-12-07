@@ -596,9 +596,10 @@ class LiteSkinServiceTests(unittest.TestCase):
         self.assertFalse(cfg_p.is_file())
 
         # Verify pvp_player_only=True installs plugin + @pvp_player_only=1 + @orig_dir
-        # even when no PvP intro animation is configured
+        # even when no PvP intro animation or scene placement override is configured
         req_no_pvp = dict(req)
         req_no_pvp["pvp_animation"] = ""
+        req_no_pvp.pop("scene_placements", None)
         rec_only = sync_spine_trigger_plugin(
             fake_game, [req_no_pvp], pvp_player_only=True
         )
