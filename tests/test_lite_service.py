@@ -372,6 +372,25 @@ class LiteSkinServiceTests(unittest.TestCase):
         )
         self.assertEqual(preview_3d.size, (256, 256))
 
+        # Verify animated portrait sprite-sheet transform & open-top clipping
+        from core.portrait_frame import clip_portrait_sheet_in_place
+
+        sheet_p = Path(self._tmp.name) / "anim_sheet.png"
+        sheet_img = Image.new("RGBA", (256, 256), (255, 180, 200, 255))
+        sheet_img.save(sheet_p, format="PNG")
+        self.assertFalse(
+            clip_portrait_sheet_in_place(sheet_p, cols=2, rows=2, frames=4, pop_out_top=True)
+        )
+        self.assertTrue(
+            clip_portrait_sheet_in_place(
+                sheet_p, cols=2, rows=2, frames=4, offset_y=-10.0, pop_out_top=True
+            )
+        )
+        with Image.open(sheet_p) as s_out:
+            # Top of cell (0,0) stays open; bottom border of cell (0,0) clipped
+            self.assertEqual(s_out.getpixel((64, 10))[3], 255)
+            self.assertEqual(s_out.getpixel((64, 124))[3], 0)
+
         # Verify file-level clip + build_pack + validate_pack on real pack
         archive = _find_sample_spine_zip("ines")
         if archive is not None:
@@ -1600,6 +1619,32 @@ class LiteSkinServiceTests(unittest.TestCase):
                 os.environ.pop("BAZAAR_SKIN_LITE_DATA_DIR", None)
             else:
                 os.environ["BAZAAR_SKIN_LITE_DATA_DIR"] = prev_env
+
+    def test_spine_pma_normalization(self) -> None:
+        from PIL import Image
+        from core.spine_manager_core import _ensure_single_pma, _premultiply
+
+        # 1. Straight-alpha texture -> premultiplied once
+        straight = Image.new("RGBA", (64, 64), (240, 200, 160, 128))
+        out_from_straight = _ensure_single_pma(straight, "page.png\nsize:64,64\n")
+        r, g, b, a = out_from_straight.getpixel((10, 10))
+        self.assertEqual(a, 128)
+        self.assertAlmostEqual(r, round(240 * 128 / 255), delta=2)
+        self.assertAlmostEqual(g, round(200 * 128 / 255), delta=2)
+
+        # 2. Already single-PMA texture -> kept untouched (NO double-premultiply!)
+        single_pma = _premultiply(straight)
+        out_from_single = _ensure_single_pma(single_pma, "page.png\npma:true\n")
+        self.assertEqual(out_from_single.getpixel((10, 10)), single_pma.getpixel((10, 10)))
+
+        # 3. Corrupted double-PMA texture (a^2) -> repaired back to single-PMA (a^1)
+        double_pma = _premultiply(single_pma)
+        out_from_double = _ensure_single_pma(double_pma, "page.png\npma:true\n")
+        r2, g2, b2, a2 = out_from_double.getpixel((10, 10))
+        self.assertEqual(a2, 128)
+        self.assertAlmostEqual(r2, single_pma.getpixel((10, 10))[0], delta=3)
+        self.assertAlmostEqual(g2, single_pma.getpixel((10, 10))[1], delta=3)
+        self.assertLessEqual(max(r2, g2, b2), a2)
 
 
 if __name__ == "__main__":

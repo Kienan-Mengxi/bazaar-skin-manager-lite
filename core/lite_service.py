@@ -1024,6 +1024,7 @@ class LiteSkinService:
 
         rules: dict[str, str] = {}
         scene_rules: dict[tuple[str, str], dict[str, float]] = {}
+        portrait_anim_rules: dict[str, dict] = {}
         active_prefixes: set[str] = set()
 
         # Map deployed adapter_id -> prefix from spine_replacements record
@@ -1082,8 +1083,20 @@ class LiteSkinService:
                 del scene_rules[k]
             for sk, scfg in normalize_scene_placements(anim.get("scene_placements")).items():
                 scene_rules[(pfx, sk)] = scfg
+            deployed_dir = Path(str(p.get("path") or ""))
+            pa = ws.state.get("portrait_animation")
+            if isinstance(pa, dict) and pa.get("file") and deployed_dir.is_dir():
+                sheet_path = (deployed_dir / str(pa["file"])).resolve()
+                if sheet_path.is_file():
+                    portrait_anim_rules[pfx] = {
+                        "file": str(sheet_path),
+                        "cols": int(pa.get("cols", 1)),
+                        "rows": int(pa.get("rows", 1)),
+                        "frames": int(pa.get("frames", 1)),
+                        "fps": float(pa.get("fps", 12.0)),
+                    }
 
-        if not active_prefixes:
+        if not active_prefixes and not portrait_anim_rules:
             return False
 
         # Ensure trigger DLL is up to date when game is closed
@@ -1108,6 +1121,7 @@ class LiteSkinService:
             active_prefixes=active_prefixes,
             rules=rules,
             scene_rules=scene_rules,
+            portrait_anim_rules=portrait_anim_rules,
         )
         try:
             config_dest.parent.mkdir(parents=True, exist_ok=True)

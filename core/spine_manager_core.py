@@ -334,7 +334,7 @@ def _normalize_atlas_pages(atlas_path: Path, destination: Path) -> tuple[Path, P
             r"(?P<width>\d+)\s*,\s*(?P<height>\d+)(?P<suffix>\s*)$"
         )
         for index, (page, image) in enumerate(zip(pages, images)):
-            merged.alpha_composite(image, (0, y_offset))
+            merged.paste(image, (0, y_offset))
             lines = list(page.lines)
             if index == 0:
                 lines[0] = "atlas.png"
@@ -590,6 +590,99 @@ def _premultiply(image: Image.Image) -> Image.Image:
     )
 
 
+def _unpremultiply_once_to_pma(image: Image.Image) -> Image.Image:
+    """Undo one redundant premultiplication pass (a^2 -> a), clamping RGB <= A."""
+    rgba = image.convert("RGBA")
+    src = rgba.tobytes()
+    out = bytearray(len(src))
+    for i in range(0, len(src), 4):
+        a = src[i + 3]
+        if a == 0:
+            continue
+        if a == 255:
+            out[i] = src[i]
+            out[i + 1] = src[i + 1]
+            out[i + 2] = src[i + 2]
+            out[i + 3] = 255
+            continue
+        r = (src[i] * 255 + (a >> 1)) // a
+        g = (src[i + 1] * 255 + (a >> 1)) // a
+        b = (src[i + 2] * 255 + (a >> 1)) // a
+        out[i] = a if r > a else r
+        out[i + 1] = a if g > a else g
+        out[i + 2] = a if b > a else b
+        out[i + 3] = a
+    return Image.frombytes("RGBA", rgba.size, bytes(out))
+
+
+def _ensure_single_pma(image: Image.Image, atlas_text: str = "") -> Image.Image:
+    """Normalize any Spine atlas texture to clean single premultiplied alpha (RGB = C * A).
+
+    - Straight-alpha PNGs (max(R,G,B) > A on semi-transparent pixels) are premultiplied once.
+    - Already single-PMA PNGs (standard Arknights / Bazaar exports) are kept untouched to
+      prevent double-premultiplication dark seam lines ("合模线").
+    - Pre-corrupted double-PMA PNGs (where dividing by A once still keeps max(R,G,B) <= A)
+      are unpremultiplied once back to clean single PMA.
+    """
+    rgba = image.convert("RGBA")
+    data = rgba.tobytes()
+    total_pixels = len(data) // 4
+    # Sample ~120k pixels evenly across the texture for fast, accurate classification.
+    pixel_stride = max(1, total_pixels // 120000)
+    byte_step = pixel_stride * 4
+    semi = 0
+    orig_exceed = 0
+    un1_exceed = 0
+    for i in range(0, len(data), byte_step):
+        a = data[i + 3]
+        if 15 < a < 240:
+            semi += 1
+            r = data[i]
+            g = data[i + 1]
+            b = data[i + 2]
+            mx = r if r >= g else g
+            if b > mx:
+                mx = b
+            if mx > a + 3:
+                orig_exceed += 1
+            else:
+                mx_un1 = (mx * 255 + (a >> 1)) // a
+                if mx_un1 > a + 3:
+                    un1_exceed += 1
+
+    if semi < 32:
+        # Essentially binary alpha; trust atlas pma flag.
+        has_pma_flag = any(
+            line.strip().lower() == "pma:true" for line in atlas_text.splitlines()[:10]
+        )
+        return rgba if has_pma_flag else _premultiply(rgba)
+
+    orig_ratio = orig_exceed / float(semi)
+    if orig_ratio > 0.05:
+        LOGGER.info(
+            "spine_texture_pma_normalize mode=straight_to_pma semi=%d orig_exceed=%.1f%%",
+            semi,
+            orig_ratio * 100.0,
+        )
+        return _premultiply(rgba)
+
+    un1_ratio = un1_exceed / float(semi)
+    if semi >= 500 and un1_ratio <= 0.05:
+        LOGGER.info(
+            "spine_texture_pma_normalize mode=double_pma_repaired semi=%d un1_exceed=%.1f%%",
+            semi,
+            un1_ratio * 100.0,
+        )
+        return _unpremultiply_once_to_pma(rgba)
+
+    LOGGER.info(
+        "spine_texture_pma_normalize mode=already_single_pma semi=%d un1_exceed=%.1f%%",
+        semi,
+        un1_ratio * 100.0,
+    )
+    return rgba
+
+
 def _prepared_json(package: SpinePackage, placement: SpinePlacement) -> tuple[str, dict]:
     payload = json.loads(package.json_path.read_text(encoding="utf-8-sig"))
     animations = payload.get("animations") or {}
@@ -705,14 +798,15 @@ def patch_bundle(
         skeleton_text.m_Script = json_text
         skeleton_text.save()
 
+        raw_atlas_text = package.atlas_path.read_text(encoding="utf-8-sig")
         original_atlas.m_Script = _rewrite_atlas(
-            package.atlas_path.read_text(encoding="utf-8-sig"), target.prefix + ".png"
+            raw_atlas_text, target.prefix + ".png"
         )
         original_atlas.save()
 
         _, texture = _named(environment, "Texture2D", target.prefix)
         with Image.open(package.texture_path) as source_image:
-            expected = _premultiply(source_image)
+            expected = _ensure_single_pma(source_image, raw_atlas_text)
         texture.image = expected
         texture.save()
 

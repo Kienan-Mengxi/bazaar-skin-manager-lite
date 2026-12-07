@@ -17,7 +17,7 @@ namespace BazaarSpineTrigger
     {
         public const string PluginGuid = "bazaar-skin-lite.spine-pvp-trigger";
         public const string PluginName = "Bazaar Spine PvP Trigger";
-        public const string PluginVersion = "1.4.0";
+        public const string PluginVersion = "1.5.1";
 
         internal static BepInEx.Logging.ManualLogSource Log;
         internal static Plugin Instance;
@@ -27,6 +27,7 @@ namespace BazaarSpineTrigger
         private bool _loggedFallbackAudioListener;
         private float _nextAudioListenerCheck;
         private float _nextConfigHotReloadCheck;
+        private float _nextPortraitScanCheck;
 
         private void Awake()
         {
@@ -43,7 +44,8 @@ namespace BazaarSpineTrigger
                 Logger.LogInfo(
                     "BazaarSpineTrigger v" + PluginVersion + " ready (" + TriggerConfig.RuleCount +
                     " PvP rule(s), " + TriggerConfig.SceneRuleCount +
-                    " scene rule(s), autoNormalize=" + TriggerConfig.AutoNormalizeScenes +
+                    " scene rule(s), " + TriggerConfig.PortraitAnimRuleCount +
+                    " portrait anim(s), autoNormalize=" + TriggerConfig.AutoNormalizeScenes +
                     ", pvpPlayerOnly=" + TriggerConfig.PvpPlayerOnly + ").");
             }
             catch (Exception ex)
@@ -71,6 +73,11 @@ namespace BazaarSpineTrigger
                 {
                     ScenePlacementHelper.ReapplyAllLive();
                 }
+            }
+            if (AnimatedPortraitHelper.HasRegisteredSprites && Time.unscaledTime >= _nextPortraitScanCheck)
+            {
+                _nextPortraitScanCheck = Time.unscaledTime + 0.30f;
+                AnimatedPortraitHelper.ScanAndAttach();
             }
         }
 
@@ -204,6 +211,15 @@ namespace BazaarSpineTrigger
         }
     }
 
+    internal struct PortraitAnimRule
+    {
+        public string FilePath;
+        public int Cols;
+        public int Rows;
+        public int FrameCount;
+        public float Fps;
+    }
+
     internal static class TriggerConfig
     {
         private static readonly object Sync = new object();
@@ -211,6 +227,8 @@ namespace BazaarSpineTrigger
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, ScenePlacementRule> SceneRules =
             new Dictionary<string, ScenePlacementRule>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, PortraitAnimRule> PortraitAnimRules =
+            new Dictionary<string, PortraitAnimRule>(StringComparer.OrdinalIgnoreCase);
         private static readonly HashSet<string> ActivePrefixes =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -238,6 +256,17 @@ namespace BazaarSpineTrigger
                 lock (Sync)
                 {
                     return SceneRules.Count;
+                }
+            }
+        }
+
+        public static int PortraitAnimRuleCount
+        {
+            get
+            {
+                lock (Sync)
+                {
+                    return PortraitAnimRules.Count;
                 }
             }
         }
@@ -286,6 +315,7 @@ namespace BazaarSpineTrigger
                 return Rules.Count > 0 ||
                     _pvpPlayerOnly ||
                     SceneRules.Count > 0 ||
+                    PortraitAnimRules.Count > 0 ||
                     (_autoNormalizeScenes && ActivePrefixes.Count > 0);
             }
         }
@@ -334,6 +364,84 @@ namespace BazaarSpineTrigger
                 }
             }
             return false;
+        }
+
+        public static bool TryGetPortraitAnim(string skinAssetName, out PortraitAnimRule rule)
+        {
+            rule = default(PortraitAnimRule);
+            if (string.IsNullOrEmpty(skinAssetName))
+            {
+                return false;
+            }
+            ReloadIfNeeded();
+            string norm = NormalizeSkinPrefix(skinAssetName);
+            lock (Sync)
+            {
+                if (PortraitAnimRules.TryGetValue(norm, out rule))
+                {
+                    return !string.IsNullOrEmpty(rule.FilePath);
+                }
+                foreach (KeyValuePair<string, PortraitAnimRule> kv in PortraitAnimRules)
+                {
+                    if (skinAssetName.IndexOf(kv.Key, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        rule = kv.Value;
+                        return !string.IsNullOrEmpty(rule.FilePath);
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static bool TryParsePortraitAnimValue(string val, out PortraitAnimRule rule)
+        {
+            rule = default(PortraitAnimRule);
+            if (string.IsNullOrEmpty(val))
+            {
+                return false;
+            }
+            string[] parts = val.Split('|');
+            if (parts.Length < 5)
+            {
+                return false;
+            }
+            string filePath = parts[0].Trim();
+            int cols;
+            int rows;
+            int frames;
+            float fps;
+            if (string.IsNullOrEmpty(filePath) ||
+                !int.TryParse(parts[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out cols) ||
+                !int.TryParse(parts[2].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out rows) ||
+                !int.TryParse(parts[3].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out frames) ||
+                !float.TryParse(parts[4].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out fps))
+            {
+                return false;
+            }
+            if (cols <= 0 || rows <= 0 || frames <= 0 || frames > cols * rows || fps <= 0.1f || fps > 120f)
+            {
+                return false;
+            }
+            rule.FilePath = filePath;
+            rule.Cols = cols;
+            rule.Rows = rows;
+            rule.FrameCount = frames;
+            rule.Fps = fps;
+            return true;
+        }
+
+        public static string NormalizeSkinPrefix(string name)
+        {
+            string p = NormalizePrefix(name);
+            string[] suffixes = { "_SkinAssetData", "_SkinData" };
+            foreach (string sfx in suffixes)
+            {
+                if (p.EndsWith(sfx, StringComparison.OrdinalIgnoreCase))
+                {
+                    p = p.Substring(0, p.Length - sfx.Length);
+                }
+            }
+            return p;
         }
 
         public static string ConfigFilePath()
@@ -402,11 +510,12 @@ namespace BazaarSpineTrigger
                 if (!File.Exists(path))
                 {
                     bool hadData = _loadedOnce &&
-                        (Rules.Count > 0 || SceneRules.Count > 0 || ActivePrefixes.Count > 0 || _pvpPlayerOnly);
+                        (Rules.Count > 0 || SceneRules.Count > 0 || PortraitAnimRules.Count > 0 || ActivePrefixes.Count > 0 || _pvpPlayerOnly);
                     if (_loadedOnce)
                     {
                         Rules.Clear();
                         SceneRules.Clear();
+                        PortraitAnimRules.Clear();
                         ActivePrefixes.Clear();
                         _pvpPlayerOnly = false;
                         _autoNormalizeScenes = true;
@@ -426,6 +535,7 @@ namespace BazaarSpineTrigger
                 bool wasLoaded = _loadedOnce;
                 Rules.Clear();
                 SceneRules.Clear();
+                PortraitAnimRules.Clear();
                 ActivePrefixes.Clear();
                 _pvpPlayerOnly = false;
                 _autoNormalizeScenes = true;
@@ -489,6 +599,15 @@ namespace BazaarSpineTrigger
                                     SceneRules[pfx + "|" + scn] = parsed;
                                     ActivePrefixes.Add(pfx);
                                 }
+                            }
+                        }
+                        else if (key.StartsWith("@portrait_anim.", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string pfx = NormalizeSkinPrefix(key.Substring("@portrait_anim.".Length));
+                            PortraitAnimRule prule;
+                            if (pfx.Length > 0 && TryParsePortraitAnimValue(val, out prule))
+                            {
+                                PortraitAnimRules[pfx] = prule;
                             }
                         }
                         else if (key.Length > 0 && val.Length > 0 && key[0] != '@')
@@ -803,7 +922,7 @@ namespace BazaarSpineTrigger
             return restoredAny;
         }
 
-        private static void KeepAlive(UnityEngine.Object obj)
+        internal static void KeepAlive(UnityEngine.Object obj)
         {
             if (obj == null)
             {
@@ -1165,7 +1284,7 @@ namespace BazaarSpineTrigger
             return null;
         }
 
-        private static bool LoadImageIntoTexture(Texture2D tex, byte[] pngBytes)
+        internal static bool LoadImageIntoTexture(Texture2D tex, byte[] pngBytes)
         {
             Type imgConv = AccessTools.TypeByName("UnityEngine.ImageConversion");
             if (imgConv == null)
@@ -2009,6 +2128,747 @@ namespace BazaarSpineTrigger
                 {
                     Plugin.Log.LogWarning(
                         "Failed applying SkinEdit placement after load (" + placementName + "): " + ex.Message);
+                }
+            }
+        }
+    }
+
+    internal sealed class AnimatedPortraitClip
+    {
+        public string Prefix;
+        public string FilePath;
+        public DateTime FileWriteUtc;
+        public Texture2D Texture;
+        public Sprite[] Frames;
+        public float Fps;
+
+        public bool IsAlive()
+        {
+            return Texture != null && Frames != null && Frames.Length > 0 && Frames[0] != null;
+        }
+    }
+
+    internal sealed class AnimatedPortraitDriver : MonoBehaviour
+    {
+        private SpriteRenderer _spriteRenderer;
+        private Component _uiImage;
+        private PropertyInfo _uiImageSpriteProp;
+        private Sprite _origSprite;
+        private Sprite _lastAssigned;
+        private AnimatedPortraitClip _clip;
+        private float _elapsed;
+
+        public AnimatedPortraitClip Clip
+        {
+            get { return _clip; }
+        }
+
+        public void ConfigureSpriteRenderer(SpriteRenderer sr, Sprite origSprite, AnimatedPortraitClip clip)
+        {
+            _spriteRenderer = sr;
+            _uiImage = null;
+            _uiImageSpriteProp = null;
+            _origSprite = origSprite;
+            _clip = clip;
+            _lastAssigned = null;
+            _elapsed = 0f;
+            ApplyFrame(0);
+        }
+
+        public void ConfigureUiImage(Component img, PropertyInfo spriteProp, Sprite origSprite, AnimatedPortraitClip clip)
+        {
+            _spriteRenderer = null;
+            _uiImage = img;
+            _uiImageSpriteProp = spriteProp;
+            _origSprite = origSprite;
+            _clip = clip;
+            _lastAssigned = null;
+            _elapsed = 0f;
+            ApplyFrame(0);
+        }
+
+        private Sprite GetCurrentSprite()
+        {
+            if (_spriteRenderer != null)
+            {
+                return _spriteRenderer.sprite;
+            }
+            if (_uiImage != null && _uiImageSpriteProp != null)
+            {
+                return _uiImageSpriteProp.GetValue(_uiImage, null) as Sprite;
+            }
+            return null;
+        }
+
+        private void SetCurrentSprite(Sprite s)
+        {
+            if (_spriteRenderer != null)
+            {
+                _spriteRenderer.sprite = s;
+            }
+            else if (_uiImage != null && _uiImageSpriteProp != null)
+            {
+                _uiImageSpriteProp.SetValue(_uiImage, s, null);
+            }
+        }
+
+        private void ApplyFrame(int index)
+        {
+            if (_clip == null || !_clip.IsAlive())
+            {
+                return;
+            }
+            Sprite target = _clip.Frames[index % _clip.Frames.Length];
+            if (target != null && !object.ReferenceEquals(target, GetCurrentSprite()))
+            {
+                SetCurrentSprite(target);
+                _lastAssigned = target;
+            }
+        }
+
+        private void Update()
+        {
+            if (_clip == null || !_clip.IsAlive())
+            {
+                return;
+            }
+            if (_spriteRenderer == null && _uiImage == null)
+            {
+                return;
+            }
+
+            Sprite current = GetCurrentSprite();
+            // Respect temporary in-combat portrait swaps (e.g. PortraitSwapSystem):
+            // if the game switched away to another Sprite, pause until OrigSprite returns.
+            if (current != null &&
+                !object.ReferenceEquals(current, _origSprite) &&
+                !object.ReferenceEquals(current, _lastAssigned))
+            {
+                return;
+            }
+
+            float dt = Time.unscaledDeltaTime;
+            if (dt < 0f)
+            {
+                dt = 0f;
+            }
+            else if (dt > 0.25f)
+            {
+                dt = 0.25f;
+            }
+            _elapsed += dt;
+            int idx = (int)(_elapsed * _clip.Fps);
+            if (idx < 0)
+            {
+                idx = 0;
+            }
+            ApplyFrame(idx % _clip.Frames.Length);
+        }
+    }
+
+    internal static class AnimatedPortraitHelper
+    {
+        private static readonly Dictionary<string, AnimatedPortraitClip> CachedClips =
+            new Dictionary<string, AnimatedPortraitClip>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<int, AnimatedPortraitClip> RegisteredSprites =
+            new Dictionary<int, AnimatedPortraitClip>();
+
+        private static bool _checkedUiImageType;
+        private static Type _uiImageType;
+        private static PropertyInfo _uiImageSpriteProp;
+
+        public static bool HasRegisteredSprites
+        {
+            get { return RegisteredSprites.Count > 0; }
+        }
+
+        public static bool AttachToSpriteRenderer(string skinAssetName, SpriteRenderer sr)
+        {
+            if (sr == null || sr.sprite == null || string.IsNullOrEmpty(skinAssetName))
+            {
+                return false;
+            }
+            if (IsOpponentTransform(sr.transform))
+            {
+                return false;
+            }
+            PortraitAnimRule rule;
+            if (!TriggerConfig.TryGetPortraitAnim(skinAssetName, out rule))
+            {
+                return false;
+            }
+            string prefix = TriggerConfig.NormalizeSkinPrefix(skinAssetName);
+            Sprite origSprite = sr.sprite;
+            AnimatedPortraitClip clip = GetOrLoadClip(prefix, rule, origSprite);
+            if (clip == null)
+            {
+                return false;
+            }
+            RegisteredSprites[origSprite.GetInstanceID()] = clip;
+            AnimatedPortraitDriver drv = sr.GetComponent<AnimatedPortraitDriver>();
+            if (drv != null && object.ReferenceEquals(drv.Clip, clip))
+            {
+                return true;
+            }
+            if (drv == null)
+            {
+                drv = sr.gameObject.AddComponent<AnimatedPortraitDriver>();
+            }
+            drv.ConfigureSpriteRenderer(sr, origSprite, clip);
+            if (Plugin.Log != null)
+            {
+                Plugin.Log.LogInfo(
+                    "Attached 3D AnimatedPortraitDriver (Direct SpriteRenderer) on " +
+                    sr.gameObject.name + " for " + clip.Prefix +
+                    " (origSprite=" + origSprite.name + ")");
+            }
+            return true;
+        }
+
+        public static void RegisterLocalSprite(string skinAssetName, Sprite origSprite)
+        {
+            if (origSprite == null || string.IsNullOrEmpty(skinAssetName))
+            {
+                return;
+            }
+            PortraitAnimRule rule;
+            if (!TriggerConfig.TryGetPortraitAnim(skinAssetName, out rule))
+            {
+                return;
+            }
+            string prefix = TriggerConfig.NormalizeSkinPrefix(skinAssetName);
+            AnimatedPortraitClip clip = GetOrLoadClip(prefix, rule, origSprite);
+            if (clip == null)
+            {
+                return;
+            }
+            RegisteredSprites[origSprite.GetInstanceID()] = clip;
+            ScanAndAttach();
+        }
+
+        private static AnimatedPortraitClip GetOrLoadClip(
+            string prefix,
+            PortraitAnimRule rule,
+            Sprite origSprite)
+        {
+            if (string.IsNullOrEmpty(rule.FilePath) || !File.Exists(rule.FilePath))
+            {
+                return null;
+            }
+
+            DateTime writeUtc;
+            try
+            {
+                writeUtc = File.GetLastWriteTimeUtc(rule.FilePath);
+            }
+            catch
+            {
+                return null;
+            }
+
+            float origPpu = origSprite != null && origSprite.pixelsPerUnit > 0.01f
+                ? origSprite.pixelsPerUnit
+                : 256f;
+            float origW = origSprite != null && origSprite.rect.width > 1f
+                ? origSprite.rect.width
+                : 1024f;
+            string cacheKey = string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}|{1}|{2}x{3}x{4}|{5:F2}|{6:F2}|{7:F1}",
+                prefix,
+                rule.FilePath,
+                rule.Cols,
+                rule.Rows,
+                rule.FrameCount,
+                rule.Fps,
+                origPpu,
+                origW);
+
+            AnimatedPortraitClip cached;
+            if (CachedClips.TryGetValue(cacheKey, out cached))
+            {
+                if (cached.IsAlive() && cached.FileWriteUtc == writeUtc)
+                {
+                    return cached;
+                }
+                CachedClips.Remove(cacheKey);
+            }
+
+            try
+            {
+                byte[] pngBytes = File.ReadAllBytes(rule.FilePath);
+                Texture2D tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
+                tex.name = "BazaarSpineTrigger/anim_sheet_" + prefix;
+                if (!SpineAnimationHelper.LoadImageIntoTexture(tex, pngBytes))
+                {
+                    UnityEngine.Object.Destroy(tex);
+                    return null;
+                }
+                tex.wrapMode = TextureWrapMode.Clamp;
+                tex.filterMode = FilterMode.Bilinear;
+                tex.Apply(false, false);
+                SpineAnimationHelper.KeepAlive(tex);
+
+                int cellW = tex.width / rule.Cols;
+                int cellH = tex.height / rule.Rows;
+                if (cellW < 16 || cellH < 16)
+                {
+                    UnityEngine.Object.Destroy(tex);
+                    return null;
+                }
+
+                float framePpu = origPpu * ((float)cellW / origW);
+                Sprite[] frames = new Sprite[rule.FrameCount];
+                for (int i = 0; i < rule.FrameCount; i++)
+                {
+                    int col = i % rule.Cols;
+                    int row = i / rule.Cols;
+                    int px = col * cellW;
+                    int py = tex.height - (row + 1) * cellH;
+                    Sprite sp = Sprite.Create(
+                        tex,
+                        new Rect(px, py, cellW, cellH),
+                        new Vector2(0.5f, 0.5f),
+                        framePpu,
+                        0,
+                        SpriteMeshType.FullRect);
+                    sp.name = "BazaarSpineTrigger/anim_portrait_" + prefix + "_" + i;
+                    SpineAnimationHelper.KeepAlive(sp);
+                    frames[i] = sp;
+                }
+
+                AnimatedPortraitClip clip = new AnimatedPortraitClip();
+                clip.Prefix = prefix;
+                clip.FilePath = rule.FilePath;
+                clip.FileWriteUtc = writeUtc;
+                clip.Texture = tex;
+                clip.Frames = frames;
+                clip.Fps = rule.Fps;
+                CachedClips[cacheKey] = clip;
+
+                if (Plugin.Log != null)
+                {
+                    Plugin.Log.LogInfo(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Loaded 3D animated portrait sheet for {0}: {1}x{2} -> {3} frames ({4}x{5}) @ {6:F2} fps (ppu={7:F2})",
+                        prefix,
+                        tex.width,
+                        tex.height,
+                        rule.FrameCount,
+                        cellW,
+                        cellH,
+                        rule.Fps,
+                        framePpu));
+                }
+                return clip;
+            }
+            catch (Exception ex)
+            {
+                if (Plugin.Log != null)
+                {
+                    Plugin.Log.LogWarning(
+                        "Failed loading animated portrait sheet for " + prefix + ": " + ex.Message);
+                }
+                return null;
+            }
+        }
+
+        private static bool IsOpponentTransform(Transform tr)
+        {
+            Transform cur = tr;
+            while (cur != null)
+            {
+                string n = cur.gameObject.name;
+                if (!string.IsNullOrEmpty(n) &&
+                    (string.Equals(n, "OpponentBoardAnchor", StringComparison.Ordinal) ||
+                     n.IndexOf("OpponentPortrait", StringComparison.Ordinal) >= 0))
+                {
+                    return true;
+                }
+                cur = cur.parent;
+            }
+            return false;
+        }
+
+        private static void EnsureUiImageBindings()
+        {
+            if (_checkedUiImageType)
+            {
+                return;
+            }
+            _checkedUiImageType = true;
+            _uiImageType = AccessTools.TypeByName("UnityEngine.UI.Image");
+            if (_uiImageType != null)
+            {
+                _uiImageSpriteProp = AccessTools.Property(_uiImageType, "sprite");
+            }
+        }
+
+        public static void ScanAndAttach()
+        {
+            if (RegisteredSprites.Count == 0)
+            {
+                return;
+            }
+
+            try
+            {
+                UnityEngine.Object[] srs = UnityEngine.Object.FindObjectsOfType(typeof(SpriteRenderer));
+                if (srs != null)
+                {
+                    foreach (UnityEngine.Object obj in srs)
+                    {
+                        SpriteRenderer sr = obj as SpriteRenderer;
+                        if (sr == null || sr.sprite == null || IsOpponentTransform(sr.transform))
+                        {
+                            continue;
+                        }
+                        AnimatedPortraitClip clip;
+                        if (!RegisteredSprites.TryGetValue(sr.sprite.GetInstanceID(), out clip))
+                        {
+                            continue;
+                        }
+                        AnimatedPortraitDriver drv = sr.GetComponent<AnimatedPortraitDriver>();
+                        if (drv != null && object.ReferenceEquals(drv.Clip, clip))
+                        {
+                            continue;
+                        }
+                        if (drv == null)
+                        {
+                            drv = sr.gameObject.AddComponent<AnimatedPortraitDriver>();
+                        }
+                        drv.ConfigureSpriteRenderer(sr, sr.sprite, clip);
+                        if (Plugin.Log != null)
+                        {
+                            Plugin.Log.LogInfo(
+                                "Attached 3D AnimatedPortraitDriver (SpriteRenderer) on " +
+                                sr.gameObject.name + " for " + clip.Prefix);
+                        }
+                    }
+                }
+
+                EnsureUiImageBindings();
+                if (_uiImageType != null && _uiImageSpriteProp != null)
+                {
+                    UnityEngine.Object[] imgs = UnityEngine.Object.FindObjectsOfType(_uiImageType);
+                    if (imgs != null)
+                    {
+                        foreach (UnityEngine.Object obj in imgs)
+                        {
+                            Component img = obj as Component;
+                            if (img == null || IsOpponentTransform(img.transform))
+                            {
+                                continue;
+                            }
+                            Sprite sp = _uiImageSpriteProp.GetValue(img, null) as Sprite;
+                            if (sp == null)
+                            {
+                                continue;
+                            }
+                            AnimatedPortraitClip clip;
+                            if (!RegisteredSprites.TryGetValue(sp.GetInstanceID(), out clip))
+                            {
+                                continue;
+                            }
+                            AnimatedPortraitDriver drv = img.GetComponent<AnimatedPortraitDriver>();
+                            if (drv != null && object.ReferenceEquals(drv.Clip, clip))
+                            {
+                                continue;
+                            }
+                            if (drv == null)
+                            {
+                                drv = img.gameObject.AddComponent<AnimatedPortraitDriver>();
+                            }
+                            drv.ConfigureUiImage(img, _uiImageSpriteProp, sp, clip);
+                            if (Plugin.Log != null)
+                            {
+                                Plugin.Log.LogInfo(
+                                    "Attached 3D AnimatedPortraitDriver (UI.Image) on " +
+                                    img.gameObject.name + " for " + clip.Prefix);
+                            }
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (Plugin.Log != null)
+                {
+                    Plugin.Log.LogWarning("AnimatedPortraitHelper scan error: " + ex.Message);
+                }
+            }
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class LocalHeroBoardPortraitPatch
+    {
+        private static Type _boardBuilderType;
+
+        private static bool Prepare()
+        {
+            _boardBuilderType = AccessTools.TypeByName("BoardBuilder");
+            return TargetMethod() != null;
+        }
+
+        private static MethodBase TargetMethod()
+        {
+            return _boardBuilderType == null
+                ? null
+                : AccessTools.Method(_boardBuilderType, "LoadHeroPortraitAsync");
+        }
+
+        [HarmonyPriority(Priority.Last)]
+        private static void Postfix(object[] __args, object __result)
+        {
+            if (__result == null || TriggerConfig.PortraitAnimRuleCount == 0)
+            {
+                return;
+            }
+            UnityEngine.Object skinObj =
+                __args != null && __args.Length > 0 ? (__args[0] as UnityEngine.Object) : null;
+            string skinName = skinObj == null ? string.Empty : skinObj.name;
+            if (string.IsNullOrEmpty(skinName))
+            {
+                return;
+            }
+            PortraitAnimRule rule;
+            if (!TriggerConfig.TryGetPortraitAnim(skinName, out rule))
+            {
+                return;
+            }
+            Plugin.RunDelayed(WaitForHeroPortraitAndAttach(__result, skinName));
+        }
+
+        private static IEnumerator WaitForHeroPortraitAndAttach(object taskObj, string skinName)
+        {
+            PropertyInfo isCompletedProp = AccessTools.Property(taskObj.GetType(), "IsCompleted");
+            PropertyInfo isFaultedProp = AccessTools.Property(taskObj.GetType(), "IsFaulted");
+            PropertyInfo isCanceledProp = AccessTools.Property(taskObj.GetType(), "IsCanceled");
+            PropertyInfo resultProp = AccessTools.Property(taskObj.GetType(), "Result");
+            if (isCompletedProp == null || resultProp == null)
+            {
+                yield break;
+            }
+
+            for (int frame = 0; frame < 300; frame++)
+            {
+                bool completed = false;
+                try
+                {
+                    completed = Convert.ToBoolean(isCompletedProp.GetValue(taskObj, null));
+                }
+                catch
+                {
+                    yield break;
+                }
+                if (completed)
+                {
+                    break;
+                }
+                yield return null;
+            }
+
+            Component ec = null;
+            try
+            {
+                if (!Convert.ToBoolean(isCompletedProp.GetValue(taskObj, null)))
+                {
+                    yield break;
+                }
+                if (isFaultedProp != null && Convert.ToBoolean(isFaultedProp.GetValue(taskObj, null)))
+                {
+                    yield break;
+                }
+                if (isCanceledProp != null && Convert.ToBoolean(isCanceledProp.GetValue(taskObj, null)))
+                {
+                    yield break;
+                }
+                ec = resultProp.GetValue(taskObj, null) as Component;
+            }
+            catch (Exception ex)
+            {
+                if (Plugin.Log != null)
+                {
+                    Plugin.Log.LogWarning("LocalHeroBoardPortraitPatch task read failed: " + ex.Message);
+                }
+                yield break;
+            }
+
+            if (ec == null)
+            {
+                yield break;
+            }
+
+            FieldInfo portraitField = AccessTools.Field(ec.GetType(), "portrait");
+            if (portraitField == null)
+            {
+                yield break;
+            }
+
+            int nonCustomFrames = 0;
+            for (int frame = 0; frame < 240; frame++)
+            {
+                if (ec == null)
+                {
+                    yield break;
+                }
+                SpriteRenderer sr = portraitField.GetValue(ec) as SpriteRenderer;
+                if (sr != null && sr.sprite != null)
+                {
+                    bool isCustomName = string.Equals(
+                        sr.sprite.name,
+                        "BazaarSkinManager/portrait_gameplay",
+                        StringComparison.Ordinal);
+                    if (isCustomName || nonCustomFrames >= 25)
+                    {
+                        AnimatedPortraitHelper.AttachToSpriteRenderer(skinName, sr);
+                        yield break;
+                    }
+                    nonCustomFrames++;
+                }
+                yield return null;
+            }
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class LocalAnimatedPortraitPatch
+    {
+        private const string SkinTypeName =
+            "TheBazaar.Assets.Scripts.ScriptableObjectsScripts.SkinAssetDataSO";
+
+        private static Type _skinType;
+
+        private static bool Prepare()
+        {
+            _skinType = AccessTools.TypeByName(SkinTypeName);
+            return TargetMethod() != null;
+        }
+
+        private static MethodBase TargetMethod()
+        {
+            return _skinType == null
+                ? null
+                : AccessTools.Method(_skinType, "GenerateEncounterData");
+        }
+
+        [HarmonyPriority(Priority.Last)]
+        private static void Postfix(object __instance, object __result)
+        {
+            if (__instance == null || __result == null || TriggerConfig.PortraitAnimRuleCount == 0)
+            {
+                return;
+            }
+            UnityEngine.Object skinObj = __instance as UnityEngine.Object;
+            string skinName = skinObj == null ? string.Empty : skinObj.name;
+            if (string.IsNullOrEmpty(skinName))
+            {
+                return;
+            }
+            PortraitAnimRule rule;
+            if (!TriggerConfig.TryGetPortraitAnim(skinName, out rule))
+            {
+                return;
+            }
+
+            // GenerateEncounterData returns Task<EncounterAssetDataSO>.
+            PropertyInfo isCompletedProp = AccessTools.Property(__result.GetType(), "IsCompleted");
+            PropertyInfo resultProp = AccessTools.Property(__result.GetType(), "Result");
+            if (isCompletedProp != null && resultProp != null)
+            {
+                Plugin.RunDelayed(WaitForEncounterDataAndRegister(__result, skinName));
+                return;
+            }
+
+            TryRegisterFromEncounterData(__result, skinName);
+        }
+
+        private static IEnumerator WaitForEncounterDataAndRegister(object taskObj, string skinName)
+        {
+            PropertyInfo isCompletedProp = AccessTools.Property(taskObj.GetType(), "IsCompleted");
+            PropertyInfo isFaultedProp = AccessTools.Property(taskObj.GetType(), "IsFaulted");
+            PropertyInfo isCanceledProp = AccessTools.Property(taskObj.GetType(), "IsCanceled");
+            PropertyInfo resultProp = AccessTools.Property(taskObj.GetType(), "Result");
+            if (isCompletedProp == null || resultProp == null)
+            {
+                yield break;
+            }
+
+            for (int frame = 0; frame < 240; frame++)
+            {
+                bool completed = false;
+                try
+                {
+                    completed = Convert.ToBoolean(isCompletedProp.GetValue(taskObj, null));
+                }
+                catch
+                {
+                    yield break;
+                }
+                if (completed)
+                {
+                    break;
+                }
+                yield return null;
+            }
+
+            // Yield one extra frame so any sibling Task wrapper finishes mutating encounterData.
+            yield return null;
+
+            try
+            {
+                if (!Convert.ToBoolean(isCompletedProp.GetValue(taskObj, null)))
+                {
+                    yield break;
+                }
+                if (isFaultedProp != null && Convert.ToBoolean(isFaultedProp.GetValue(taskObj, null)))
+                {
+                    yield break;
+                }
+                if (isCanceledProp != null && Convert.ToBoolean(isCanceledProp.GetValue(taskObj, null)))
+                {
+                    yield break;
+                }
+                object encounterData = resultProp.GetValue(taskObj, null);
+                TryRegisterFromEncounterData(encounterData, skinName);
+            }
+            catch (Exception ex)
+            {
+                if (Plugin.Log != null)
+                {
+                    Plugin.Log.LogWarning("LocalAnimatedPortraitPatch async wait failed: " + ex.Message);
+                }
+            }
+        }
+
+        private static void TryRegisterFromEncounterData(object encounterData, string skinName)
+        {
+            if (encounterData == null)
+            {
+                return;
+            }
+            try
+            {
+                FieldInfo portraitField = AccessTools.Field(encounterData.GetType(), "portraitTextureReference");
+                if (portraitField == null)
+                {
+                    return;
+                }
+                Sprite sprite = portraitField.GetValue(encounterData) as Sprite;
+                if (sprite == null ||
+                    !string.Equals(sprite.name, "BazaarSkinManager/portrait_gameplay", StringComparison.Ordinal))
+                {
+                    // Only animate portraits explicitly replaced for the proven local player
+                    return;
+                }
+                AnimatedPortraitHelper.RegisterLocalSprite(skinName, sprite);
+            }
+            catch (Exception ex)
+            {
+                if (Plugin.Log != null)
+                {
+                    Plugin.Log.LogWarning("LocalAnimatedPortraitPatch failed: " + ex.Message);
                 }
             }
         }

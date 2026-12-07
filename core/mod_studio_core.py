@@ -699,6 +699,8 @@ class StudioWorkspace:
             state["authoring"] = deepcopy(manifest["authoring"])
         if manifest.get("source_pack") is not None:
             state["source_pack"] = deepcopy(manifest["source_pack"])
+        if isinstance(manifest.get("portrait_animation"), dict):
+            state["portrait_animation"] = deepcopy(manifest["portrait_animation"])
         return state
 
     @property
@@ -1391,6 +1393,9 @@ class StudioWorkspace:
         animation = self.state.get("animation") or {}
         if animation.get("mode") != "none" and animation.get("files"):
             manifest["animation"] = deepcopy(animation)
+        portrait_anim = self.state.get("portrait_animation")
+        if isinstance(portrait_anim, dict) and portrait_anim.get("file"):
+            manifest["portrait_animation"] = deepcopy(portrait_anim)
         _write_json(self.directory / "mod.json", manifest)
         self._write_asset_index()
         self.save()
@@ -1492,6 +1497,9 @@ class StudioWorkspace:
                         relatives.add(str(variant["file"]))
         animation = manifest.get("animation") or {}
         relatives.update(str(item) for item in animation.get("files") or [])
+        portrait_anim = manifest.get("portrait_animation")
+        if isinstance(portrait_anim, dict) and portrait_anim.get("file"):
+            relatives.add(str(portrait_anim["file"]))
         return [self._resolve_payload_path(item) for item in sorted(relatives)]
 
     def _resolve_payload_path(self, relative: str) -> Path:
@@ -1641,6 +1649,22 @@ class StudioWorkspace:
                         scale=float(p_cfg.get("scale", 1.0)),
                         pop_out_top=p_cfg.get("pop_out_top"),
                     )
+                    pa = workspace.state.get("portrait_animation")
+                    if isinstance(pa, dict) and pa.get("file"):
+                        from portrait_frame import clip_portrait_sheet_in_place
+
+                        pa_path = (workspace.directory / str(pa["file"])).resolve()
+                        if pa_path.is_file():
+                            clip_portrait_sheet_in_place(
+                                pa_path,
+                                cols=int(pa.get("cols", 1)),
+                                rows=int(pa.get("rows", 1)),
+                                frames=int(pa.get("frames", 1)),
+                                offset_x=float(p_cfg.get("offset_x", 0.0)),
+                                offset_y=float(p_cfg.get("offset_y", 0.0)),
+                                scale=float(p_cfg.get("scale", 1.0)),
+                                pop_out_top=p_cfg.get("pop_out_top"),
+                            )
                 standing_overlay = workspace.visual_path("standing_overlay")
                 if standing_overlay is not None:
                     from portrait_frame import transform_standing_file_in_place

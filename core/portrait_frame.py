@@ -357,6 +357,61 @@ def clip_portrait_file_in_place(
     return True
 
 
+def clip_portrait_sheet_in_place(
+    path: Path,
+    *,
+    cols: int,
+    rows: int,
+    frames: int,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    scale: float = 1.0,
+    pop_out_top: bool | None = True,
+) -> bool:
+    """Apply optional user transform & clip to every cell of an animated portrait sprite sheet."""
+    if not path.is_file() or cols <= 0 or rows <= 0 or frames <= 0:
+        return False
+    use_pop_out = True if pop_out_top is None else bool(pop_out_top)
+    # Fast path: pre-clipped open-top sheet with identity transform needs no reprocessing
+    if (
+        use_pop_out
+        and abs(offset_x) < 1e-4
+        and abs(offset_y) < 1e-4
+        and abs(scale - 1.0) < 1e-4
+    ):
+        return False
+    with Image.open(path) as loaded:
+        sheet = loaded.convert("RGBA")
+        sw, sh = sheet.size
+        cell_w = sw // cols
+        cell_h = sh // rows
+        if cell_w < 16 or cell_h < 16:
+            return False
+        mask = (
+            build_open_top_portrait_mask((cell_w, cell_h), supersample=2)
+            if use_pop_out
+            else build_arched_portrait_mask((cell_w, cell_h), supersample=2)
+        )
+        out = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        total = min(frames, cols * rows)
+        for i in range(total):
+            c = i % cols
+            r = i // cols
+            box = (c * cell_w, r * cell_h, (c + 1) * cell_w, (r + 1) * cell_h)
+            cell = sheet.crop(box)
+            transformed = transform_image_on_canvas(
+                cell,
+                offset_x=offset_x,
+                offset_y=offset_y,
+                scale=scale,
+                anchor=(0.5, 0.5),
+            )
+            transformed.putalpha(ImageChops.multiply(transformed.getchannel("A"), mask))
+            out.paste(transformed, (c * cell_w, r * cell_h))
+    out.save(path, format="PNG")
+    return True
+
+
 def transform_standing_file_in_place(
     path: Path,
     *,
