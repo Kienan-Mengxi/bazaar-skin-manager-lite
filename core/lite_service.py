@@ -1261,6 +1261,77 @@ class LiteSkinService:
         result["requires_reinstall"] = requires_reinstall
         return result
 
+    def save_portrait_background(self, pack_id: str, source_image: Path) -> Path:
+        """Replace or set a skin's portrait_background.png (center-cropped to 1024x1024 PNG)."""
+        from PIL import Image
+
+        ws_dir = self._workspace_dir(pack_id)
+        if not ws_dir.is_dir():
+            raise FileNotFoundError(f"找不到皮肤工作区：{pack_id}")
+        src = Path(source_image)
+        if not src.is_file():
+            raise FileNotFoundError(f"找不到背景图片：{src}")
+
+        with Image.open(src) as raw:
+            im = raw.convert("RGB")
+            w, h = im.size
+            side = min(w, h)
+            left = (w - side) // 2
+            top = (h - side) // 2
+            cropped = im.crop((left, top, left + side, top + side)).resize(
+                (1024, 1024), Image.Resampling.LANCZOS
+            )
+
+        dest = ws_dir / "assets" / "portrait_background.png"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        cropped.save(dest, format="PNG")
+
+        ws = StudioWorkspace.load(ws_dir)
+        sources = dict(ws.state.get("sources") or {})
+        sources["portrait_background"] = "assets/portrait_background.png"
+        ws.state["sources"] = sources
+        ws.state["lite_settings_dirty"] = True
+        ws.save()
+
+        # Sync mod.json & asset-index.json
+        mod_path = ws_dir / "mod.json"
+        if mod_path.is_file():
+            mod = json.loads(mod_path.read_text(encoding="utf-8-sig"))
+            vrs = list(mod.get("visual_replacements") or [])
+            if not any(isinstance(v, dict) and v.get("slot") == "portrait_background" for v in vrs):
+                bg_entry = {
+                    "slot": "portrait_background",
+                    "direct_only": True,
+                    "match_mode": "exact",
+                    "match_names": [],
+                    "file": "assets/portrait_background.png",
+                }
+                pg_idx = next(
+                    (i for i, v in enumerate(vrs) if isinstance(v, dict) and v.get("slot") == "portrait_gameplay"),
+                    -1,
+                )
+                if pg_idx >= 0:
+                    vrs.insert(pg_idx + 1, bg_entry)
+                else:
+                    vrs.append(bg_entry)
+                mod["visual_replacements"] = vrs
+                mod_path.write_text(json.dumps(mod, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        idx_path = ws_dir / "asset-index.json"
+        if idx_path.is_file():
+            idx = json.loads(idx_path.read_text(encoding="utf-8-sig"))
+            files_map = idx.get("files") if isinstance(idx, dict) else None
+            if isinstance(files_map, dict):
+                raw_bytes = dest.read_bytes()
+                files_map["assets/portrait_background.png"] = {
+                    "sha256": sha256_file(dest),
+                    "size": len(raw_bytes),
+                }
+                idx["files"] = dict(sorted(files_map.items()))
+                idx_path.write_text(json.dumps(idx, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        return dest
+
     def prepare_spine_preview(
         self,
         pack_id: str,

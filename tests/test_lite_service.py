@@ -1347,10 +1347,12 @@ class LiteSkinServiceTests(unittest.TestCase):
                 self.assertEqual(dlg.spine_scale, 1.1)
                 self.assertTrue(dlg.has_unsaved_changes())
                 dlg._on_pvp_anim_changed("随机 (Interact / Special)")
-                dlg._on_scene_changed("PVP开始")
+                dlg._on_scene_changed("对战开始(PvP)")
                 dlg._on_slider_y(-65.0)
                 dlg._on_slider_scale(0.9)
-                dlg._on_scene_changed("主界面(全局)")
+                dlg._on_scene_changed("主界面")
+                dlg._on_slider_x(18.0)
+                dlg._on_scene_changed("全局基准")
                 dlg._switch_tab(lite_app.SkinSettingsDialog.TAB_PORTRAIT)
                 dlg._on_slider_x(25.0)
                 dlg._on_slider_scale(1.2)
@@ -1367,6 +1369,7 @@ class LiteSkinServiceTests(unittest.TestCase):
                 self.assertEqual(reloaded["spine"]["root_y_offset"], -20.0)
                 self.assertEqual(reloaded["spine"]["scale_multiplier"], 1.1)
                 self.assertEqual(reloaded["spine"]["pvp_animation"], "Interact,Special")
+                self.assertEqual(reloaded["scene_placements"]["MainMenu"]["offset_x"], 18.0)
                 self.assertEqual(reloaded["scene_placements"]["PvpScreen"]["offset_y"], -65.0)
                 self.assertEqual(reloaded["scene_placements"]["PvpScreen"]["scale_multiplier"], 0.9)
                 self.assertEqual(reloaded["portrait"]["offset_x"], 25.0)
@@ -1586,12 +1589,14 @@ class LiteSkinServiceTests(unittest.TestCase):
         live_res = svc.save_skin_placement(
             pack.pack_id,
             scene_placements={
+                "MainMenu": {"offset_x": 25.0, "offset_y": -15.0, "scale_multiplier": 1.05},
                 "PvpScreen": {"offset_x": 0.0, "offset_y": -90.0, "scale_multiplier": 0.88},
             },
         )
         self.assertTrue(live_res["live_synced"])
         self.assertFalse(live_res["requires_reinstall"])
         updated_cfg = cfg_path.read_text(encoding="utf-8")
+        self.assertIn("@scene.Skin_DOO_01a.MainMenu=25.0,-15.0,1.050", updated_cfg)
         self.assertIn("@scene.Skin_DOO_01a.PvpScreen=0.0,-90.0,0.880", updated_cfg)
         self.assertNotIn("EndOfDayScreen", updated_cfg)
         reloaded_ws = StudioWorkspace.load(pack.workspace_dir)

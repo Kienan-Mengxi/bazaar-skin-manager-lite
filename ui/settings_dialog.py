@@ -74,14 +74,16 @@ class SkinSettingsDialog(ctk.CTkToplevel):
 
     SCENE_BASE_KEY = "__base__"
     SCENE_OPTIONS: tuple[tuple[str, str], ...] = (
-        ("__base__", "主界面(全局)"),
-        ("PvpScreen", "PVP开始"),
+        ("__base__", "全局基准"),
+        ("MainMenu", "主界面"),
+        ("PvpScreen", "对战开始(PvP)"),
         ("EndOfDayScreen", "进入下一日"),
         ("EndOfGameScreen", "旅程结算"),
-        ("CollectionsScreen", "收藏"),
+        ("CollectionsScreen", "收藏图鉴"),
     )
     # Approximate 3840x2160 reference anchor (x, y_from_bottom) derived from native Skin_*_SE_P
     SCENE_PREVIEW_ANCHORS: dict[str, tuple[float, float]] = {
+        "MainMenu": (HERO_ROOT_X, HERO_ROOT_Y),
         "PvpScreen": (940.0, 210.0),
         "EndOfDayScreen": (1200.0, 150.0),
         "EndOfGameScreen": (520.0, 160.0),
@@ -540,7 +542,16 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             corner_radius=4,
             command=self._on_auto_norm_toggled,
         )
-        self.chk_auto_norm.grid(row=0, column=2, padx=(12, 0), sticky="e")
+        self.chk_auto_norm.grid(row=0, column=2, padx=(10, 0), sticky="e")
+
+        self.scene_summary_lbl = ctk.CTkLabel(
+            self.scene_bar,
+            text="",
+            font=(FONT_FAMILY, 10),
+            text_color=TEXT_MUTED,
+            anchor="w",
+        )
+        self.scene_summary_lbl.grid(row=1, column=0, columnspan=3, pady=(4, 0), sticky="ew")
         row_cursor += 1
 
         self.visual_frame.grid_rowconfigure(row_cursor, weight=1)
@@ -760,7 +771,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         )
         self.chk_portrait_pop_out = ctk.CTkCheckBox(
             ctrl_card,
-            text="顶部破框（类 3D 立体，仅建议透明底人物头像开启）",
+            text="顶部破框（类 3D 立体）",
             variable=self.portrait_pop_out_var,
             font=(FONT_FAMILY, 11),
             text_color=TEXT_PRIMARY,
@@ -771,6 +782,20 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             checkbox_height=16,
             corner_radius=4,
             command=self._on_portrait_pop_out_toggled,
+        )
+        self.btn_portrait_bg = ctk.CTkButton(
+            ctrl_card,
+            text="更换背景图…",
+            width=96,
+            height=26,
+            font=(FONT_FAMILY, 11),
+            fg_color=BG_DROP,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            corner_radius=6,
+            command=self._choose_portrait_background,
         )
 
     def _build_voice_section(self) -> None:
@@ -1244,7 +1269,33 @@ class SkinSettingsDialog(ctk.CTkToplevel):
 
     # ---- Tab & Slider / Entry Synchronization ----------------------------
 
+    def _refresh_scene_summary(self) -> None:
+        if not hasattr(self, "scene_summary_lbl"):
+            return
+        modified = []
+        for sk, lbl in self.SCENE_OPTIONS:
+            if sk == self.SCENE_BASE_KEY:
+                continue
+            cfg = self.scene_placements.get(sk) or {}
+            if (
+                abs(float(cfg.get("offset_x", 0.0))) >= 0.05
+                or abs(float(cfg.get("offset_y", 0.0))) >= 0.05
+                or abs(float(cfg.get("scale_multiplier", 1.0)) - 1.0) >= 0.001
+            ):
+                modified.append(lbl)
+        if modified:
+            self.scene_summary_lbl.configure(
+                text="已独立微调场景：" + "、".join(modified) + "（均支持「热更新到游戏」免重启实时生效）",
+                text_color=TAG_HERO_TEXT,
+            )
+        else:
+            self.scene_summary_lbl.configure(
+                text="提示：切换「主界面 / 对战开始(PvP) / 进入下一日 / 旅程结算 / 收藏图鉴」可分别微调并实时热更新",
+                text_color=TEXT_MUTED,
+            )
+
     def _refresh_spine_hint(self) -> None:
+        self._refresh_scene_summary()
         if self.current_tab != self.TAB_SPINE:
             return
         if self.spine_scene == self.SCENE_BASE_KEY:
@@ -1294,6 +1345,25 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             self._update_portrait_hint()
             self._schedule_render()
 
+    def _choose_portrait_background(self) -> None:
+        picked = filedialog.askopenfilename(
+            parent=self,
+            title="选择新的局内头像背景图（将自动居中裁切为 1024×1024）",
+            filetypes=[("图片文件", "*.png *.jpg *.jpeg *.webp *.bmp")],
+        )
+        if not picked:
+            return
+        try:
+            dest = self.service.save_portrait_background(self.pack.pack_id, Path(picked))
+            with Image.open(dest) as loaded:
+                self._portrait_bg_src = loaded.convert("RGBA")
+        except Exception as err:
+            get_logger().exception("Failed saving portrait background for %s", self.pack.pack_id)
+            messagebox.showerror("更换背景失败", str(err), parent=self)
+            return
+        self._schedule_render()
+        self._show_live_status("✓ 头像背景已更新（保存后重新一键安装即可生效）", color=TAG_WARN_TEXT)
+
     def _update_portrait_hint(self) -> None:
         if bool(self.portrait_pop_out_var.get()):
             self.preview_hint.configure(
@@ -1311,6 +1381,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self._sync_controls_from_state()
         if tab == self.TAB_SPINE:
             self.chk_portrait_pop_out.grid_forget()
+            self.btn_portrait_bg.grid_forget()
             self.scene_bar.grid(row=self._scene_bar_row, column=0, sticky="ew", pady=(0, 8))
             self.anim_label.grid(row=1, column=3, padx=(4, 8), pady=(4, 8), sticky="w")
             self.anim_menu.grid(row=1, column=4, columnspan=2, sticky="w", pady=(4, 8))
@@ -1333,11 +1404,15 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             self.pvp_anim_hint.grid_forget()
             if tab == self.TAB_PORTRAIT:
                 self.chk_portrait_pop_out.grid(
-                    row=1, column=3, columnspan=3, padx=(4, 14), pady=(4, 12), sticky="w"
+                    row=1, column=3, columnspan=2, padx=(4, 8), pady=(4, 12), sticky="w"
+                )
+                self.btn_portrait_bg.grid(
+                    row=1, column=5, padx=(0, 14), pady=(4, 12), sticky="e"
                 )
                 self._update_portrait_hint()
             else:
                 self.chk_portrait_pop_out.grid_forget()
+                self.btn_portrait_bg.grid_forget()
                 self.preview_hint.configure(
                     text="左键拖动 · 滚轮缩放 · 方向键微调",
                     text_color=TEXT_MUTED,
@@ -1367,6 +1442,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
                     "offset_y": y,
                     "scale_multiplier": scale,
                 }
+            self._refresh_scene_summary()
         elif self.current_tab == self.TAB_PORTRAIT:
             self.portrait_x, self.portrait_y, self.portrait_scale = x, y, scale
         else:
@@ -1702,7 +1778,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             frame.alpha_composite(pose_img, (ix, iy))
 
         draw = ImageDraw.Draw(frame, "RGBA")
-        if self.spine_scene == self.SCENE_BASE_KEY:
+        if self.spine_scene in (self.SCENE_BASE_KEY, "MainMenu"):
             rcx = ox + READY_CENTER_X * frame_scale
             rcy = oy + (REFERENCE_HEIGHT - READY_CENTER_Y) * frame_scale
             rw = READY_WIDTH * frame_scale
@@ -2229,7 +2305,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             self._show_live_status("✓ 已实时热更新到游戏（切场景/1秒内生效，无需重装）")
         elif res.get("live_synced") and res.get("requires_reinstall"):
             self._show_live_status(
-                "✓ 分场景已热更新（主界面/头像改动需关闭游戏后一键安装）",
+                "✓ 分场景已热更新（全局基准/头像改动需关闭游戏后一键安装）",
                 color=TAG_WARN_TEXT,
             )
         else:

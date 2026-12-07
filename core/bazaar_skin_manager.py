@@ -89,12 +89,13 @@ def _load_adapter_registry():
 
 
 SCENE_PLACEMENT_KEYS = (
+    "MainMenu",
     "PvpScreen",
     "EndOfDayScreen",
     "EndOfGameScreen",
     "CollectionsScreen",
 )
-VALID_SCENE_PLACEMENT_KEYS = SCENE_PLACEMENT_KEYS + ("MainMenu",)
+VALID_SCENE_PLACEMENT_KEYS = SCENE_PLACEMENT_KEYS
 
 
 def normalize_scene_placements(raw: dict | None) -> dict[str, dict[str, float]]:
