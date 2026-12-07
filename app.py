@@ -82,6 +82,7 @@ from ui.card_render import (
     skin_card_title,
 )
 from ui.settings_dialog import SkinSettingsDialog
+from ui.skin_store_dialog import SkinStoreDialog
 from ui.theme import (
     ACCENT_BLUE,
     ACCENT_BLUE_HOVER,
@@ -115,7 +116,7 @@ from ui.theme import (
 from ui.update_dialog import UpdateDialog
 
 # Re-export for callers/tests importing from app
-__all__ = ["BazaarSkinLiteApp", "SkinSettingsDialog", "UpdateDialog", "main"]
+__all__ = ["BazaarSkinLiteApp", "SkinSettingsDialog", "SkinStoreDialog", "UpdateDialog", "main"]
 
 _pil_font = pil_font
 
@@ -227,6 +228,7 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         # Internal drag-and-drop & context menu state
         self._drag: dict | None = None
         self._active_menu: tk.Menu | None = None
+        self._store_dialog: SkinStoreDialog | None = None
 
         self._build_ui()
         self._bind_dnd()
@@ -367,6 +369,20 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             pady=3,
         )
         self.deploy_badge.pack(side="left", padx=(0, 8))
+
+        self.btn_skin_store = ctk.CTkButton(
+            right_header,
+            text="在线皮肤库",
+            width=86,
+            height=26,
+            font=(FONT_FAMILY, 11, "bold"),
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER,
+            text_color="#FFFFFF",
+            corner_radius=8,
+            command=self._open_skin_store,
+        )
+        self.btn_skin_store.pack(side="left", padx=(0, 6))
 
         self.btn_check_update = ctk.CTkButton(
             right_header,
@@ -2599,6 +2615,22 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
                     parent=self,
                 )
 
+    def _open_skin_store(self) -> None:
+        if self._store_dialog is not None:
+            try:
+                if self._store_dialog.winfo_exists():
+                    self._store_dialog.lift()
+                    self._store_dialog.focus_force()
+                    return
+            except Exception:
+                pass
+            self._store_dialog = None
+        self._store_dialog = SkinStoreDialog(
+            self,
+            self.service,
+            on_skin_imported=self.refresh_async,
+        )
+
     def _open_available_update(self) -> None:
         if self._available_update is not None:
             UpdateDialog(self, self._available_update)
@@ -2649,6 +2681,7 @@ def _run_self_check(output_file: Path | None = None) -> int:
     import UnityPy  # noqa: F401
     from core.app_logging import get_logger as _get_logger  # noqa: F401
     from core.portrait_3d_generator import generate_3d_portrait_assets as _gen_3d  # noqa: F401
+    from core.skin_store import fetch_skin_catalog as _fetch_store  # noqa: F401
     from core.spine_gl_renderer import SpineGLRenderer  # noqa: F401
     from core.spine_runtime import SpineSkeletonRuntime  # noqa: F401
     from core.updater import APP_VERSION as _AppVer  # noqa: F401
@@ -2665,6 +2698,7 @@ def _run_self_check(output_file: Path | None = None) -> int:
     from ui.animations import ColorTransitionManager as _ColorAnim  # noqa: F401
     from ui.card_render import compose_framed_skin_tile as _RenderTile  # noqa: F401
     from ui.settings_dialog import SkinSettingsDialog as _Dlg  # noqa: F401
+    from ui.skin_store_dialog import SkinStoreDialog as _StoreDlg  # noqa: F401
     from ui.theme import APP_TITLE as _Title  # noqa: F401
     from ui.update_dialog import UpdateDialog as _UpdDlg  # noqa: F401
 

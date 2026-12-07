@@ -61,6 +61,8 @@ New-Item -ItemType Directory -Force -Path $distDir, $workDir, $specDir | Out-Nul
     --hidden-import voice_catalog `
     --hidden-import core.voice_catalog `
     --hidden-import lite_service `
+    --hidden-import skin_store `
+    --hidden-import core.skin_store `
     --hidden-import updater `
     --hidden-import core.updater `
     --hidden-import ui `
@@ -68,6 +70,7 @@ New-Item -ItemType Directory -Force -Path $distDir, $workDir, $specDir | Out-Nul
     --hidden-import ui.card_render `
     --hidden-import ui.animations `
     --hidden-import ui.settings_dialog `
+    --hidden-import ui.skin_store_dialog `
     --hidden-import ui.update_dialog `
     --add-binary "$fmodDll;fmod_toolkit\libfmod\Windows\x64" `
     --add-data "$root\resources;resources" `

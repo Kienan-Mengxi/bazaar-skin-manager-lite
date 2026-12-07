@@ -315,6 +315,8 @@ class LiteSkinService:
                         "enabled_packs": clean_enabled,
                         "pvp_player_only": bool(loaded.get("pvp_player_only", False)),
                         "scene_auto_normalize": bool(loaded.get("scene_auto_normalize", True)),
+                        "store_use_mirror": bool(loaded.get("store_use_mirror", True)),
+                        "store_catalog_url": str(loaded.get("store_catalog_url") or "").strip(),
                     }
                     return self._settings
             except (OSError, json.JSONDecodeError):
@@ -324,6 +326,8 @@ class LiteSkinService:
             "enabled_packs": {},
             "pvp_player_only": False,
             "scene_auto_normalize": True,
+            "store_use_mirror": True,
+            "store_catalog_url": "",
         }
         return self._settings
 
@@ -343,6 +347,22 @@ class LiteSkinService:
         self._settings["pvp_player_only"] = bool(enabled)
         self.save_settings()
         self.sync_live_trigger_config()
+
+    @property
+    def store_use_mirror(self) -> bool:
+        return bool(self._settings.get("store_use_mirror", True))
+
+    def set_store_use_mirror(self, enabled: bool) -> None:
+        self._settings["store_use_mirror"] = bool(enabled)
+        self.save_settings()
+
+    @property
+    def store_catalog_url(self) -> str:
+        return str(self._settings.get("store_catalog_url") or "").strip()
+
+    def set_store_catalog_url(self, url: str) -> None:
+        self._settings["store_catalog_url"] = str(url or "").strip()
+        self.save_settings()
 
     @property
     def scene_auto_normalize(self) -> bool:
@@ -799,10 +819,11 @@ class LiteSkinService:
                 except Exception as exc:
                     get_logger().warning("Failed restoring voices on re-import of %s: %s", pack_id, exc)
 
+        ws.state["source_zip_sha256"] = sha256_file(archive).lower()
         deployed_map, _ = self._deployed_pack_map()
         if existing_ws is not None and pack_id.casefold() in deployed_map:
             ws.state["lite_settings_dirty"] = True
-            ws.save()
+        ws.save()
 
         replaced_name: str | None = None
         if assigned_adapter is not None:
@@ -1908,6 +1929,41 @@ class LiteSkinService:
         root = data_root()
         root.mkdir(parents=True, exist_ok=True)
         return root
+
+    def get_local_pack_hashes(self) -> dict[str, str]:
+        """Return {pack_id.casefold(): source_zip_sha256} for all locally imported packs."""
+        out: dict[str, str] = {}
+        for pid, ws in self._load_workspaces().items():
+            out[pid.casefold()] = str(ws.state.get("source_zip_sha256") or "").strip().lower()
+        return out
+
+    def download_and_import_store_skin(
+        self,
+        item,
+        *,
+        use_mirror: bool | None = None,
+        progress_cb=None,
+        cancel_event: threading.Event | None = None,
+    ) -> PackInfo:
+        """Download a verified skin ZIP from the online skin catalog and import into local library."""
+        from skin_store import download_skin_zip
+
+        mirror = self.store_use_mirror if use_mirror is None else bool(use_mirror)
+        with tempfile.TemporaryDirectory(prefix="bazaar-store-dl-") as td:
+            dl_path = Path(td) / (item.asset_name or f"{item.slug}.zip")
+            download_skin_zip(
+                item,
+                dl_path,
+                use_mirror=mirror,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            info, _ = self.import_zip(
+                dl_path,
+                auto_assign=False,
+                preserve_user_settings=True,
+            )
+            return info
 
     def export_diagnostics_zip(self, dest_path: Path) -> Path:
         """Bundle manager + BepInEx logs/configs and environment summary into a ZIP."""

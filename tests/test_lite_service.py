@@ -1787,6 +1787,109 @@ class LiteSkinServiceTests(unittest.TestCase):
             self.assertEqual(sheet.height // meta["rows"], 256)
         self.assertEqual(validate_pack(info.workspace_dir), [])
 
+    def test_skin_store_mirrors_sha256_and_import(self) -> None:
+        from unittest.mock import patch
+        from core.skin_store import (
+            CHINA_MIRROR_PREFIXES,
+            StoreSkinItem,
+            build_candidate_download_urls,
+            download_skin_zip,
+            parse_catalog_payload,
+        )
+
+        # 1. Default setting: China mirror enabled and persists
+        self.assertTrue(self.service.store_use_mirror)
+        self.service.set_store_use_mirror(False)
+        self.assertFalse(LiteSkinService().store_use_mirror)
+        self.service.set_store_use_mirror(True)
+        self.assertTrue(LiteSkinService().store_use_mirror)
+
+        # 2. Candidate URL ordering: China mirrors first + direct fallback
+        raw = "https://github.com/Kienan-Mengxi/bazaar-skin-packs/releases/download/skins-v1/arknights-vanessa_ines.zip"
+        with_mirror = build_candidate_download_urls(raw, use_mirror=True)
+        self.assertEqual(len(with_mirror), len(CHINA_MIRROR_PREFIXES) + 1)
+        self.assertTrue(with_mirror[0].startswith(CHINA_MIRROR_PREFIXES[0]))
+        self.assertEqual(with_mirror[-1], raw)
+        self.assertEqual(build_candidate_download_urls(raw, use_mirror=False), [raw])
+
+        # 3. Parse catalog payload
+        cat = parse_catalog_payload(
+            {
+                "schema_version": 1,
+                "catalog_name": "测试皮肤源",
+                "repo": "Kienan-Mengxi/bazaar-skin-packs",
+                "release_tag": "skins-v1",
+                "packs": [
+                    {
+                        "pack_id": "test.store.pack",
+                        "slug": "test_pack",
+                        "name": "测试干员 · 皮肤",
+                        "operator": "测试干员",
+                        "skin_subtitle": "皮肤",
+                        "download_url": raw,
+                        "sha256": "a" * 64,
+                        "size": 10240,
+                        "tags": ["全动态", "3D动态头像"],
+                    }
+                ],
+            }
+        )
+        self.assertEqual(len(cat.items), 1)
+        self.assertEqual(cat.items[0].pack_id, "test.store.pack")
+
+        # 4. SHA-256 mismatch is strictly rejected; valid SHA-256 downloads & imports cleanly
+        archive = _find_sample_spine_zip("ines")
+        if archive is None:
+            self.skipTest("Sample Spine ZIP not present")
+        zip_bytes = archive.read_bytes()
+        good_sha = _sha256_bytes(zip_bytes)
+
+        class _FakeResp:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+                self._pos = 0
+                self.headers = {"Content-Length": str(len(data))}
+
+            def read(self, n: int = -1) -> bytes:
+                if self._pos >= len(self._data):
+                    return b""
+                chunk = self._data[self._pos : (len(self._data) if n < 0 else self._pos + n)]
+                self._pos += len(chunk)
+                return chunk
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        bad_item = StoreSkinItem(
+            pack_id="local.vanessa.ines.boc8.planb",
+            slug="vanessa_ines",
+            name="伊内丝 · 燃烧天穹下",
+            operator="伊内丝",
+            skin_subtitle="燃烧天穹下",
+            display_name="Ines",
+            series="明日方舟",
+            version="2.5.1",
+            asset_name="arknights-vanessa_ines.zip",
+            download_url=raw,
+            sha256="0" * 64,
+            size=len(zip_bytes),
+            thumb_url="",
+            thumb_fallback_url="",
+        )
+        with patch("urllib.request.urlopen", side_effect=lambda *a, **k: _FakeResp(zip_bytes)):
+            with self.assertRaises(RuntimeError):
+                download_skin_zip(bad_item, Path(self._tmp.name) / "bad.zip", use_mirror=False)
+
+        good_item = StoreSkinItem(**{**bad_item.__dict__, "sha256": good_sha})
+        with patch("urllib.request.urlopen", side_effect=lambda *a, **k: _FakeResp(zip_bytes)):
+            imported = self.service.download_and_import_store_skin(good_item, use_mirror=False)
+        self.assertEqual(imported.pack_id, "local.vanessa.ines.boc8.planb")
+        hashes = self.service.get_local_pack_hashes()
+        self.assertEqual(hashes.get("local.vanessa.ines.boc8.planb"), good_sha)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
