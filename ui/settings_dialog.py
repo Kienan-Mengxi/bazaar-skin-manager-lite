@@ -201,7 +201,7 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self._cached_bg_dim: Image.Image | None = None
         self._spine_canvas_scale = 0.0
         self._spine_game_ppu = 0.0
-        self._spine_hint_text = "左键拖动 · 滚轮缩放 · 方向键微调（蓝框为 READY 按钮参考区）"
+        self._spine_hint_text = "左键拖动 · 滚轮缩放 · 方向键微调（右下角蓝框为游戏「开始 / PLAY」按钮参考区）"
         self._spine_hint_color = TEXT_MUTED
         self._spine_bg_image: Image.Image | None = None
         bg_path = spine_preview_background_path()
@@ -1792,9 +1792,9 @@ class SkinSettingsDialog(ctk.CTkToplevel):
             )
             draw.text(
                 (rcx, rcy),
-                "READY",
+                "开始 / PLAY",
                 anchor="mm",
-                font=pil_font(max(12, round(18 * frame_scale * 4))),
+                font=pil_font(max(12, round(16 * frame_scale * 4))),
                 fill=(255, 255, 255, 240),
             )
         elif self.spine_scene == "PvpScreen":
