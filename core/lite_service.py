@@ -2063,6 +2063,7 @@ class LiteSkinService:
             bep_dir = game.game_dir / "BepInEx"
             file_candidates.extend([
                 ("bepinex/LogOutput.log", bep_dir / "LogOutput.log"),
+                ("bepinex/BepInEx.cfg", bep_dir / "config" / "BepInEx.cfg"),
                 (
                     "bepinex/bazaar-spine-triggers.cfg",
                     bep_dir / "config" / SPINE_TRIGGER_CONFIG_FILENAME,
@@ -2072,26 +2073,47 @@ class LiteSkinService:
                     bep_dir / "config" / "bazaar-skin-manager.the-bazaar.runtime.cfg",
                 ),
             ])
-            for label, dll_path in (
+            for label, candidates in (
                 (
                     "BazaarSkinManager.Runtime.dll",
-                    bep_dir / "plugins" / "BazaarSkinManagerRuntime" / "BazaarSkinManager.Runtime.dll",
+                    (bep_dir / "plugins" / "BazaarSkinManagerRuntime" / "BazaarSkinManager.Runtime.dll",),
                 ),
                 (
                     "BazaarSpineTrigger.dll",
-                    bep_dir / "plugins" / "BazaarSpineTrigger" / "BazaarSpineTrigger.dll",
+                    (
+                        bep_dir / "plugins" / "BazaarSkinManagerRuntime" / "BazaarSpineTrigger.dll",
+                        bep_dir / "plugins" / "BazaarSpineTrigger" / "BazaarSpineTrigger.dll",
+                    ),
+                ),
+                (
+                    "winhttp.dll",
+                    (game.game_dir / "winhttp.dll",),
+                ),
+                (
+                    "doorstop_config.ini",
+                    (game.game_dir / "doorstop_config.ini",),
                 ),
             ):
-                if dll_path.is_file():
-                    st = dll_path.stat()
+                found_path = next((p for p in candidates if p.is_file()), None)
+                if found_path is not None:
+                    st = found_path.stat()
                     plugin_files_info[label] = {
                         "exists": True,
+                        "path": str(found_path),
                         "size": st.st_size,
-                        "sha256": sha256_file(dll_path),
+                        "sha256": sha256_file(found_path),
                         "mtime_utc": datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat(),
                     }
                 else:
                     plugin_files_info[label] = {"exists": False}
+
+        # Unity Player.log captures unhandled Awake() exceptions that BepInEx may not mirror
+        local_low = Path(os.environ.get("USERPROFILE") or Path.home()) / "AppData" / "LocalLow"
+        for company_dir in ("Tempo Storm", "Tempo"):
+            plog = local_low / company_dir / "The Bazaar" / "Player.log"
+            if plog.is_file():
+                file_candidates.append(("unity/Player.log", plog))
+                break
 
         included_files: list[str] = []
         summary = {

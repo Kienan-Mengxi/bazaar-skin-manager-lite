@@ -18,7 +18,7 @@ namespace BazaarSpineTrigger
     {
         public const string PluginGuid = "bazaar-skin-lite.spine-pvp-trigger";
         public const string PluginName = "Bazaar Spine PvP Trigger";
-        public const string PluginVersion = "1.6.1";
+        public const string PluginVersion = "1.6.2";
 
         internal static BepInEx.Logging.ManualLogSource Log;
         internal static Plugin Instance;
@@ -2662,6 +2662,9 @@ namespace BazaarSpineTrigger
             ScanAndAttach();
         }
 
+        private static readonly HashSet<string> LoggedMissingFiles =
+            new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         private static AnimatedPortraitClip GetOrLoadClip(
             string prefix,
             PortraitAnimRule rule,
@@ -2669,6 +2672,13 @@ namespace BazaarSpineTrigger
         {
             if (string.IsNullOrEmpty(rule.FilePath) || !File.Exists(rule.FilePath))
             {
+                string warnKey = prefix + "|" + (rule.FilePath ?? string.Empty);
+                if (Plugin.Log != null && LoggedMissingFiles.Add(warnKey))
+                {
+                    Plugin.Log.LogWarning(
+                        "3D portrait animation sheet missing or inaccessible for " + prefix +
+                        ": " + (rule.FilePath ?? "<empty>"));
+                }
                 return null;
             }
 
@@ -2732,6 +2742,12 @@ namespace BazaarSpineTrigger
                 tex.name = "BazaarSpineTrigger/anim_sheet_" + prefix;
                 if (!SpineAnimationHelper.LoadImageIntoTexture(tex, pngBytes))
                 {
+                    if (Plugin.Log != null && LoggedMissingFiles.Add("decode|" + rule.FilePath))
+                    {
+                        Plugin.Log.LogWarning(
+                            "Failed to decode 3D portrait animation PNG for " + prefix +
+                            ": " + rule.FilePath);
+                    }
                     UnityEngine.Object.Destroy(tex);
                     return null;
                 }

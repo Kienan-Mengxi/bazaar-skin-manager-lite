@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import uuid
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -34,7 +35,7 @@ from paths import (
 
 
 APP_ID = "1617400"
-MANAGER_VERSION = "1.5.7-lite"
+MANAGER_VERSION = "1.5.8-lite"
 PROJECT_ROOT = _lite_bundle_root()
 DEFAULT_RUNTIME = _lite_runtime_dll_path()
 DEFAULT_RUNTIME_METADATA = _lite_runtime_metadata_path()
@@ -1119,14 +1120,47 @@ def atomic_write_text(path: Path, text: str) -> None:
     os.replace(temporary, path)
 
 
+def repair_inherited_acl(path: Path) -> None:
+    """Restore normal inherited Windows NTFS ACLs under *path* (best-effort).
+
+    Python 3.12's ``tempfile.TemporaryDirectory`` creates directories with a
+    protected ``0o700`` DACL (``OWNER RIGHTS`` only). If an older version of the
+    manager was run elevated (as Administrator), moved pack directories kept an
+    Administrator-only ACL that caused non-elevated ``TheBazaar.exe`` to fail
+    with ``UnauthorizedAccessException`` when scanning ``data/mods``.
+    """
+    if os.name != "nt" or not path.exists():
+        return
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(
+            ["icacls", str(path), "/reset", "/T", "/C", "/Q"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            creationflags=flags,
+        )
+    except Exception:
+        pass
+
+
 def atomic_copy_tree(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
-        staged = Path(temp) / destination.name
+    # Use a plain sibling directory (not tempfile.TemporaryDirectory) so Windows
+    # preserves normal inherited NTFS ACLs even when the manager runs elevated.
+    staging_root = (
+        destination.parent / f".staging-{destination.name}-{uuid.uuid4().hex[:8]}"
+    )
+    staging_root.mkdir(parents=False, exist_ok=False)
+    try:
+        staged = staging_root / destination.name
         shutil.copytree(source, staged)
         if destination.exists():
             shutil.rmtree(destination)
         shutil.move(str(staged), str(destination))
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)
 
 
 def atomic_copy_file(source: Path, destination: Path) -> None:
@@ -1944,6 +1978,7 @@ def install_many(
                     not in active_destinations
                 ):
                     shutil.rmtree(old_path)
+        repair_inherited_acl(mods_root())
         runtime_config = configure_runtime_mods_root(game)
     except Exception:
         if plugin_dest.is_file():

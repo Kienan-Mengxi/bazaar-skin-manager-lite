@@ -1744,6 +1744,12 @@ class LiteSkinServiceTests(unittest.TestCase):
 
         fake_game_dir = Path(self._tmp.name) / "fake_diag_game"
         (fake_game_dir / "BepInEx" / "config").mkdir(parents=True, exist_ok=True)
+        plugin_dir = fake_game_dir / "BepInEx" / "plugins" / "BazaarSkinManagerRuntime"
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        (plugin_dir / "BazaarSkinManager.Runtime.dll").write_bytes(b"RT")
+        (plugin_dir / "BazaarSpineTrigger.dll").write_bytes(b"TRG")
+        (fake_game_dir / "winhttp.dll").write_bytes(b"WH")
+        (fake_game_dir / "doorstop_config.ini").write_text("[General]\nenabled=true\n", encoding="utf-8")
         (fake_game_dir / "BepInEx" / "LogOutput.log").write_text("BepInEx test log\n", encoding="utf-8")
         (fake_game_dir / "BepInEx" / "config" / "bazaar-spine-triggers.cfg").write_text(
             "@pvp_player_only=1\n", encoding="utf-8"
@@ -1766,6 +1772,10 @@ class LiteSkinServiceTests(unittest.TestCase):
             self.assertIn("bepinex/bazaar-spine-triggers.cfg", names)
             summary = json.loads(zf.read("diagnostics-summary.json").decode("utf-8"))
             self.assertEqual(summary["game"]["build_id"], "26592248")
+            self.assertTrue(summary["plugins"]["BazaarSkinManager.Runtime.dll"]["exists"])
+            self.assertTrue(summary["plugins"]["BazaarSpineTrigger.dll"]["exists"])
+            self.assertTrue(summary["plugins"]["winhttp.dll"]["exists"])
+            self.assertTrue(summary["plugins"]["doorstop_config.ini"]["exists"])
 
     def test_save_portrait_background_and_generate_3d_portrait(self) -> None:
         from PIL import Image
@@ -2246,6 +2256,48 @@ class LiteSkinServiceTests(unittest.TestCase):
         all_packs = self.service.list_packs()
         self.assertEqual([p.pack_id for p in all_packs], ["local.test.same.v2"])
         self.assertEqual(all_packs[0].assigned_adapter_id, "vanessa-default")
+
+    def test_atomic_copy_tree_preserves_inherited_acl_and_repairs_legacy(self) -> None:
+        import subprocess
+        from core.bazaar_skin_manager import atomic_copy_tree, repair_inherited_acl
+
+        if os.name != "nt":
+            self.skipTest("Windows NTFS ACL test")
+
+        # Create a parent directory with normal inherited ACLs (NOT inside TemporaryDirectory 0o700)
+        parent = Path.home() / f".bazaar-acl-test-{os.getpid()}"
+        if parent.exists():
+            shutil.rmtree(parent, ignore_errors=True)
+        try:
+            src = parent / "src_pack"
+            mods = parent / "mods"
+            src.mkdir(parents=True)
+            mods.mkdir(parents=True)
+            (src / "mod.json").write_text('{"id":"test"}', encoding="utf-8")
+
+            # 1. atomic_copy_tree must preserve inherited ACLs (no OWNER RIGHTS protected DACL)
+            dest = mods / "deployed_pack"
+            atomic_copy_tree(src, dest)
+            self.assertTrue((dest / "mod.json").is_file())
+            acl_out = subprocess.check_output(["icacls", str(dest)], text=True)
+            self.assertNotIn("OWNER RIGHTS", acl_out)
+            self.assertIn("(I)", acl_out)
+
+            # 2. repair_inherited_acl heals legacy folders created by Python 3.12 TemporaryDirectory + shutil.move
+            legacy_dest = mods / "legacy_locked_pack"
+            with tempfile.TemporaryDirectory(dir=mods) as td:
+                staged = Path(td) / "legacy_locked_pack"
+                staged.mkdir()
+                (staged / "mod.json").write_text("{}", encoding="utf-8")
+                shutil.move(str(staged), str(legacy_dest))
+            before = subprocess.check_output(["icacls", str(legacy_dest)], text=True)
+            self.assertIn("OWNER RIGHTS", before)
+            repair_inherited_acl(mods)
+            after = subprocess.check_output(["icacls", str(legacy_dest)], text=True)
+            self.assertNotIn("OWNER RIGHTS", after)
+            self.assertIn("(I)", after)
+        finally:
+            shutil.rmtree(parent, ignore_errors=True)
 
 
 if __name__ == "__main__":
