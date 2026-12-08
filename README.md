@@ -2,8 +2,8 @@
 
 轻量级独立便携版《The Bazaar》皮肤管理器，提供**在线皮肤库一键下载**、**拖拽自定义替换角色**、**分场景动态立绘与 3D 动态头像实时预览调节**、**语音自由编排**、**极速增量安装**与**一键还原**。
 
-> - **管理器下载**：[GitHub Releases（最新版 v2.7.0）](https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases)
-> - **在线皮肤库仓库**：[Kienan-Mengxi/bazaar-skin-packs](https://github.com/Kienan-Mengxi/bazaar-skin-packs)（[查看全部 15 款明日方舟动态皮肤包 `skins-v1`](https://github.com/Kienan-Mengxi/bazaar-skin-packs/releases/tag/skins-v1) — 管理器内可直接一键加速下载，也支持手动下载 `.zip` 拖入导入）
+> - **管理器下载**：[GitHub Releases（最新版 v2.7.1）](https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases)
+> - **在线皮肤库仓库**：[Kienan-Mengxi/bazaar-skin-packs](https://github.com/Kienan-Mengxi/bazaar-skin-packs)（[查看全部 25 款明日方舟动态皮肤包 `skins-v2`](https://github.com/Kienan-Mengxi/bazaar-skin-packs/releases/tag/skins-v2) — 管理器内可直接一键加速下载，也支持手动下载 `.zip` 拖入导入）
 
 ## 核心特性
 
@@ -22,13 +22,13 @@
 - **增量缓存极速多角色安装**：内置内容寻址 Spine Bundle 本地缓存（`data/manager/spine-bundle-cache/`），同时安装多位英雄或修改单个皮肤时，未变更的英雄直接秒级复用已构建缓存，无需重复编解码 UnityFS 资源包。
 - **皮肤语音槽位自由配置**：自动扫描皮肤包携带的全部语音文件（含未默认绑定的全量语音库与台词目录），支持为 19 个游戏语音槽位自由单选/多选语音（多选随机播放）、一键试听、清空还原游戏原版及跨角色自动重映射。
 - **一键导出诊断日志与安全还原**：顶部支持一键「导出诊断」，自动打包管理器日志、`BepInEx/LogOutput.log`、触发器配置与环境摘要 `.zip` 方便排查问题；首次安装自动配置内置官方 `BepInEx 5.4.23.5`，随时可「一键还原」恢复游戏原版。
-- **完全独立便携目录**：所有皮肤库、配置、缓存与原版备份全部存放在 `大巴扎Mod皮肤管理器.exe` 同级的 `data/` 目录中，不与原版 `%LOCALAPPDATA%\BazaarSkinManager` 混用。
+- **完全独立便携目录**：所有皮肤库、配置、缓存与原版备份全部存放在 `BazaarSkinManagerLite-v<版本号>.exe` 同级的 `data/` 目录中，不与原版 `%LOCALAPPDATA%\BazaarSkinManager` 混用。
 
 ## 使用方法
 
-1. 从 [GitHub Releases](https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases) 下载最新版 EXE（或自行打包获取 `dist/大巴扎Mod皮肤管理器.exe`），放到任意独立文件夹中双击运行。
+1. 从 [GitHub Releases](https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases) 下载最新版 `BazaarSkinManagerLite-v<版本号>.exe`（或自行打包获取 `dist/BazaarSkinManagerLite-v<版本号>.exe`），放到任意独立文件夹中双击运行。
 2. 确认顶部自动识别的《The Bazaar》Steam 游戏目录（如未识别可点击「更改目录」手动选择）。
-3. 点击顶部 **「在线皮肤库」** 直接选择下载并导入皮肤（或从 [在线皮肤库仓库](https://github.com/Kienan-Mengxi/bazaar-skin-packs/releases/tag/skins-v1) 手动下载 `.zip` 后直接拖入窗口任意位置完成导入）。
+3. 点击顶部 **「在线皮肤库」** 直接选择下载并导入皮肤（或从 [在线皮肤库仓库](https://github.com/Kienan-Mengxi/bazaar-skin-packs/releases/tag/skins-v2) 手动下载 `.zip` 后直接拖入窗口任意位置完成导入）。
 4. 将右侧皮肤卡片拖动至左侧目标角色格完成绑定（拖回右侧可取消绑定，右键卡片可打开设置、导出或删除）。
 5. 完全关闭《The Bazaar》游戏后，点击左侧底部的 **「一键安装」** 即可安装所有已绑定的角色皮肤；如需恢复原版点击 **「一键还原」**。
 
@@ -44,6 +44,6 @@
 # 源码直接启动
 .\.venv\Scripts\python.exe .\app.py
 
-# 重新打包单文件 EXE（输出至 dist\大巴扎Mod皮肤管理器.exe）
+# 重新打包单文件 EXE（输出至 dist\BazaarSkinManagerLite-v<版本号>.exe）
 .\build_exe.ps1
 ```

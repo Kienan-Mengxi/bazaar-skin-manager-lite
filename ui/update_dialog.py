@@ -375,7 +375,7 @@ class UpdateDialog(ctk.CTkToplevel):
             return
 
         try:
-            launch_self_replace_updater(downloaded_path)
+            launch_self_replace_updater(downloaded_path, new_version=self.info.version)
         except Exception as exc:
             get_logger().error("启动自动更新脚本失败: %s", exc, exc_info=True)
             messagebox.showerror(

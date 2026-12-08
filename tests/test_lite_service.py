@@ -1082,6 +1082,7 @@ class LiteSkinServiceTests(unittest.TestCase):
                 info, progress_cb=lambda d, t: progress_ticks.append((d, t))
             )
         self.assertTrue(out.is_file())
+        self.assertEqual(out.name, "BazaarSkinManagerLite-v9.9.9.exe")
         self.assertEqual(out.stat().st_size, len(fake_exe_bytes))
         self.assertGreater(len(progress_ticks), 0)
 
@@ -1115,7 +1116,7 @@ class LiteSkinServiceTests(unittest.TestCase):
         self.assertIn("修复限流", notes)
         self.assertEqual(upd.extract_sha256_from_notes(notes), good_sha)
 
-        # End-to-end test of PowerShell self-replace helper with Chinese directory & EXE name
+        # End-to-end test of PowerShell self-replace helper: renames to BazaarSkinManagerLite-v<ver>.exe and removes old EXE
         if os.name == "nt":
             import time
 
@@ -1123,25 +1124,34 @@ class LiteSkinServiceTests(unittest.TestCase):
             cn_dir.mkdir(parents=True, exist_ok=True)
             old_exe = cn_dir / "大巴扎Mod皮肤管理器.exe"
             old_exe.write_bytes(b"OLD_EXE_CONTENT_V1")
-            new_exe = upd.updates_dir() / "BazaarSkinManagerLite-9.9.9.exe"
+            new_exe = upd.updates_dir() / "BazaarSkinManagerLite-v9.9.9.exe"
             new_exe.parent.mkdir(parents=True, exist_ok=True)
             new_exe.write_bytes(b"NEW_EXE_CONTENT_V2")
+            expected_dst = cn_dir / "BazaarSkinManagerLite-v9.9.9.exe"
 
             script = upd.launch_self_replace_updater(
                 new_exe,
                 target_exe_override=old_exe,
                 relaunch=False,
                 wait_pids_override=[],
+                new_version="9.9.9",
             )
             deadline = time.time() + 12.0
             while time.time() < deadline:
                 try:
-                    if old_exe.read_bytes() == b"NEW_EXE_CONTENT_V2" and not script.exists():
+                    if (
+                        expected_dst.is_file()
+                        and expected_dst.read_bytes() == b"NEW_EXE_CONTENT_V2"
+                        and not old_exe.exists()
+                        and not script.exists()
+                    ):
                         break
                 except OSError:
                     pass
                 time.sleep(0.2)
-            self.assertEqual(old_exe.read_bytes(), b"NEW_EXE_CONTENT_V2")
+            self.assertTrue(expected_dst.is_file())
+            self.assertEqual(expected_dst.read_bytes(), b"NEW_EXE_CONTENT_V2")
+            self.assertFalse(old_exe.exists())
             self.assertFalse(new_exe.exists())
             self.assertFalse(script.exists())
 
@@ -1204,7 +1214,7 @@ class LiteSkinServiceTests(unittest.TestCase):
         self.assertTrue(newer_ver_exe.is_file())
         self.assertTrue(unrelated_exe.is_file())
 
-        # Also verify when running directly from a versioned EXE, it never deletes itself
+        # Also verify when running directly from a versioned EXE, it cleans legacy Chinese EXE and never deletes itself
         self_ver_exe = sim_app_dir / "BazaarSkinManagerLite-v2.1.4.exe"
         self_ver_exe.write_bytes(b"SELF")
         report2 = upd.cleanup_redundant_installers(
@@ -1213,8 +1223,9 @@ class LiteSkinServiceTests(unittest.TestCase):
             current_exe_override=self_ver_exe,
             app_dir_override=sim_app_dir,
         )
-        self.assertEqual(report2.removed_files, [])
+        self.assertEqual({p.name for p in report2.removed_files}, {"大巴扎Mod皮肤管理器.exe"})
         self.assertTrue(self_ver_exe.is_file())
+        self.assertFalse(running_exe.exists())
 
     def test_ui_smoke_custom_target_dropdown(self) -> None:
         from unittest.mock import patch

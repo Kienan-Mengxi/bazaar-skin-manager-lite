@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "1.0.0"
+    [string]$Version = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,6 +13,15 @@ $specDir = Join-Path $root "build\spec"
 if (-not (Test-Path -LiteralPath $python)) {
     throw "Missing virtual environment: $python"
 }
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $Version = (& $python -c "import sys; sys.path.insert(0, r'$root\core'); import updater; print(updater.APP_VERSION)").Trim()
+}
+$cleanVersion = $Version.Trim().TrimStart("v", "V")
+if ([string]::IsNullOrWhiteSpace($cleanVersion)) {
+    throw "Could not determine valid version string."
+}
+$exeBaseName = "BazaarSkinManagerLite-v$cleanVersion"
 
 $sitePackages = (& $python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])").Trim()
 $fmodDll = Join-Path $sitePackages "fmod_toolkit\libfmod\Windows\x64\fmod.dll"
@@ -32,7 +41,7 @@ New-Item -ItemType Directory -Force -Path $distDir, $workDir, $specDir | Out-Nul
     --onefile `
     --windowed `
     --icon "$iconFile" `
-    --name "大巴扎Mod皮肤管理器" `
+    --name "$exeBaseName" `
     --distpath $distDir `
     --workpath $workDir `
     --specpath $specDir `
@@ -82,7 +91,14 @@ if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller build failed with exit code $LASTEXITCODE"
 }
 
-$exe = Join-Path $distDir "大巴扎Mod皮肤管理器.exe"
+$exe = Join-Path $distDir "$exeBaseName.exe"
+# Remove superseded local manager EXEs so dist/ stays canonical
+Get-ChildItem -LiteralPath $distDir -File -Filter "*.exe" -ErrorAction SilentlyContinue | Where-Object {
+    $_.FullName -ne $exe -and (
+        $_.Name -eq "大巴扎Mod皮肤管理器.exe" -or
+        $_.Name -match "^BazaarSkinManagerLite-v?\d+(\.\d+)+\.exe$"
+    )
+} | Remove-Item -Force -ErrorAction SilentlyContinue
 $info = Get-Item -LiteralPath $exe
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe).Hash.ToLowerInvariant()
 Write-Host "Built: $exe ($([math]::Round($info.Length / 1MB, 2)) MB)"

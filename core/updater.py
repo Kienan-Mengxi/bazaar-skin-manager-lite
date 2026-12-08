@@ -21,7 +21,7 @@ from typing import Callable
 from app_logging import get_logger
 from paths import app_dir, data_root
 
-APP_VERSION = "2.7.0"
+APP_VERSION = "2.7.1"
 GITHUB_REPO = "Kienan-Mengxi/bazaar-skin-manager-lite"
 GITHUB_WEB_BASE = "https://github.com"
 GITHUB_RELEASES_PAGE = f"{GITHUB_WEB_BASE}/{GITHUB_REPO}/releases"
@@ -34,6 +34,16 @@ _VERSIONED_EXE_PATTERN = re.compile(
     r"^BazaarSkinManagerLite-v?(\d+(?:\.\d+)+)\.exe$",
     re.IGNORECASE,
 )
+_LEGACY_EXE_NAMES = ("大巴扎Mod皮肤管理器.exe",)
+
+
+def canonical_exe_filename(version: str) -> str:
+    """Return canonical portable EXE filename: BazaarSkinManagerLite-v<version>.exe."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(version or "").strip()).strip("._")
+    if cleaned.lower().startswith("v"):
+        cleaned = cleaned[1:]
+    cleaned = cleaned.strip("._") or "latest"
+    return f"BazaarSkinManagerLite-v{cleaned}.exe"
 
 
 @dataclass(frozen=True)
@@ -562,22 +572,26 @@ def cleanup_redundant_installers(
             else Path(sys.executable).resolve()
         )
         if target_dir.is_dir():
+            running_is_versioned = bool(_VERSIONED_EXE_PATTERN.match(current_exe.name))
+            legacy_cf = {n.casefold() for n in _LEGACY_EXE_NAMES}
             for entry in list(target_dir.iterdir()):
                 if not entry.is_file():
-                    continue
-                m = _VERSIONED_EXE_PATTERN.match(entry.name)
-                if not m:
                     continue
                 try:
                     if entry.resolve() == current_exe:
                         continue
                 except OSError:
                     continue
-                file_ver = m.group(1)
-                if is_version_newer(file_ver, current_version):
-                    # Never delete a newer version the user just downloaded beside an older EXE
-                    continue
-                _try_unlink(entry)
+                m = _VERSIONED_EXE_PATTERN.match(entry.name)
+                if m:
+                    file_ver = m.group(1)
+                    if is_version_newer(file_ver, current_version):
+                        # Never delete a newer version the user just downloaded beside an older EXE
+                        continue
+                    _try_unlink(entry)
+                elif running_is_versioned and entry.name.casefold() in legacy_cf:
+                    # Clean leftover legacy Chinese-named EXE once migrated to versioned EXE
+                    _try_unlink(entry)
 
     if removed:
         get_logger().info(
@@ -605,9 +619,9 @@ def download_release_exe(
 
     dest_dir = updates_dir()
     dest_dir.mkdir(parents=True, exist_ok=True)
-    safe_ver = re.sub(r"[^A-Za-z0-9._-]+", "_", info.version).strip("._") or "latest"
-    final_path = dest_dir / f"BazaarSkinManagerLite-{safe_ver}.exe"
-    part_path = dest_dir / f"BazaarSkinManagerLite-{safe_ver}.exe.part"
+    exe_filename = canonical_exe_filename(info.version)
+    final_path = dest_dir / exe_filename
+    part_path = dest_dir / f"{exe_filename}.part"
 
     req = urllib.request.Request(
         info.download_url,
@@ -711,14 +725,22 @@ def launch_self_replace_updater(
     target_exe_override: Path | None = None,
     relaunch: bool = True,
     wait_pids_override: list[int] | None = None,
+    new_version: str | None = None,
 ) -> Path:
-    """Spawn a detached PowerShell helper that replaces the running EXE and restarts it."""
+    """Spawn a detached PowerShell helper that updates the EXE to BazaarSkinManagerLite-v<ver>.exe and restarts it."""
     if target_exe_override is None and not is_frozen_exe():
         raise RuntimeError("当前为源码运行模式，不会覆盖 python.exe；请直接从下载目录运行新版 EXE。")
-    target_exe = (target_exe_override or Path(sys.executable)).resolve()
+    old_exe = (target_exe_override or Path(sys.executable)).resolve()
     downloaded_exe = downloaded_exe.resolve()
     if not downloaded_exe.is_file():
         raise FileNotFoundError(f"找不到已下载的更新文件：{downloaded_exe}")
+
+    if new_version:
+        target_name = canonical_exe_filename(new_version)
+    else:
+        m = _VERSIONED_EXE_PATTERN.match(downloaded_exe.name)
+        target_name = canonical_exe_filename(m.group(1)) if m else old_exe.name
+    target_exe = (old_exe.parent / target_name).resolve()
 
     upd_dir = updates_dir()
     upd_dir.mkdir(parents=True, exist_ok=True)
@@ -750,13 +772,14 @@ def launch_self_replace_updater(
         "$ErrorActionPreference = 'Continue'\r\n"
         f"$waitPids = @({pids_literal})\r\n"
         f"$src = {_ps_quote(str(downloaded_exe))}\r\n"
+        f"$oldExe = {_ps_quote(str(old_exe))}\r\n"
         f"$dst = {_ps_quote(str(target_exe))}\r\n"
         f"$log = {_ps_quote(str(log_path))}\r\n"
         "$self = $MyInvocation.MyCommand.Path\r\n"
         "function Write-UpdLog($msg) {\r\n"
         "    try { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $msg) -Encoding UTF8 } catch {}\r\n"
         "}\r\n"
-        "Write-UpdLog ('Starting update: ' + $src + ' -> ' + $dst + ' (waitPids=' + ($waitPids -join ',') + ')')\r\n"
+        "Write-UpdLog ('Starting update: ' + $src + ' -> ' + $dst + ' (old=' + $oldExe + ', waitPids=' + ($waitPids -join ',') + ')')\r\n"
         "for ($i = 0; $i -lt 50; $i++) {\r\n"
         "    $alive = $false\r\n"
         "    foreach ($wp in $waitPids) {\r\n"
@@ -778,7 +801,18 @@ def launch_self_replace_updater(
         "    }\r\n"
         "}\r\n"
         "if ($replaced) {\r\n"
-        "    Write-UpdLog 'EXE replaced successfully.'\r\n"
+        "    Write-UpdLog ('EXE updated successfully: ' + $dst)\r\n"
+        "    if ($oldExe.ToLowerInvariant() -ne $dst.ToLowerInvariant() -and (Test-Path -LiteralPath $oldExe)) {\r\n"
+        "        for ($k = 0; $k -lt 20; $k++) {\r\n"
+        "            try {\r\n"
+        "                Remove-Item -LiteralPath $oldExe -Force -ErrorAction Stop\r\n"
+        "                Write-UpdLog ('Removed superseded EXE: ' + $oldExe)\r\n"
+        "                break\r\n"
+        "            } catch {\r\n"
+        "                Start-Sleep -Milliseconds 300\r\n"
+        "            }\r\n"
+        "        }\r\n"
+        "    }\r\n"
         "    Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n"
         "    Get-ChildItem -LiteralPath (Split-Path -Parent $src) -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.exe', '.part') } | Remove-Item -Force -ErrorAction SilentlyContinue\r\n"
         "} else {\r\n"
