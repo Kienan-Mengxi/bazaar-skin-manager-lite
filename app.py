@@ -231,14 +231,16 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._slot_thumb_cache: dict[tuple, ctk.CTkImage] = {}
         self._active_slot_refs: dict[str, ctk.CTkImage] = {}
 
-        # Internal drag-and-drop & context menu state
+        # Internal drag-and-drop, multi-select & context menu state
         self._drag: dict | None = None
         self._active_menu: tk.Menu | None = None
         self._store_dialog: SkinStoreDialog | None = None
+        self._select_mode: bool = False
+        self._selected_pack_ids: set[str] = set()
 
         self._build_ui()
         self._bind_dnd()
-        self.bind("<Escape>", lambda _e: self._cancel_drag())
+        self.bind("<Escape>", self._on_escape_pressed)
         self._update_buttons()
         self.status_label.configure(text="正在检测游戏目录与皮肤列表…", text_color=TEXT_SECONDARY)
         self._startup_refresh_job = self.after(20, self.refresh_async)
@@ -667,14 +669,76 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             pady=2,
         )
 
+        self.skin_header_actions = ctk.CTkFrame(skin_header, fg_color="transparent")
+        self.skin_header_actions.grid(row=0, column=2, sticky="e")
+
         self.skin_count_label = ctk.CTkLabel(
-            skin_header,
+            self.skin_header_actions,
             text="共 0 套",
             font=(FONT_FAMILY, 11),
             text_color=TEXT_MUTED,
             anchor="e",
         )
-        self.skin_count_label.grid(row=0, column=2, sticky="e")
+        self.skin_count_label.pack(side="left", padx=(0, 8))
+
+        self.btn_batch_select = ctk.CTkButton(
+            self.skin_header_actions,
+            text="多选删除",
+            width=68,
+            height=24,
+            font=(FONT_FAMILY, 11),
+            fg_color=BG_DROP,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_SECONDARY,
+            corner_radius=7,
+            command=self._enter_select_mode,
+        )
+        self.btn_batch_select.pack(side="left")
+
+        self.btn_select_all = ctk.CTkButton(
+            self.skin_header_actions,
+            text="全选",
+            width=60,
+            height=24,
+            font=(FONT_FAMILY, 11),
+            fg_color=BG_DROP,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            corner_radius=7,
+            command=self._toggle_select_all,
+        )
+        self.btn_batch_delete = ctk.CTkButton(
+            self.skin_header_actions,
+            text="删除所选 (0)",
+            width=96,
+            height=24,
+            font=(FONT_FAMILY, 11, "bold"),
+            fg_color=DANGER_BG,
+            hover_color=DANGER_HOVER,
+            border_width=1,
+            border_color=DANGER_BORDER,
+            text_color=DANGER_TEXT,
+            corner_radius=7,
+            command=self._batch_delete_selected,
+        )
+        self.btn_exit_select = ctk.CTkButton(
+            self.skin_header_actions,
+            text="完成",
+            width=52,
+            height=24,
+            font=(FONT_FAMILY, 11),
+            fg_color=BG_DROP,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_SECONDARY,
+            corner_radius=7,
+            command=self._exit_select_mode,
+        )
 
         self.skin_scroll = ctk.CTkScrollableFrame(
             self.skin_panel,
@@ -1142,7 +1206,8 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             title,
             badge,
         )
-        frame_key = (*core_key, rounded_scale)
+        is_selected = self._select_mode and (pack.pack_id in self._selected_pack_ids)
+        frame_key = (*core_key, rounded_scale, self._select_mode, is_selected)
         cached = self._tile_frame_cache.get(frame_key)
         if cached is not None:
             return cached
@@ -1167,6 +1232,8 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
                     hover_progress=t,
                     matte_hex=BG_CARD,
                     phys_scale=phys_scale,
+                    selection_mode=self._select_mode,
+                    selected=is_selected,
                 ),
                 master=self,
             )
@@ -1433,11 +1500,16 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         unassigned = self._unassigned_packs()
         unassigned_ids = {p.pack_id for p in unassigned}
+        self._selected_pack_ids &= unassigned_ids
+        if self._select_mode and not unassigned:
+            self._select_mode = False
+            self._selected_pack_ids.clear()
         total = len(self.packs)
         self.skin_title_label.configure(text=f"皮肤库 ({len(unassigned)})")
         self.skin_count_label.configure(
             text=f"共 {total} 套 · 已绑定 {total - len(unassigned)} 套"
         )
+        self._sync_select_mode_controls(unassigned_count=len(unassigned))
 
         # Hide assigned packs immediately without destroying them
         for pid, w in self._skin_tile_pool.items():
@@ -1491,6 +1563,123 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             c = idx % cols
             lbl.grid(row=r, column=c, padx=pad_r, pady=pad_r, sticky="nw")
 
+    def _on_escape_pressed(self, _event=None) -> None:
+        if self._drag is not None:
+            self._cancel_drag()
+        elif self._select_mode:
+            self._exit_select_mode()
+
+    def _sync_select_mode_controls(self, *, unassigned_count: int | None = None) -> None:
+        if unassigned_count is None:
+            unassigned_count = len(self._unassigned_packs())
+        if self._select_mode:
+            self.skin_count_label.pack_forget()
+            self.btn_batch_select.pack_forget()
+            self.skin_hint_label.configure(text="点击皮肤卡片多选 · 按 Esc 退出多选")
+            sel_cnt = len(self._selected_pack_ids)
+            all_selected = unassigned_count > 0 and sel_cnt >= unassigned_count
+            self.btn_select_all.configure(
+                text="取消全选" if all_selected else "全选",
+                state="disabled" if (self.busy or unassigned_count == 0) else "normal",
+            )
+            self.btn_batch_delete.configure(
+                text=f"删除所选 ({sel_cnt})",
+                state="disabled" if (self.busy or sel_cnt == 0) else "normal",
+            )
+            self.btn_exit_select.configure(state="disabled" if self.busy else "normal")
+            if not self.btn_select_all.winfo_manager():
+                self.btn_select_all.pack(side="left", padx=(0, 6))
+            if not self.btn_batch_delete.winfo_manager():
+                self.btn_batch_delete.pack(side="left", padx=(0, 6))
+            if not self.btn_exit_select.winfo_manager():
+                self.btn_exit_select.pack(side="left")
+        else:
+            self.btn_select_all.pack_forget()
+            self.btn_batch_delete.pack_forget()
+            self.btn_exit_select.pack_forget()
+            self.skin_hint_label.configure(text="按住拖至左侧角色格绑定 · 右键管理皮肤")
+            if not self.skin_count_label.winfo_manager():
+                self.skin_count_label.pack(side="left", padx=(0, 8))
+            if not self.btn_batch_select.winfo_manager():
+                self.btn_batch_select.pack(side="left")
+            self.btn_batch_select.configure(
+                state="disabled" if (self.busy or unassigned_count == 0) else "normal"
+            )
+
+    def _enter_select_mode(self, *, initial_pack_id: str | None = None) -> None:
+        if self.busy:
+            return
+        unassigned = self._unassigned_packs()
+        if not unassigned:
+            return
+        self._cancel_drag(animate=False)
+        self._dismiss_context_menu()
+        self._select_mode = True
+        self._selected_pack_ids.clear()
+        if initial_pack_id and any(p.pack_id == initial_pack_id for p in unassigned):
+            self._selected_pack_ids.add(initial_pack_id)
+        self._sync_skin_grid()
+
+    def _exit_select_mode(self) -> None:
+        if not self._select_mode and not self._selected_pack_ids:
+            return
+        self._select_mode = False
+        self._selected_pack_ids.clear()
+        self._sync_skin_grid()
+
+    def _toggle_select_pack(self, pack_id: str) -> None:
+        if pack_id in self._selected_pack_ids:
+            self._selected_pack_ids.remove(pack_id)
+        else:
+            self._selected_pack_ids.add(pack_id)
+        pack = self._pack_by_id(pack_id)
+        lbl = self._skin_tile_widgets.get(pack_id)
+        if pack is not None and lbl is not None and lbl.winfo_exists():
+            phys_scale = self._widget_scaling(self.skin_scroll)
+            frames = self._get_cached_tile_frames(pack, phys_scale)
+            self._skin_tile_frames_by_id[pack_id] = frames
+            self._hover_anim.forget(lbl)
+            lbl.configure(image=frames[0])
+            lbl._current_photo = frames[0]  # type: ignore[attr-defined]
+        self._sync_select_mode_controls()
+
+    def _toggle_select_all(self) -> None:
+        if self.busy or not self._select_mode:
+            return
+        unassigned_ids = {p.pack_id for p in self._unassigned_packs()}
+        if unassigned_ids and self._selected_pack_ids >= unassigned_ids:
+            self._selected_pack_ids.clear()
+        else:
+            self._selected_pack_ids = set(unassigned_ids)
+        self._sync_skin_grid()
+
+    def _batch_delete_selected(self) -> None:
+        if self.busy or not self._selected_pack_ids:
+            return
+        target_ids = list(self._selected_pack_ids)
+        target_packs = [p for p in self.packs if p.pack_id in self._selected_pack_ids]
+        if not target_packs:
+            return
+        any_deployed = any(p.deployed for p in target_packs)
+        listing = "\n".join(f"• {skin_card_title(p.name)}" for p in target_packs[:8])
+        if len(target_packs) > 8:
+            listing += f"\n…等共 {len(target_packs)} 套"
+        extra = "\n\n其中包含当前已安装的皮肤，删除后请重新点击「一键安装」或「一键还原」。" if any_deployed else ""
+        if not messagebox.askyesno(
+            "批量删除皮肤包",
+            f"确定删除选中的 {len(target_packs)} 套皮肤包？\n\n{listing}{extra}",
+            parent=self,
+        ):
+            return
+        deleted = self.service.delete_packs(target_ids)
+        self._select_mode = False
+        self._selected_pack_ids.clear()
+        self.status_label.configure(
+            text=f"已批量删除 {deleted} 套皮肤包",
+            text_color=TEXT_SECONDARY,
+        )
+        self.refresh_all()
+
     # ---- Smooth Internal Drag-and-Drop Engine ----------------------------
 
     def _on_skin_tile_press(self, event, pack_id: str) -> None:
@@ -1498,6 +1687,12 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             return
         self._dismiss_context_menu()
         if self._pack_by_id(pack_id) is None:
+            return
+        if self._select_mode:
+            self._toggle_select_pack(pack_id)
+            return
+        if bool(getattr(event, "state", 0) & 0x0004):
+            self._enter_select_mode(initial_pack_id=pack_id)
             return
         self._drag = {
             "pack_id": pack_id,
@@ -2121,8 +2316,9 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             state="normal" if (not self.busy and game_ok and assigned_count > 0) else "disabled",
         )
         self.btn_undeploy.configure(
-            state="normal" if (not self.busy and deployed) else "disabled"
+            state="normal" if (not self.busy and (deployed or assigned_count > 0)) else "disabled"
         )
+        self._sync_select_mode_controls()
 
     def _run_async(
         self,
@@ -2258,6 +2454,130 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             return
         self._import_paths(zip_paths)
 
+    def _ask_duplicate_import_action(self, existing_matches: list[str]) -> bool | None:
+        """Ask user whether to preserve original settings when importing duplicate same-name packs.
+
+        Returns:
+            True  -> overwrite & preserve existing user settings
+            False -> overwrite & reset to the new ZIP's default settings
+            None  -> cancel import
+        """
+        result: dict[str, bool | None] = {"preserve": None}
+
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("发现同名皮肤包")
+        dlg.geometry("520x360")
+        dlg.minsize(460, 320)
+        dlg.configure(fg_color=BG_ROOT)
+        dlg.transient(self)
+        dlg.grab_set()
+        apply_window_icon(dlg)
+
+        dlg.grid_columnconfigure(0, weight=1)
+        dlg.grid_rowconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            dlg,
+            text=f"检测到以下 {len(existing_matches)} 个同名皮肤包已存在于本地：",
+            font=(FONT_FAMILY, 14, "bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 8))
+
+        list_card = ctk.CTkFrame(
+            dlg,
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            corner_radius=10,
+        )
+        list_card.grid(row=1, column=0, sticky="nsew", padx=20, pady=(0, 12))
+        list_card.grid_columnconfigure(0, weight=1)
+        list_card.grid_rowconfigure(0, weight=1)
+
+        box = ctk.CTkTextbox(
+            list_card,
+            font=(FONT_FAMILY, 12),
+            fg_color="transparent",
+            text_color=TEXT_PRIMARY,
+            wrap="word",
+            border_width=0,
+        )
+        box.grid(row=0, column=0, sticky="nsew", padx=10, pady=8)
+        box.insert("1.0", "\n".join(existing_matches))
+        box.configure(state="disabled")
+
+        ctk.CTkLabel(
+            dlg,
+            text="覆盖导入时，是否保留原皮肤的自定义设置（立绘坐标、5 场景偏移、头像与自定义语音）？",
+            font=(FONT_FAMILY, 11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+            wraplength=475,
+            justify="left",
+        ).grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 14))
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 18))
+        btn_row.grid_columnconfigure(0, weight=1)
+
+        def _choose(val: bool | None) -> None:
+            result["preserve"] = val
+            dlg.destroy()
+
+        dlg.protocol("WM_DELETE_WINDOW", lambda: _choose(None))
+
+        ctk.CTkButton(
+            btn_row,
+            text="取消",
+            width=76,
+            height=34,
+            font=(FONT_FAMILY, 12),
+            fg_color=BG_DROP,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_SECONDARY,
+            corner_radius=9,
+            command=lambda: _choose(None),
+        ).grid(row=0, column=0, sticky="w")
+
+        right_btns = ctk.CTkFrame(btn_row, fg_color="transparent")
+        right_btns.grid(row=0, column=1, sticky="e")
+
+        ctk.CTkButton(
+            right_btns,
+            text="使用新包默认设置",
+            width=136,
+            height=34,
+            font=(FONT_FAMILY, 12),
+            fg_color=BG_CARD,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            corner_radius=9,
+            command=lambda: _choose(False),
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            right_btns,
+            text="保留原皮肤设置",
+            width=126,
+            height=34,
+            font=(FONT_FAMILY, 12, "bold"),
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER,
+            text_color="#FFFFFF",
+            corner_radius=9,
+            command=lambda: _choose(True),
+        ).pack(side="left")
+
+        dlg.lift()
+        dlg.focus_force()
+        self.wait_window(dlg)
+        return result["preserve"]
+
     def _import_paths(self, archives: list[Path]) -> None:
         existing_matches: list[str] = []
         for archive in archives:
@@ -2269,17 +2589,12 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 _pid, existing_name = match
                 existing_matches.append(f"• {existing_name}（{archive.name}）")
 
+        preserve_settings = True
         if existing_matches:
-            listing = "\n".join(existing_matches[:6])
-            if len(existing_matches) > 6:
-                listing += f"\n…等共 {len(existing_matches)} 个"
-            if not messagebox.askyesno(
-                "覆盖已有皮肤包",
-                f"以下皮肤包已存在于本地：\n\n{listing}\n\n"
-                "是否覆盖更新？（原有的立绘位置缩放与自定义语音设置将自动保留）",
-                parent=self,
-            ):
+            choice = self._ask_duplicate_import_action(existing_matches)
+            if choice is None:
                 return
+            preserve_settings = choice
 
         total_archives = len(archives)
 
@@ -2299,7 +2614,9 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
                     pass
                 try:
                     info, _ = self.service.import_zip(
-                        archive, auto_assign=False, preserve_user_settings=True
+                        archive,
+                        auto_assign=False,
+                        preserve_user_settings=preserve_settings,
                     )
                     imported.append(info)
                 except Exception as exc:
@@ -2324,10 +2641,16 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             if imported:
                 names = "、".join(skin_card_title(info.name) for info in imported)
                 any_deployed_dirty = any(p.deployed for p in imported)
+                setting_note = "原有设置已保留" if preserve_settings else "已采用新包默认设置"
                 if any_deployed_dirty:
                     self.status_label.configure(
-                        text=f"已更新：{names}（原有设置已保留，请重新点击「一键安装」生效）",
+                        text=f"已更新：{names}（{setting_note}，请重新点击「一键安装」生效）",
                         text_color=TAG_WARN_TEXT,
+                    )
+                elif existing_matches:
+                    self.status_label.configure(
+                        text=f"已覆盖导入：{names}（{setting_note}）",
+                        text_color=TAG_DEPLOYED_TEXT,
                     )
                 else:
                     self.status_label.configure(
@@ -2505,18 +2828,42 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
     def _undeploy_clicked(self) -> None:
         if self.busy:
             return
-        if not messagebox.askyesno(
-            "一键还原",
-            "确认关闭游戏并恢复原版文件？（本地皮肤包会保留）",
-            parent=self,
-        ):
+        deployed = bool(self.game_status and self.game_status.deployed)
+        prev_assigned_ids = {p.pack_id for p in self._assigned_packs_ordered()}
+        if deployed:
+            prompt = (
+                "确认关闭游戏并恢复原版文件？\n\n"
+                "同时会将左侧已绑定的皮肤全部脱下移回右侧皮肤库（本地皮肤包会保留）。"
+            )
+        else:
+            prompt = "当前尚未写入游戏文件，是否将左侧已绑定的皮肤全部脱下移回右侧皮肤库？"
+        if not messagebox.askyesno("一键还原", prompt, parent=self):
             return
 
         def _done(_removed: list[str]) -> None:
-            self.status_label.configure(text="已还原为游戏原版", text_color=TAG_DEPLOYED_TEXT)
-            messagebox.showinfo("还原完成", "游戏已恢复为原版状态。", parent=self)
+            if prev_assigned_ids:
+                self._sync_skin_grid(highlight_pack_ids=prev_assigned_ids)
+            if deployed:
+                self.status_label.configure(
+                    text="已还原为游戏原版，左侧皮肤已全部移回右侧皮肤库",
+                    text_color=TAG_DEPLOYED_TEXT,
+                )
+                messagebox.showinfo(
+                    "还原完成",
+                    "游戏已恢复为原版状态，左侧绑定的皮肤已全部脱下移回右侧皮肤库。",
+                    parent=self,
+                )
+            else:
+                self.status_label.configure(
+                    text="已将左侧皮肤全部脱下移回右侧皮肤库",
+                    text_color=TAG_DEPLOYED_TEXT,
+                )
 
-        self._run_async("正在还原原版…", self.service.undeploy_all, _done)
+        self._run_async(
+            "正在还原原版…" if deployed else "正在取消左侧皮肤绑定…",
+            self.service.undeploy_all,
+            _done,
+        )
 
     # ---- GitHub Auto-Update ----------------------------------------------
 

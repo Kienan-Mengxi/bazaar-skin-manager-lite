@@ -2011,6 +2011,201 @@ class LiteSkinServiceTests(unittest.TestCase):
         self.assertNotIn("5926e352", summary)
         self.assertNotIn("Full Changelog", summary)
 
+    def test_smooth_scroll_ignores_wheel_when_occluded_by_other_window(self) -> None:
+        import types
+        from unittest.mock import patch
+        import ui.animations as anim_mod
+
+        class _FakeRoot:
+            def __init__(self) -> None:
+                self.bound = False
+
+            def bind_all(self, *_a, **_k) -> None:
+                self.bound = True
+
+            def after(self, _ms, _cb):
+                return "job1"
+
+            def after_cancel(self, _job) -> None:
+                pass
+
+            def winfo_exists(self) -> bool:
+                return True
+
+        class _FakeCanvas:
+            def winfo_exists(self) -> bool:
+                return True
+
+            def winfo_ismapped(self) -> bool:
+                return True
+
+            def winfo_rootx(self) -> int:
+                return 100
+
+            def winfo_rooty(self) -> int:
+                return 100
+
+            def winfo_width(self) -> int:
+                return 600
+
+            def winfo_height(self) -> int:
+                return 500
+
+            def yview(self) -> tuple[float, float]:
+                return (0.0, 0.4)
+
+            def bbox(self, _tag: str) -> tuple[int, int, int, int]:
+                return (0, 0, 600, 1200)
+
+        class _FakeScrollFrame:
+            def __init__(self, canvas) -> None:
+                self._parent_canvas = canvas
+
+        root = _FakeRoot()
+        canvas = _FakeCanvas()
+        ctrl = anim_mod.SmoothScrollController(root)  # type: ignore[arg-type]
+        ctrl.register(_FakeScrollFrame(canvas))
+        evt = types.SimpleNamespace(x_root=250, y_root=250, delta=-120)
+
+        # 1. Covered by an external application window -> blocked with "break" and zero velocity
+        with (
+            patch.object(anim_mod, "_widget_top_level_hwnd", return_value=0x1111),
+            patch.object(anim_mod, "_top_level_hwnd_at_point", return_value=0x9999),
+            patch.object(anim_mod, "_hwnd_belongs_to_current_process", return_value=False),
+        ):
+            res = ctrl._on_mouse_wheel(evt)
+            self.assertEqual(res, "break")
+            self.assertEqual(ctrl._velocity, {})
+
+        # 2. Covered by another dialog in our own process -> main canvas does NOT scroll, event passes to dialog
+        with (
+            patch.object(anim_mod, "_widget_top_level_hwnd", return_value=0x1111),
+            patch.object(anim_mod, "_top_level_hwnd_at_point", return_value=0x2222),
+            patch.object(anim_mod, "_hwnd_belongs_to_current_process", return_value=True),
+        ):
+            res = ctrl._on_mouse_wheel(evt)
+            self.assertIsNone(res)
+            self.assertEqual(ctrl._velocity, {})
+
+        # 3. Directly uncovered on top -> smooth scrolls normally
+        with (
+            patch.object(anim_mod, "_widget_top_level_hwnd", return_value=0x1111),
+            patch.object(anim_mod, "_top_level_hwnd_at_point", return_value=0x1111),
+        ):
+            res = ctrl._on_mouse_wheel(evt)
+            self.assertEqual(res, "break")
+            self.assertIn(id(canvas), ctrl._velocity)
+            self.assertGreater(ctrl._velocity[id(canvas)], 0.0)
+
+    def _make_minimal_pack_zip(self, dest_zip: Path, *, pack_id: str, name: str) -> Path:
+        from mod_studio_core import StudioWorkspace
+
+        stage = Path(self._tmp.name) / f"stage_{pack_id.replace('.', '_')}"
+        ws = StudioWorkspace.create(
+            pack_id,
+            root=stage,
+            name=name,
+            version="1.0.0",
+            hero="Vanessa",
+            skin="Skin_VAN_01/A",
+            skin_name_contains="VAN_01a",
+        )
+        pg = ws.directory / "assets" / "portrait_gameplay.png"
+        pg.parent.mkdir(parents=True, exist_ok=True)
+        pg.write_bytes(_make_dummy_png_bytes((256, 256)))
+        ws.state["visual_slots"] = {"portrait_gameplay": "assets/portrait_gameplay.png"}
+        ws.save()
+        ws.build_pack()
+        with zipfile.ZipFile(dest_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for rel in ("mod.json", "asset-index.json", "assets/portrait_gameplay.png"):
+                zf.write(ws.directory / rel, rel)
+        return dest_zip
+
+    def test_undeploy_all_unassigns_all_hero_slots_and_batch_delete(self) -> None:
+        from unittest.mock import patch
+        import core.lite_service as ls_mod
+
+        tmp_root = Path(self._tmp.name)
+        z1 = self._make_minimal_pack_zip(tmp_root / "p1.zip", pack_id="local.test.p1", name="测试皮肤一")
+        z2 = self._make_minimal_pack_zip(tmp_root / "p2.zip", pack_id="local.test.p2", name="测试皮肤二")
+        z3 = self._make_minimal_pack_zip(tmp_root / "p3.zip", pack_id="local.test.p3", name="测试皮肤三")
+
+        p1, _ = self.service.import_zip(z1)
+        p2, _ = self.service.import_zip(z2)
+        p3, _ = self.service.import_zip(z3)
+
+        self.service.assign_pack(p1.pack_id, "vanessa-default")
+        self.service.assign_pack(p2.pack_id, "mak-default")
+        assigned = [p for p in self.service.list_packs() if p.enabled]
+        self.assertEqual(len(assigned), 2)
+
+        # 1. undeploy_all restores game files (mocked) AND unassigns all left-side hero slots
+        with (
+            patch.object(ls_mod, "is_game_running", return_value=False),
+            patch.object(ls_mod, "installation_diagnostics", return_value={"installed": True}),
+            patch.object(ls_mod, "uninstall", return_value=["dummy.bundle"]),
+        ):
+            removed = self.service.undeploy_all()
+            self.assertEqual(removed, ["dummy.bundle"])
+
+        packs_after = self.service.list_packs()
+        self.assertEqual(len(packs_after), 3)
+        self.assertTrue(all(not p.enabled and p.assigned_adapter_id is None for p in packs_after))
+
+        # 2. Batch delete removes multiple selected packs in one call
+        deleted = self.service.delete_packs([p1.pack_id, p2.pack_id])
+        self.assertEqual(deleted, 2)
+        remaining = [p.pack_id for p in self.service.list_packs()]
+        self.assertEqual(remaining, [p3.pack_id])
+
+    def test_duplicate_import_same_name_preserve_vs_reset_settings(self) -> None:
+        tmp_root = Path(self._tmp.name)
+        z_orig = self._make_minimal_pack_zip(
+            tmp_root / "same_orig.zip",
+            pack_id="local.test.same.v1",
+            name="同名测试皮肤",
+        )
+        z_same_name_new_id = self._make_minimal_pack_zip(
+            tmp_root / "same_new_id.zip",
+            pack_id="local.test.same.v2",
+            name="同名测试皮肤",
+        )
+
+        p1, _ = self.service.import_zip(z_orig)
+        self.service.assign_pack(p1.pack_id, "vanessa-default")
+        # Customize portrait transform so we can tell preserved vs reset
+        self.service.save_skin_placement(
+            p1.pack_id,
+            portrait={"offset_x": 42.0, "offset_y": -18.0, "scale": 1.25},
+        )
+
+        # inspect_zip_existing_pack matches BOTH same pack_id AND different pack_id with same display name
+        m_id = self.service.inspect_zip_existing_pack(z_orig)
+        self.assertIsNotNone(m_id)
+        self.assertEqual(m_id[1], "同名测试皮肤")
+        m_name = self.service.inspect_zip_existing_pack(z_same_name_new_id)
+        self.assertIsNotNone(m_name)
+        self.assertEqual(m_name[0], "local.test.same.v1")
+
+        # 1. Re-import with preserve_user_settings=True -> keeps custom portrait transform
+        self.service.import_zip(z_orig, preserve_user_settings=True)
+        pl_preserved = self.service.get_skin_placement(p1.pack_id)
+        self.assertAlmostEqual(pl_preserved["portrait"]["offset_x"], 42.0, places=1)
+        self.assertAlmostEqual(pl_preserved["portrait"]["scale"], 1.25, places=2)
+
+        # 2. Re-import with preserve_user_settings=False -> resets to new ZIP defaults
+        self.service.import_zip(z_orig, preserve_user_settings=False)
+        pl_reset = self.service.get_skin_placement(p1.pack_id)
+        self.assertAlmostEqual(pl_reset["portrait"]["offset_x"], 0.0, places=1)
+        self.assertAlmostEqual(pl_reset["portrait"]["scale"], 1.0, places=2)
+
+        # 3. Overwrite by same display name (different pack_id) cleanly replaces old workspace & migrates assignment
+        p2, _ = self.service.import_zip(z_same_name_new_id, preserve_user_settings=False)
+        self.assertEqual(p2.pack_id, "local.test.same.v2")
+        all_packs = self.service.list_packs()
+        self.assertEqual([p.pack_id for p in all_packs], ["local.test.same.v2"])
+        self.assertEqual(all_packs[0].assigned_adapter_id, "vanessa-default")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

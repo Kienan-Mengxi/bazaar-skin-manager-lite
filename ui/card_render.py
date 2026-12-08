@@ -304,6 +304,8 @@ def compose_framed_skin_tile(
     height: int = SKIN_TILE_H,
     radius: int = SKIN_TILE_RADIUS,
     pad: int = TILE_CANVAS_PAD,
+    selection_mode: bool = False,
+    selected: bool = False,
 ) -> Image.Image:
     """Compose a complete, never-clipped rounded tile with crisp border & hover lift at exact physical px."""
     t = max(0.0, min(1.0, float(hover_progress)))
@@ -340,18 +342,34 @@ def compose_framed_skin_tile(
     canvas.alpha_composite(art, (ox, oy))
 
     # Crisp complete rounded border drawn ON TOP of the rounded card (all 4 sides + corners 100% intact)
-    b_col_hex = border_hex or lerp_hex("#313D52", "#60A5FA", t)
-    b_width = int(round((1.6 + 0.8 * t) * sf))
+    if selected:
+        b_col_hex = "#EF4444"
+        b_width = int(round(2.8 * sf))
+    else:
+        b_col_hex = border_hex or lerp_hex("#313D52", "#60A5FA", t)
+        b_width = int(round((1.6 + 0.8 * t) * sf))
     border_layer = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
     bdraw = ImageDraw.Draw(border_layer)
+    if selected:
+        # Subtle red-tinted highlight veil so selected cards stand out unmistakably
+        veil = Image.new("RGBA", (card_w, card_h), (239, 68, 68, 42))
+        veil_rounded = _apply_rounded_mask(veil, r_2x)
+        canvas.alpha_composite(veil_rounded, (ox, oy))
     bdraw.rounded_rectangle(
         [ox, oy, ox + card_w - 1, oy + card_h - 1],
         radius=r_2x,
         outline=hex_to_rgba(b_col_hex, 255),
         width=b_width,
     )
-    # Subtle outer halo ring on hover
-    if t > 0.15:
+    # Subtle outer halo ring on hover or selection
+    if selected:
+        bdraw.rounded_rectangle(
+            [ox - sf, oy - sf, ox + card_w - 1 + sf, oy + card_h - 1 + sf],
+            radius=r_2x + sf,
+            outline=(239, 68, 68, 125),
+            width=sf,
+        )
+    elif t > 0.15:
         halo_alpha = int(round(85 * t))
         bdraw.rounded_rectangle(
             [ox - sf, oy - sf, ox + card_w - 1 + sf, oy + card_h - 1 + sf],
@@ -359,6 +377,37 @@ def compose_framed_skin_tile(
             outline=hex_to_rgba(BORDER_ACCENT, halo_alpha),
             width=sf,
         )
+
+    # Top-left selection checkbox overlay in multi-select mode
+    if selection_mode:
+        cb_size = 20 * sf
+        cb_x = ox + 7 * sf
+        cb_y = oy + 7 * sf
+        if selected:
+            bdraw.ellipse(
+                [cb_x, cb_y, cb_x + cb_size, cb_y + cb_size],
+                fill=(239, 68, 68, 245),
+                outline=(255, 255, 255, 240),
+                width=int(round(1.6 * sf)),
+            )
+            # Crisp white checkmark
+            bdraw.line(
+                [
+                    (cb_x + int(cb_size * 0.26), cb_y + int(cb_size * 0.52)),
+                    (cb_x + int(cb_size * 0.44), cb_y + int(cb_size * 0.70)),
+                    (cb_x + int(cb_size * 0.75), cb_y + int(cb_size * 0.32)),
+                ],
+                fill=(255, 255, 255, 255),
+                width=int(round(2.2 * sf)),
+                joint="curve",
+            )
+        else:
+            bdraw.ellipse(
+                [cb_x, cb_y, cb_x + cb_size, cb_y + cb_size],
+                fill=(15, 23, 42, 185),
+                outline=(203, 213, 225, 220),
+                width=int(round(1.6 * sf)),
+            )
     canvas.alpha_composite(border_layer)
 
     out_w = max(1, round((width + pad * 2) * phys_scale))

@@ -35,6 +35,7 @@ from core.spine_static_preview import (
     REFERENCE_HEIGHT,
     REFERENCE_WIDTH,
 )
+from ui.animations import window_under_screen_point_belongs_to
 from ui.theme import (
     ACCENT_BLUE,
     ACCENT_BLUE_HOVER,
@@ -1860,6 +1861,8 @@ class SkinSettingsDialog(ctk.CTkToplevel):
         self._drag_origin = None
 
     def _on_mouse_wheel(self, event: tk.Event) -> None:
+        if not window_under_screen_point_belongs_to(self.canvas, int(event.x_root), int(event.y_root)):
+            return
         step = 0.05 if event.delta > 0 else -0.05
         x, y, s = self._get_active_values()
         self._set_active_values(x, y, s + step)

@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import math
+import os
 import time
 import tkinter as tk
 from typing import Callable
@@ -268,10 +271,116 @@ class HoverFrameAnimator:
             self._tick_job = self._root.after(FRAME_MS, self._tick)
 
 
+_GA_ROOT = 2
+_CTK_SCROLL_GUARD_INSTALLED = False
+
+
+def _top_level_hwnd_at_point(x_root: int, y_root: int) -> int:
+    """Return the Win32 top-level window HWND directly visible under screen point (x_root, y_root)."""
+    if os.name != "nt":
+        return 0
+    try:
+        user32 = ctypes.windll.user32
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = ctypes.c_void_p
+        user32.GetAncestor.argtypes = [ctypes.c_void_p, wintypes.UINT]
+        user32.GetAncestor.restype = ctypes.c_void_p
+
+        hit = user32.WindowFromPoint(wintypes.POINT(int(x_root), int(y_root)))
+        if not hit:
+            return 0
+        root_hwnd = user32.GetAncestor(ctypes.c_void_p(hit), _GA_ROOT)
+        return int(root_hwnd or hit or 0)
+    except Exception:
+        return 0
+
+
+def _widget_top_level_hwnd(widget: tk.Misc) -> int:
+    """Return the Win32 outer top-level HWND owning ``widget``."""
+    if os.name != "nt":
+        return 0
+    try:
+        toplevel = widget.winfo_toplevel()
+        frame_hex = toplevel.wm_frame()
+        if frame_hex:
+            hwnd = int(frame_hex, 16)
+            if hwnd > 0:
+                return hwnd
+        user32 = ctypes.windll.user32
+        user32.GetAncestor.argtypes = [ctypes.c_void_p, wintypes.UINT]
+        user32.GetAncestor.restype = ctypes.c_void_p
+        wid = int(toplevel.winfo_id())
+        root_hwnd = user32.GetAncestor(ctypes.c_void_p(wid), _GA_ROOT)
+        return int(root_hwnd or wid or 0)
+    except Exception:
+        return 0
+
+
+def window_under_screen_point_belongs_to(
+    widget: tk.Misc,
+    x_root: int,
+    y_root: int,
+) -> bool:
+    """Return True only when ``widget``'s own top-level window is physically on top under (x_root, y_root).
+
+    Prevents mouse-wheel scroll-through when another application window (or an overlapping
+    dialog) covers our scrollable frame on Windows.
+    """
+    if os.name != "nt":
+        return True
+    widget_top = _widget_top_level_hwnd(widget)
+    if widget_top <= 0:
+        return False
+    point_top = _top_level_hwnd_at_point(x_root, y_root)
+    if point_top <= 0:
+        return False
+    return point_top == widget_top
+
+
+def _hwnd_belongs_to_current_process(hwnd: int) -> bool:
+    if os.name != "nt" or hwnd <= 0:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(ctypes.c_void_p(hwnd), ctypes.byref(pid))
+        return int(pid.value) == os.getpid()
+    except Exception:
+        return False
+
+
+def install_foreground_scroll_guard() -> None:
+    """Guard CTkScrollableFrame._mouse_wheel_all globally against occluded/background scroll-through."""
+    global _CTK_SCROLL_GUARD_INSTALLED
+    if _CTK_SCROLL_GUARD_INSTALLED:
+        return
+    orig_handler = getattr(ctk.CTkScrollableFrame, "_mouse_wheel_all", None)
+    if orig_handler is None:
+        return
+
+    def _guarded_mouse_wheel_all(self, event):
+        if getattr(self, "_smooth_scroll_managed", False):
+            return None
+        try:
+            x_root = int(getattr(event, "x_root", -1))
+            y_root = int(getattr(event, "y_root", -1))
+            if not window_under_screen_point_belongs_to(self, x_root, y_root):
+                return "break"
+        except Exception:
+            return "break"
+        return orig_handler(self, event)
+
+    ctk.CTkScrollableFrame._mouse_wheel_all = _guarded_mouse_wheel_all  # type: ignore[method-assign]
+    _CTK_SCROLL_GUARD_INSTALLED = True
+
+
 class SmoothScrollController:
     """60fps damped inertia mouse-wheel scrolling for CTkScrollableFrame viewports."""
 
     def __init__(self, root: tk.Misc) -> None:
+        install_foreground_scroll_guard()
         self._root = root
         self._canvases: list[tk.Canvas] = []
         self._velocity: dict[int, float] = {}
@@ -283,6 +392,10 @@ class SmoothScrollController:
         canvas = getattr(scrollable_frame, "_parent_canvas", None)
         if canvas is None:
             return
+        try:
+            setattr(scrollable_frame, "_smooth_scroll_managed", True)
+        except Exception:
+            pass
         if canvas not in self._canvases:
             self._canvases.append(canvas)
         if not self._bound:
@@ -309,14 +422,24 @@ class SmoothScrollController:
                 rw = canvas.winfo_width()
                 rh = canvas.winfo_height()
                 if rx <= x_root <= rx + rw and ry <= y_root <= ry + rh:
+                    if not window_under_screen_point_belongs_to(canvas, x_root, y_root):
+                        continue
                     return canvas
             except Exception:
                 continue
         return None
 
     def _on_mouse_wheel(self, event):
-        canvas = self._canvas_under_pointer(int(event.x_root), int(event.y_root))
+        x_root = int(event.x_root)
+        y_root = int(event.y_root)
+        canvas = self._canvas_under_pointer(x_root, y_root)
         if canvas is None:
+            # If the cursor is physically over another application's window, block any
+            # underlying Tk scroll handler in our process from scrolling through.
+            if os.name == "nt":
+                point_top = _top_level_hwnd_at_point(x_root, y_root)
+                if not _hwnd_belongs_to_current_process(point_top):
+                    return "break"
             return None
         try:
             top, bottom = canvas.yview()

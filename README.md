@@ -2,7 +2,7 @@
 
 轻量级独立便携版《The Bazaar》皮肤管理器，提供**在线皮肤库一键下载**、**拖拽自定义替换角色**、**分场景动态立绘与 3D 动态头像实时预览调节**、**语音自由编排**、**极速增量安装**与**一键还原**。
 
-> - **管理器下载**：[GitHub Releases（最新版 v2.6.0）](https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases)
+> - **管理器下载**：[GitHub Releases（最新版 v2.7.0）](https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases)
 > - **在线皮肤库仓库**：[Kienan-Mengxi/bazaar-skin-packs](https://github.com/Kienan-Mengxi/bazaar-skin-packs)（[查看全部 15 款明日方舟动态皮肤包 `skins-v1`](https://github.com/Kienan-Mengxi/bazaar-skin-packs/releases/tag/skins-v1) — 管理器内可直接一键加速下载，也支持手动下载 `.zip` 拖入导入）
 
 ## 核心特性

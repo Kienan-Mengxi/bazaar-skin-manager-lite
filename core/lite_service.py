@@ -616,20 +616,41 @@ class LiteSkinService:
             raise ValueError("皮肤包校验失败：" + "; ".join(errors))
         return ws
 
+    def _find_existing_workspace(
+        self,
+        workspaces: dict[str, StudioWorkspace],
+        pack_id: str,
+        name: str = "",
+    ) -> StudioWorkspace | None:
+        """Locate an existing workspace matching by exact pack_id or same display name."""
+        ws = workspaces.get(pack_id)
+        if ws is not None:
+            return ws
+        norm_name = str(name or "").strip().casefold()
+        if not norm_name:
+            return None
+        for cand in workspaces.values():
+            cand_name = str((cand.state.get("pack") or {}).get("name") or "").strip().casefold()
+            if cand_name and cand_name == norm_name:
+                return cand
+        return None
+
     def inspect_zip_existing_pack(self, archive: Path) -> tuple[str, str] | None:
-        """Return (pack_id, existing_name) if the archive's pack_id already exists locally."""
+        """Return (existing_pack_id, existing_name) if the archive matches an existing pack by id or name."""
         try:
             manifest = _read_zip_manifest(Path(archive).resolve())
         except Exception:
             return None
         pack_id = str(manifest.get("id") or "").strip()
-        if not pack_id:
+        name = str(manifest.get("name") or "").strip()
+        if not pack_id and not name:
             return None
-        existing = self._load_workspaces().get(pack_id)
+        existing = self._find_existing_workspace(self._load_workspaces(), pack_id, name)
         if existing is None:
             return None
-        existing_name = str((existing.state.get("pack") or {}).get("name") or pack_id).strip()
-        return pack_id, existing_name
+        existing_id = str((existing.state.get("pack") or {}).get("id") or pack_id).strip()
+        existing_name = str((existing.state.get("pack") or {}).get("name") or existing_id).strip()
+        return existing_id, existing_name
 
     def import_zip(
         self,
@@ -658,13 +679,20 @@ class LiteSkinService:
         name = str(manifest.get("name") or pack_id).strip()
         version = str(manifest.get("version") or "1.0.0").strip()
 
-        # Snapshot existing user customizations before overwriting the same pack_id
+        # Snapshot existing user customizations before overwriting a matching pack (by id or same name)
         prev_custom_spine: dict | None = None
         prev_hero_placements: dict[str, dict] | None = None
         prev_scene_placements: dict[str, dict] | None = None
         prev_lite_transforms: dict | None = None
         prev_custom_voices: dict[str, list[str]] | None = None
-        existing_ws = self._load_workspaces().get(pack_id)
+        all_workspaces = self._load_workspaces()
+        existing_ws = self._find_existing_workspace(all_workspaces, pack_id, name)
+        existing_old_id = (
+            str((existing_ws.state.get("pack") or {}).get("id") or "").strip()
+            if existing_ws is not None
+            else ""
+        )
+        existing_old_dir = existing_ws.directory if existing_ws is not None else None
         if preserve_user_settings and existing_ws is not None:
             prev_anim = existing_ws.state.get("animation") or {}
             if "default_placement" in prev_anim and isinstance(prev_anim.get("placement"), dict):
@@ -819,9 +847,33 @@ class LiteSkinService:
                 except Exception as exc:
                     get_logger().warning("Failed restoring voices on re-import of %s: %s", pack_id, exc)
 
+        # If overwriting a same-name pack that had a different pack_id, clean up its old folder and migrate assignment
+        if (
+            existing_old_id
+            and existing_old_id != pack_id
+            and existing_old_dir is not None
+            and existing_old_dir.resolve() != ws.directory.resolve()
+        ):
+            try:
+                if existing_old_dir.is_dir():
+                    shutil.rmtree(existing_old_dir)
+            except Exception as exc:
+                get_logger().warning("Failed removing superseded same-name workspace %s: %s", existing_old_dir, exc)
+            enabled_map = self._settings.get("enabled_packs") or {}
+            migrated = False
+            for adapter_k, assigned_pid in list(enabled_map.items()):
+                if assigned_pid == existing_old_id:
+                    enabled_map[adapter_k] = pack_id
+                    migrated = True
+            if migrated:
+                self.save_settings()
+
         ws.state["source_zip_sha256"] = sha256_file(archive).lower()
         deployed_map, _ = self._deployed_pack_map()
-        if existing_ws is not None and pack_id.casefold() in deployed_map:
+        if existing_ws is not None and (
+            pack_id.casefold() in deployed_map
+            or (existing_old_id and existing_old_id.casefold() in deployed_map)
+        ):
             ws.state["lite_settings_dirty"] = True
         ws.save()
 
@@ -884,15 +936,35 @@ class LiteSkinService:
         return replaced_name
 
     def delete_pack(self, pack_id: str) -> None:
+        self.delete_packs([pack_id])
+
+    def delete_packs(self, pack_ids: list[str] | set[str]) -> int:
+        """Delete one or more skin packs from the local library and clear their hero bindings."""
+        targets = {str(pid).strip() for pid in (pack_ids or []) if str(pid).strip()}
+        if not targets:
+            return 0
         workspaces = self._load_workspaces()
-        ws = workspaces.get(pack_id)
-        if ws is not None and ws.directory.is_dir():
-            shutil.rmtree(ws.directory)
+        deleted = 0
+        for pid in targets:
+            ws = workspaces.get(pid)
+            if ws is not None and ws.directory.is_dir():
+                shutil.rmtree(ws.directory)
+                deleted += 1
         enabled_map = self._settings.get("enabled_packs") or {}
         for adapter_id, pid in list(enabled_map.items()):
-            if pid == pack_id:
+            if pid in targets:
                 del enabled_map[adapter_id]
         self.save_settings()
+        return deleted
+
+    def unassign_all_packs(self) -> list[str]:
+        """Unassign all skins from left-side hero slots, returning their pack_ids."""
+        enabled_map = self._settings.get("enabled_packs") or {}
+        removed_ids = [str(pid) for pid in enabled_map.values() if pid]
+        if enabled_map:
+            self._settings["enabled_packs"] = {}
+            self.save_settings()
+        return removed_ids
 
     # ---- Position & Scale Adjustments ------------------------------------
 
@@ -1921,9 +1993,10 @@ class LiteSkinService:
         if is_game_running():
             raise RuntimeError("检测到《The Bazaar》正在运行，请先完全关闭游戏后再还原。")
         diagnostics = installation_diagnostics()
-        if not diagnostics.get("installed"):
-            return []
-        return uninstall()
+        removed = uninstall() if diagnostics.get("installed") else []
+        # Unequip all left-side hero slots back to the right-side skin library
+        self.unassign_all_packs()
+        return removed
 
     def data_directory(self) -> Path:
         root = data_root()
