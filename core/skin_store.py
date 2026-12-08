@@ -195,15 +195,15 @@ def fetch_skin_catalog(
     use_mirror: bool = True,
     timeout: float = 10.0,
 ) -> StoreCatalog:
-    """Fetch remote catalog.json with jsDelivr CDN + China mirror + direct GitHub failover."""
+    """Fetch remote catalog.json prioritizing real-time GitHub raw mirrors, with jsDelivr CDN as fallback."""
     urls: list[str] = []
     custom = str(custom_url or "").strip()
     if custom:
         urls.extend(build_candidate_download_urls(custom, use_mirror=use_mirror))
     else:
         if use_mirror:
-            urls.append(DEFAULT_CATALOG_CDN_URL)
             urls.extend(build_candidate_download_urls(DEFAULT_CATALOG_RAW_URL, use_mirror=True))
+            urls.append(DEFAULT_CATALOG_CDN_URL)
         else:
             urls.append(DEFAULT_CATALOG_RAW_URL)
             urls.append(DEFAULT_CATALOG_CDN_URL)
@@ -213,7 +213,11 @@ def fetch_skin_catalog(
         try:
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": _USER_AGENT, "Accept": "application/json"},
+                headers={
+                    "User-Agent": _USER_AGENT,
+                    "Accept": "application/json",
+                    "Cache-Control": "no-cache",
+                },
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8-sig")

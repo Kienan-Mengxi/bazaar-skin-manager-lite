@@ -1800,13 +1800,43 @@ class LiteSkinServiceTests(unittest.TestCase):
 
     def test_skin_store_mirrors_sha256_and_import(self) -> None:
         from unittest.mock import patch
+        from core import skin_store as store_mod
         from core.skin_store import (
             CHINA_MIRROR_PREFIXES,
+            DEFAULT_CATALOG_CDN_URL,
+            DEFAULT_CATALOG_RAW_URL,
             StoreSkinItem,
             build_candidate_download_urls,
             download_skin_zip,
+            fetch_skin_catalog,
             parse_catalog_payload,
         )
+
+        # 0. Catalog fetch tries real-time China raw mirrors BEFORE jsDelivr CDN fallback
+        tried_urls: list[str] = []
+
+        def _fake_urlopen(req, timeout=10.0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            tried_urls.append(url)
+            if url == DEFAULT_CATALOG_CDN_URL:
+                class _Resp:
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(self, *a):
+                        return False
+
+                    def read(self):
+                        return json.dumps({"catalog_name": "ok", "packs": []}).encode("utf-8")
+
+                return _Resp()
+            raise OSError("simulated mirror miss")
+
+        with patch.object(store_mod.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            fetch_skin_catalog(use_mirror=True)
+        self.assertGreaterEqual(len(tried_urls), 3)
+        self.assertIn(DEFAULT_CATALOG_RAW_URL, tried_urls[0])
+        self.assertEqual(tried_urls[-1], DEFAULT_CATALOG_CDN_URL)
 
         # 1. Default setting: China mirror enabled and persists
         self.assertTrue(self.service.store_use_mirror)
