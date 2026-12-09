@@ -2020,36 +2020,64 @@ def install_many(
                         + str(error)
                     )
                 if spine_requests:
-                    visual_prepared = copy.deepcopy(prepared)
-                    try:
-                        prepared, normalized_spine_requests = (
-                            _spine_module().prepare_spine_native_patches(
-                                spine_requests,
-                                game,
-                                staging,
-                                prepared,
+                    normalized_spine_requests = []
+                    failed_spine_adapters: set[str] = set()
+                    for single_req in spine_requests:
+                        snapshot = copy.deepcopy(prepared)
+                        try:
+                            prepared, single_norm = (
+                                _spine_module().prepare_spine_native_patches(
+                                    [single_req],
+                                    game,
+                                    staging,
+                                    prepared,
+                                )
                             )
-                        )
-                    except Exception as error:
-                        prepared = visual_prepared
-                        if excluded_slots_by_pack:
+                            normalized_spine_requests.extend(single_norm)
+                        except Exception as error:
+                            prepared = snapshot
+                            adapter_id = str(single_req.get("adapter_id") or "")
+                            if adapter_id:
+                                failed_spine_adapters.add(adapter_id)
+                            hero_name = str(
+                                (single_req.get("target") or {}).get("hero")
+                                or adapter_id
+                                or "未知英雄"
+                            )
+                            deployment_warnings.append(
+                                f"Spine slots kept their current visuals ({hero_name}); "
+                                "other skin features continue: " + str(error)
+                            )
+                    if failed_spine_adapters and excluded_slots_by_pack:
+                        failed_packs = [
+                            pack
+                            for pack, manifest in zip(resolved_packs, manifests)
+                            if str((manifest.get("adapter") or {}).get("id") or "")
+                            in failed_spine_adapters
+                        ]
+                        if failed_packs:
                             try:
-                                prepared = prepare_native_patches_many(
-                                    resolved_packs,
+                                fallback_prepared = prepare_native_patches_many(
+                                    failed_packs,
                                     game,
                                     staging,
                                 )
+                                existing_targets = {
+                                    str(item["target"]).casefold()
+                                    for item in prepared
+                                }
+                                for fb in fallback_prepared:
+                                    if (
+                                        str(fb["target"]).casefold()
+                                        not in existing_targets
+                                    ):
+                                        prepared.append(fb)
                             except Exception as fallback_error:
                                 deployment_warnings.append(
                                     "Static visual fallback could not be "
                                     "prepared; remaining compatible slots "
                                     "continue: " + str(fallback_error)
                                 )
-                        normalized_spine_requests = []
-                        deployment_warnings.append(
-                            "Spine slots kept their current visuals; other "
-                            "skin features continue: " + str(error)
-                        )
                 try:
                     prepared_catalog = prepare_native_catalog_patch(
                         prepared,

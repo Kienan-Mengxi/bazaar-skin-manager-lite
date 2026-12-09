@@ -2806,15 +2806,27 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         def _done(result: DeployResult) -> None:
             names = "\n".join(f"• {item}" for item in result.deployed_packs)
             msg = f"安装完成：\n\n{names}"
-            if result.warnings:
-                msg += f"\n\n兼容提示 ({len(result.warnings)})：\n" + "\n".join(
-                    f"- {w}" for w in result.warnings[:4]
-                )
-            self.status_label.configure(
-                text=f"已安装 {len(result.deployed_packs)} 套皮肤",
-                text_color=TAG_DEPLOYED_TEXT,
+            has_important_warn = any(
+                ("验证游戏文件的完整性" in w) or ("动态 Spine" in w) or ("回退" in w)
+                for w in (result.warnings or [])
             )
-            messagebox.showinfo("安装完成", msg, parent=self)
+            if result.warnings:
+                label = "重要提示" if has_important_warn else "兼容提示"
+                msg += f"\n\n{label} ({len(result.warnings)})：\n" + "\n".join(
+                    f"- {w}" for w in result.warnings[:8]
+                )
+            if has_important_warn:
+                self.status_label.configure(
+                    text=f"已安装 {len(result.deployed_packs)} 套皮肤（含重要提示，请查看弹窗）",
+                    text_color=TAG_WARN_TEXT,
+                )
+                messagebox.showwarning("安装完成（含重要提示）", msg, parent=self)
+            else:
+                self.status_label.configure(
+                    text=f"已安装 {len(result.deployed_packs)} 套皮肤",
+                    text_color=TAG_DEPLOYED_TEXT,
+                )
+                messagebox.showinfo("安装完成", msg, parent=self)
 
         self._run_async(
             f"正在安装 {len(pack_ids)} 套皮肤…",

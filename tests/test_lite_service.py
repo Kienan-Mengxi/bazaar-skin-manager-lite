@@ -2299,6 +2299,134 @@ class LiteSkinServiceTests(unittest.TestCase):
         finally:
             shutil.rmtree(parent, ignore_errors=True)
 
+    def test_stale_modded_bundle_detection_and_per_hero_spine_isolation(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from core.app_logging import translate_runtime_warning
+        from core.spine_manager_core import (
+            StaleModdedBundleError,
+            _find_original_skel_asset,
+        )
+
+        # 1. Fake environment containing Skin_JUL_01a.json (already modded) instead of .skel
+        class _FakeItem:
+            def __init__(self, m_name: str):
+                self.type = SimpleNamespace(name="TextAsset")
+                self._name = m_name
+
+            def read(self):
+                return SimpleNamespace(m_Name=self._name)
+
+        stale_env = SimpleNamespace(objects=[_FakeItem("Skin_JUL_01a.json")])
+        with self.assertRaises(StaleModdedBundleError) as ctx:
+            _find_original_skel_asset(stale_env, "Skin_JUL_01a", hero_label="Jules")
+        err_msg = str(ctx.exception)
+        self.assertIn("STALE_MODDED_BUNDLE:Skin_JUL_01a:", err_msg)
+        zh = translate_runtime_warning(
+            "Spine slots kept their current visuals (Jules); other skin features continue: " + err_msg
+        )
+        self.assertIn("Jules（朱尔斯）", zh)
+        self.assertIn("验证游戏文件的完整性", zh)
+        self.assertNotIn("STALE_MODDED_BUNDLE", zh)
+
+        # Legacy raw English error also translates cleanly to Steam-verify Chinese guidance
+        legacy_zh = translate_runtime_warning(
+            "Spine slots kept their current visuals; other skin features continue: "
+            "Expected one TextAsset named 'Skin_JUL_01a.skel'; found 0."
+        )
+        self.assertIn("验证游戏文件的完整性", legacy_zh)
+
+        # 2. Per-hero isolation in install_many: Jules fails with StaleModdedBundleError,
+        #    while Mak succeeds independently and keeps its Spine replacement + trigger prefix.
+        from core import bazaar_skin_manager as bsm
+
+        def _fake_prepare_spine(reqs, game, staging, prepared):
+            assert len(reqs) == 1
+            req = reqs[0]
+            if req.get("adapter_id") == "jules-default":
+                raise StaleModdedBundleError(err_msg)
+            norm = dict(req)
+            norm["deployed_bundles"] = [{"target": "fake.bundle", "prefix": "Skin_MAK_01a", "final_scale": 0.02}]
+            return list(prepared), [norm]
+
+        fake_game_dir = Path(self._tmp.name) / "fake_game_iso"
+        (fake_game_dir / "BepInEx" / "core").mkdir(parents=True, exist_ok=True)
+        (fake_game_dir / "BepInEx" / "plugins").mkdir(parents=True, exist_ok=True)
+        (fake_game_dir / "BepInEx" / "config").mkdir(parents=True, exist_ok=True)
+        (fake_game_dir / "TheBazaar_Data" / "Managed").mkdir(parents=True, exist_ok=True)
+        (fake_game_dir / "TheBazaar_Data" / "StreamingAssets" / "aa").mkdir(parents=True, exist_ok=True)
+        (fake_game_dir / "TheBazaar.exe").write_bytes(b"MZ")
+        (fake_game_dir / "TheBazaar_Data" / "Managed" / "TheBazaarRuntime.dll").write_bytes(b"DLL")
+        (fake_game_dir / "TheBazaar_Data" / "StreamingAssets" / "aa" / "catalog.hash").write_text("h", encoding="utf-8")
+        (fake_game_dir / "winhttp.dll").write_bytes(b"W")
+        (fake_game_dir / "doorstop_config.ini").write_text("[General]\nenabled=true\n", encoding="utf-8")
+        (fake_game_dir / "BepInEx" / "core" / "BepInEx.dll").write_bytes(b"B")
+        (fake_game_dir / "BepInEx" / "core" / "BepInEx.Preloader.dll").write_bytes(b"P")
+
+        from core.bazaar_skin_manager import GameInstall
+        fake_game = GameInstall(
+            game_dir=fake_game_dir,
+            manifest=fake_game_dir / "appmanifest_1617400.acf",
+            build_id="26592248",
+            complete=True,
+        )
+
+        # Build two minimal valid packs (jules-default + mak-default)
+        packs_dir = Path(self._tmp.name) / "iso_packs"
+        pack_paths = []
+        for pid, adapter_id, hero, skin, token in (
+            ("local.test.jules", "jules-default", "Jules", "Skin_JUL_01/A", "JUL_01a"),
+            ("local.test.mak", "mak-default", "Mak", "Skin_MAK_01/A", "MAK_01a"),
+        ):
+            pdir = packs_dir / pid
+            (pdir / "assets").mkdir(parents=True, exist_ok=True)
+            mod = {
+                "schema_version": 1,
+                "id": pid,
+                "name": pid,
+                "version": "1.0.0",
+                "enabled": True,
+                "target": {"game": "the-bazaar", "hero": hero, "skin": skin, "skin_name_contains": token},
+                "adapter": {"id": adapter_id},
+                "visual_replacements": [],
+                "animation": {"runtime_ready": False},
+            }
+            (pdir / "mod.json").write_text(json.dumps(mod), encoding="utf-8")
+            (pdir / "asset-index.json").write_text(json.dumps({"files": {}}), encoding="utf-8")
+            pack_paths.append(pdir)
+
+        spine_reqs = [
+            {"adapter_id": "jules-default", "target": {"hero": "Jules", "skin": "Skin_JUL_01/A", "prefix": "Skin_JUL_01a"}},
+            {"adapter_id": "mak-default", "target": {"hero": "Mak", "skin": "Skin_MAK_01/A", "prefix": "Skin_MAK_01a"}},
+        ]
+        runtime_dll = Path(self._tmp.name) / "BazaarSkinManager.Runtime.dll"
+        runtime_dll.write_bytes(b"RT")
+        fake_spine_mod = SimpleNamespace(
+            prepare_spine_native_patches=_fake_prepare_spine,
+            spine_patch_plan_issues=lambda reqs, game: [],
+        )
+
+        with patch.object(bsm, "_spine_module", return_value=fake_spine_mod), \
+             patch.object(bsm, "ensure_bepinex", return_value={"version": "5.4.23.5", "source": "existing", "installed_by_manager": False}), \
+             patch.object(bsm, "validate_pack", return_value=[]), \
+             patch.object(bsm, "prepare_native_patches_many", return_value=[]), \
+             patch.object(bsm, "prepare_native_catalog_patch", return_value=None), \
+             patch.object(bsm, "apply_native_patches", return_value=[]), \
+             patch.object(bsm, "apply_native_catalog_patch", return_value=None):
+            rec = bsm.install_many(runtime_dll, pack_paths, fake_game, spine_requests=spine_reqs)
+
+        # Jules failed with clear warning, while Mak succeeded independently!
+        self.assertEqual(len(rec["spine_replacements"]), 1)
+        self.assertEqual(rec["spine_replacements"][0]["adapter_id"], "mak-default")
+        self.assertEqual(rec["spine_trigger"]["active_prefixes"], ["Skin_MAK_01a"])
+        self.assertEqual(len(rec["deployment_warnings"]), 1)
+        self.assertIn("STALE_MODDED_BUNDLE:Skin_JUL_01a:", rec["deployment_warnings"][0])
+        # Installed mod.json runtime_ready flags reflect exact per-hero status
+        jules_mod = json.loads((bsm.mods_root() / "local.test.jules" / "mod.json").read_text(encoding="utf-8"))
+        mak_mod = json.loads((bsm.mods_root() / "local.test.mak" / "mod.json").read_text(encoding="utf-8"))
+        self.assertFalse(jules_mod["animation"]["runtime_ready"])
+        self.assertTrue(mak_mod["animation"]["runtime_ready"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

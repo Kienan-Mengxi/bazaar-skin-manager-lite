@@ -548,8 +548,54 @@ def _named(environment, type_name: str, object_name: str):
     return _single(matches, f"{type_name} named {object_name!r}")
 
 
-def _binary_bounds(environment, prefix: str) -> tuple[float, float, float, float]:
-    item, _ = _named(environment, "TextAsset", prefix + ".skel")
+class StaleModdedBundleError(RuntimeError):
+    """Raised when a target hero bundle already contains patched .json instead of original .skel."""
+
+
+_HERO_CN_NAMES: dict[str, str] = {
+    "Vanessa": "Vanessa（瓦内莎）",
+    "Pygmalien": "Pygmalien（皮格马利翁）",
+    "Dooley": "Dooley（多利）",
+    "Mak": "Mak（马克）",
+    "Stelle": "Stelle（斯黛拉）",
+    "Jules": "Jules（朱尔斯）",
+    "Karnok": "Karnok（卡洛克）",
+}
+
+
+def _find_original_skel_asset(environment, prefix: str, hero_label: str = ""):
+    matches = []
+    json_matches = []
+    skel_name = prefix + ".skel"
+    json_name = prefix + ".json"
+    for item in environment.objects:
+        if item.type.name != "TextAsset":
+            continue
+        data = item.read()
+        name = getattr(data, "m_Name", "")
+        if name == skel_name:
+            matches.append((item, data))
+        elif name == json_name:
+            json_matches.append((item, data))
+    if len(matches) == 1:
+        return matches[0]
+    if not matches and json_matches:
+        label = _HERO_CN_NAMES.get(hero_label, hero_label) or prefix
+        raise StaleModdedBundleError(
+            f"STALE_MODDED_BUNDLE:{prefix}: "
+            f"检测到游戏目录中 {label} 的动态立绘资源已被旧版或其他管理器修改过且缺少原版备份"
+            f"（原版 {skel_name} 已被替换为 {json_name}），本次已跳过该英雄的动态立绘写入"
+            f"（直接强行回退会导致静态贴图或位置偏下）。"
+            f"请在 Steam 库右键《The Bazaar》→ 属性 → 已安装文件 →「验证游戏文件的完整性」，"
+            f"修复完成后再重新点击「一键安装」。"
+        )
+    return _single(matches, f"TextAsset named {skel_name!r}")
+
+
+def _binary_bounds(
+    environment, prefix: str, hero_label: str = ""
+) -> tuple[float, float, float, float]:
+    item, _ = _find_original_skel_asset(environment, prefix, hero_label=hero_label)
     raw = item.get_raw_data()
     name_length = struct.unpack_from("<I", raw, 0)[0]
     cursor = (4 + name_length + 3) & ~3
@@ -779,7 +825,9 @@ def patch_bundle(
                 target.prefix,
                 orig_export_dir / target.prefix,
             )
-        _x, _y, original_width, original_height = _binary_bounds(environment, target.prefix)
+        _x, _y, original_width, original_height = _binary_bounds(
+            environment, target.prefix, hero_label=target.hero or target.adapter_id
+        )
         _original_atlas_item, original_atlas = _named(
             environment, "TextAsset", target.prefix + ".atlas"
         )
@@ -795,7 +843,9 @@ def patch_bundle(
         json_text, payload = _prepared_json(package, placement)
 
     with _stage(progress, "写入骨骼、Atlas 与纹理"):
-        _, skeleton_text = _named(environment, "TextAsset", target.prefix + ".skel")
+        _, skeleton_text = _find_original_skel_asset(
+            environment, target.prefix, hero_label=target.hero or target.adapter_id
+        )
         skeleton_text.m_Name = target.prefix + ".json"
         skeleton_text.m_Script = json_text
         skeleton_text.save()
@@ -906,6 +956,23 @@ def _resolve_contract_prefix(
         and name[:-5] + ".atlas" in text_names
         and name[:-5] + "_SkeletonData" in skeleton_data_names
     )
+    if not candidates:
+        stale_json = sorted(
+            name[:-5]
+            for name in text_names
+            if name.endswith(".json")
+            and name[:-5] + ".atlas" in text_names
+            and name[:-5] + "_SkeletonData" in skeleton_data_names
+        )
+        if stale_json:
+            prefix = stale_json[0]
+            raise StaleModdedBundleError(
+                f"STALE_MODDED_BUNDLE:{prefix}: "
+                f"检测到游戏目录中 {source_bundle.name} 的动态立绘资源已被旧版或其他管理器修改过且缺少原版备份"
+                f"（原版 {prefix}.skel 已被替换为 {prefix}.json）。"
+                f"请在 Steam 库右键《The Bazaar》→ 属性 → 已安装文件 →「验证游戏文件的完整性」，"
+                f"修复完成后再重新点击「一键安装」。"
+            )
     return _single(candidates, f"Spine skeleton prefix in {source_bundle.name}")
 
 

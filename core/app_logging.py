@@ -112,7 +112,19 @@ def translate_runtime_warning(message: str) -> str:
     text = str(message or "").strip()
     if not text:
         return ""
+    if "STALE_MODDED_BUNDLE:" in text:
+        marker_tail = text.split("STALE_MODDED_BUNDLE:", 1)[1]
+        if ":" in marker_tail:
+            cn_detail = marker_tail.split(":", 1)[1].strip()
+            if cn_detail:
+                return cn_detail
     lower = text.casefold()
+    if "expected one textasset named" in lower and ".skel" in lower and "found 0" in lower:
+        return (
+            "检测到游戏目录中该英雄的动态立绘资源已被旧版或其他管理器修改过且缺少原版备份。"
+            "请在 Steam 库右键《The Bazaar》→ 属性 → 已安装文件 →「验证游戏文件的完整性」，"
+            "修复完成后再重新点击「一键安装」。"
+        )
     for prefix, cn in _WARNING_RULES:
         if prefix.casefold() in lower:
             # Extract concise trailing technical detail after the last ':' if helpful
