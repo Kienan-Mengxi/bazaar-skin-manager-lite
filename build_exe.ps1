@@ -55,8 +55,14 @@ New-Item -ItemType Directory -Force -Path $distDir, $workDir, $specDir | Out-Nul
     --hidden-import app_logging `
     --hidden-import core.app_logging `
     --hidden-import adapter_registry `
+    --hidden-import native_skins `
+    --hidden-import core.native_skins `
     --hidden-import unity_bundle_texture_patch `
     --hidden-import bazaar_skin_manager `
+    --hidden-import bepinex_bootstrap `
+    --hidden-import core.bepinex_bootstrap `
+    --hidden-import catalog_patcher `
+    --hidden-import core.catalog_patcher `
     --hidden-import spine_manager_core `
     --hidden-import spine_runtime `
     --hidden-import spine_gl_renderer `
@@ -80,8 +86,12 @@ New-Item -ItemType Directory -Force -Path $distDir, $workDir, $specDir | Out-Nul
     --hidden-import ui.theme `
     --hidden-import ui.card_render `
     --hidden-import ui.animations `
+    --hidden-import ui.confirm_dialog `
+    --hidden-import ui.drag_controller `
+    --hidden-import ui.hero_roster_panel `
     --hidden-import ui.settings_dialog `
     --hidden-import ui.skin_store_dialog `
+    --hidden-import ui.native_skin_picker `
     --hidden-import ui.update_dialog `
     --add-binary "$fmodDll;fmod_toolkit\libfmod\Windows\x64" `
     --add-data "$root\resources;resources" `

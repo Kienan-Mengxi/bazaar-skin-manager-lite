@@ -51,6 +51,7 @@ from spine_manager_core import (
     SpinePlacement,
     import_spine_package,
     serialize_spine_request,
+    target_for_adapter_id,
     targets as spine_targets,
 )
 
@@ -1401,27 +1402,35 @@ class StudioWorkspace:
         self.save()
         return self.directory
 
-    def _spine_request(self, package_root: Path) -> dict | None:
+    def _spine_request(
+        self,
+        package_root: Path,
+        *,
+        package_cache: dict[str, object] | None = None,
+    ) -> dict | None:
         animation = self.state.get("animation") or {}
         if animation.get("mode") != "spine" or not animation.get("files"):
             return None
         target = self.state.get("target") or {}
         adapter = _adapter_for_target(target)
-        spine_target = next(
-            (item for item in spine_targets() if item.adapter_id == adapter.adapter_id),
-            None,
-        )
+        spine_target = target_for_adapter_id(adapter.adapter_id)
         if spine_target is None:
             raise ValueError(
                 f"Target adapter {adapter.adapter_id} does not support Spine deployment."
             )
-        package = import_spine_package(
-            package_root / "animation",
-            # Keep normalized files beside the durable authoring workspace.
-            # Deployment records must never point into deploy_many's temporary
-            # staging directory, which disappears as soon as this call returns.
-            workspace=package_root / "animation-runtime",
-        )
+        durable_root = getattr(self, "_durable_source_dir", None) or package_root
+        cache_key = str(Path(durable_root).resolve()).casefold()
+        package = package_cache.get(cache_key) if package_cache is not None else None
+        if package is None:
+            package = import_spine_package(
+                Path(durable_root) / "animation",
+                # Keep normalized files beside the durable authoring workspace.
+                # Deployment records must never point into deploy_many's temporary
+                # staging directory, which disappears as soon as this call returns.
+                workspace=Path(durable_root) / "animation-runtime",
+            )
+            if package_cache is not None:
+                package_cache[cache_key] = package
         placement_record = animation.get("placement") or {}
         animation_name = str(placement_record.get("animation") or "").strip()
         if not animation_name:
@@ -1579,13 +1588,27 @@ class StudioWorkspace:
         """Materialize reusable packs for target-specific verified adapters."""
         if not assignments:
             raise ValueError("Select at least one deployment assignment.")
+        def _copy_or_link_readonly(src: str, dst: str) -> str:
+            if src.lower().endswith(".wav"):
+                try:
+                    os.link(src, dst)
+                    return dst
+                except OSError:
+                    pass
+            return shutil.copy2(src, dst)
+
         with tempfile.TemporaryDirectory() as temp:
             materialized: list[StudioWorkspace] = []
             for index, (source, target) in enumerate(assignments):
                 _adapter_for_target(target)
                 destination = Path(temp) / f"assignment-{index:02d}"
-                shutil.copytree(source.directory, destination)
+                shutil.copytree(
+                    source.directory,
+                    destination,
+                    copy_function=_copy_or_link_readonly,
+                )
                 workspace = StudioWorkspace.load(destination)
+                workspace._durable_source_dir = source.directory
                 source_pack = deepcopy(source.state.get("pack") or {})
                 source_target = source.state.get("target") or {}
                 workspace.state["pack"] = {
@@ -1617,9 +1640,8 @@ class StudioWorkspace:
                     # supports Spine patching (patch_bundle recalculates scale
                     # and atlas target names dynamically from the target bundle).
                     target_adapter = _adapter_for_target(target)
-                    target_supports_spine = any(
-                        item.adapter_id == target_adapter.adapter_id
-                        for item in spine_targets()
+                    target_supports_spine = (
+                        target_for_adapter_id(target_adapter.adapter_id) is not None
                     )
                     if not target_supports_spine:
                         workspace.state["animation"] = {
@@ -1732,6 +1754,7 @@ class StudioWorkspace:
         with tempfile.TemporaryDirectory() as temp:
             staged_packs: list[Path] = []
             spine_requests: list[dict] = []
+            spine_package_cache: dict[str, object] = {}
             for index, workspace in enumerate(workspaces):
                 manifest = _read_json(workspace.directory / "mod.json")
                 staged = Path(temp) / f"pack-{index:02d}"
@@ -1746,8 +1769,17 @@ class StudioWorkspace:
                     relative = source.relative_to(workspace.directory)
                     destination = staged / relative
                     destination.parent.mkdir(parents=True, exist_ok=True)
+                    if source.suffix.casefold() == ".wav":
+                        try:
+                            os.link(source, destination)
+                            continue
+                        except OSError:
+                            pass
                     shutil.copy2(source, destination)
-                spine_request = workspace._spine_request(workspace.directory)
+                spine_request = workspace._spine_request(
+                    workspace.directory,
+                    package_cache=spine_package_cache,
+                )
                 if spine_request is not None:
                     spine_requests.append(spine_request)
                 staged_packs.append(staged)

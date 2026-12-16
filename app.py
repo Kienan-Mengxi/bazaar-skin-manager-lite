@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 import os
+import queue
 import re
 import sys
 import threading
@@ -46,15 +47,18 @@ from core.lite_service import (
     DeployResult,
     GameStatus,
     HeroOption,
+    HeroSkinSlot,
     LiteSkinService,
     PackInfo,
 )
+from core.native_skins import base_hero_adapter_id, is_default_adapter_id
 from core.paths import app_icon_path, app_log_path
 from core.single_instance import (
     SingleInstanceGuard,
     release_active_instance,
     set_active_guard,
 )
+from core.skin_store import StoreDownloadManager
 from core.updater import (
     APP_VERSION,
     GITHUB_RELEASES_PAGE,
@@ -86,6 +90,10 @@ from ui.card_render import (
     short_hero_label,
     skin_card_title,
 )
+from ui.confirm_dialog import ask_scrollable_confirm, show_scrollable_result
+from ui.drag_controller import DragControllerMixin
+from ui.hero_roster_panel import HeroRosterPanelMixin
+from ui.native_skin_picker import NativeSkinPickerDialog
 from ui.settings_dialog import SkinSettingsDialog
 from ui.skin_store_dialog import SkinStoreDialog
 from ui.theme import (
@@ -143,23 +151,54 @@ _CARD_FILLED_BORDER = "#2F4363"
 def _reinstall_badge_text(pack: PackInfo) -> str | None:
     if not pack.deployed:
         return None
-    if pack.assigned_hero_display != pack.deployed_hero_display:
+    if pack.deployed_adapter_ids:
+        assigned_set = {s.casefold() for s in pack.assigned_adapter_ids}
+        deployed_set = {s.casefold() for s in pack.deployed_adapter_ids}
+        if assigned_set != deployed_set:
+            return "槽位已变更 · 需重新安装"
+    elif pack.assigned_hero_display != pack.deployed_hero_display:
         return "角色已变更 · 需重新安装"
     if pack.settings_dirty:
         return "设置已更新 · 需重新安装"
     return None
 
 
+def _slot_status_badge(adapter_id: str, pack: PackInfo) -> tuple[str, str, str] | None:
+    """Return accurate per-slot status pill for a left-side hero skin slot."""
+    if not pack.deployed:
+        return None
+    deployed_set = {s.casefold() for s in pack.deployed_adapter_ids}
+    if deployed_set:
+        if adapter_id.casefold() not in deployed_set:
+            return ("待安装", TAG_WARN_BG, TAG_WARN_TEXT)
+        if pack.settings_dirty:
+            return ("需重装", TAG_WARN_BG, TAG_WARN_TEXT)
+        return ("已安装", TAG_DEPLOYED_BG, TAG_DEPLOYED_TEXT)
+    return _tile_status_badge(pack)
+
+
 def _tile_status_badge(pack: PackInfo) -> tuple[str, str, str] | None:
     """Return compact corner pill (text, bg, fg) for a skin tile."""
+    n_slots = len(pack.assigned_adapter_ids)
     if _reinstall_badge_text(pack):
         return ("需重装", TAG_WARN_BG, TAG_WARN_TEXT)
     if pack.deployed:
+        if n_slots >= 2:
+            return (f"已装·{n_slots}槽", TAG_DEPLOYED_BG, TAG_DEPLOYED_TEXT)
         return ("已安装", TAG_DEPLOYED_BG, TAG_DEPLOYED_TEXT)
+    if n_slots >= 2:
+        return (f"已绑 {n_slots} 槽", TAG_HERO_BG, TAG_HERO_TEXT)
+    if n_slots == 1 and pack.assigned_hero_display:
+        return (f"已绑·{short_hero_label(pack.assigned_hero_display)}", TAG_HERO_BG, TAG_HERO_TEXT)
     return None
 
 
-class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
+class BazaarSkinLiteApp(
+    HeroRosterPanelMixin,
+    DragControllerMixin,
+    ctk.CTk,
+    TkinterDnD.DnDWrapper,
+):
     def __init__(self) -> None:
         super().__init__()
         self.TkdndVersion = TkinterDnD._require(self)
@@ -235,6 +274,15 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._drag: dict | None = None
         self._active_menu: tk.Menu | None = None
         self._store_dialog: SkinStoreDialog | None = None
+        self._store_dm = StoreDownloadManager(
+            self.service.download_and_import_store_skin,
+            use_mirror_fn=lambda: self.service.store_use_mirror,
+        )
+        self._store_bg_events: queue.Queue[tuple] = queue.Queue()
+        self._store_bg_poll_job: str | None = None
+        self._store_bg_ok_count: int = 0
+        self._store_bg_err_count: int = 0
+        self._store_dm.subscribe(self._on_store_dm_event)
         self._select_mode: bool = False
         self._selected_pack_ids: set[str] = set()
 
@@ -276,6 +324,7 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             "_update_poll_job",
             "_grid_resize_job",
             "_drag_tick_job",
+            "_store_bg_poll_job",
         ):
             job = getattr(self, attr, None)
             if job is not None:
@@ -284,6 +333,8 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 except Exception:
                     pass
                 setattr(self, attr, None)
+        self._store_dm.unsubscribe(self._on_store_dm_event)
+        self._store_dm.cancel_all()
         self._refresh_generation += 1
         self._pending_refresh_result = None
         self._pending_update_result = None
@@ -298,6 +349,15 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 parent=self,
             )
             return False
+        if self._store_dm.is_running:
+            pending = self._store_dm.pending_count
+            if not messagebox.askyesno(
+                "后台下载进行中",
+                f"当前仍有 {pending} 款在线皮肤正在后台下载，确定终止下载并退出程序？",
+                parent=self,
+            ):
+                return False
+            self._store_dm.cancel_all()
         self.destroy()
         return True
 
@@ -509,17 +569,35 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         )
         self.btn_refresh.grid(row=0, column=4, padx=(0, 10), pady=7)
 
-        self.conflict_banner = ctk.CTkLabel(
+        self.conflict_banner = ctk.CTkFrame(
             game_card,
+            fg_color=TAG_WARN_BG,
+            border_width=1,
+            border_color="#8C5822",
+            corner_radius=8,
+        )
+        self.conflict_banner.grid_columnconfigure(0, weight=1)
+        self.conflict_banner_label = ctk.CTkLabel(
+            self.conflict_banner,
             text="",
             font=(FONT_FAMILY, 11),
-            fg_color=TAG_WARN_BG,
             text_color=TAG_WARN_TEXT,
-            corner_radius=8,
             anchor="w",
-            padx=10,
-            pady=5,
         )
+        self.conflict_banner_label.grid(row=0, column=0, sticky="ew", padx=(10, 8), pady=5)
+        self.btn_restore_external = ctk.CTkButton(
+            self.conflict_banner,
+            text="一键还原其他管理器",
+            width=132,
+            height=24,
+            font=(FONT_FAMILY, 11, "bold"),
+            fg_color="#B45309",
+            hover_color="#D97706",
+            text_color="#FFFFFF",
+            corner_radius=6,
+            command=self._restore_external_manager_clicked,
+        )
+        self.btn_restore_external.grid(row=0, column=1, padx=(0, 8), pady=4)
 
         self.update_banner = ctk.CTkLabel(
             game_card,
@@ -786,127 +864,6 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         # 5. Centered 60fps Loading Ring Overlay (shown during import & one-click install)
         self.loading_overlay = LoadingRingOverlay(self)
 
-    def _build_hero_cards(self) -> None:
-        """Create the 8 fixed rounded hero cards with complete nested rounded slots."""
-        for idx, opt in enumerate(self.hero_options):
-            card = ctk.CTkFrame(
-                self.hero_scroll,
-                fg_color=BG_DROP,
-                border_width=1,
-                border_color=BORDER_SUBTLE,
-                corner_radius=12,
-            )
-            card.grid(row=idx, column=0, sticky="ew", padx=(4, 6), pady=4)
-            card.grid_columnconfigure(0, weight=1)
-
-            top_row = ctk.CTkFrame(card, fg_color="transparent")
-            top_row.grid(row=0, column=0, sticky="ew", padx=9, pady=(6, 4))
-            top_row.grid_columnconfigure(0, weight=1)
-
-            name_lbl = ctk.CTkLabel(
-                top_row,
-                text=short_hero_label(opt.display_name),
-                font=(FONT_FAMILY, 11, "bold"),
-                text_color=TEXT_PRIMARY,
-                anchor="w",
-            )
-            name_lbl.grid(row=0, column=0, sticky="w")
-
-            status_badge = ctk.CTkLabel(
-                top_row,
-                text="",
-                font=(FONT_FAMILY, 9, "bold"),
-                corner_radius=6,
-                padx=6,
-                pady=1,
-            )
-
-            # Inner rounded rectangle representing the skin slot:
-            # border_width=2 guarantees complete crisp border at any DPI;
-            # empty_lbl uses place(center) so it NEVER covers the rounded border!
-            slot_frame = ctk.CTkFrame(
-                card,
-                fg_color=_SLOT_EMPTY_BG,
-                border_width=2,
-                border_color=_SLOT_EMPTY_BORDER,
-                corner_radius=9,
-                height=50,
-            )
-            slot_frame.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 7))
-            slot_frame.grid_propagate(False)
-            slot_frame.grid_columnconfigure(1, weight=1)
-            slot_frame.grid_rowconfigure(0, weight=1)
-
-            empty_lbl = ctk.CTkLabel(
-                slot_frame,
-                text="空置 · 拖入皮肤",
-                font=(FONT_FAMILY, 10),
-                text_color=TEXT_MUTED,
-                fg_color="transparent",
-                anchor="center",
-            )
-            empty_lbl.place(relx=0.5, rely=0.5, anchor="center")
-
-            thumb_lbl = ctk.CTkLabel(slot_frame, text="", fg_color="transparent")
-
-            skin_text_col = ctk.CTkFrame(slot_frame, fg_color="transparent")
-            skin_name_lbl = ctk.CTkLabel(
-                skin_text_col,
-                text="",
-                font=(FONT_FAMILY, 11, "bold"),
-                text_color=TEXT_PRIMARY,
-                anchor="w",
-            )
-            skin_name_lbl.pack(fill="x", anchor="w")
-
-            skin_sub_lbl = ctk.CTkLabel(
-                skin_text_col,
-                text="",
-                font=(FONT_FAMILY, 9),
-                text_color=TEXT_SECONDARY,
-                anchor="w",
-            )
-            skin_sub_lbl.pack(fill="x", anchor="w")
-
-            ui_entry = {
-                "adapter_id": opt.adapter_id,
-                "card": card,
-                "top_row": top_row,
-                "name_lbl": name_lbl,
-                "status_badge": status_badge,
-                "slot_frame": slot_frame,
-                "empty_lbl": empty_lbl,
-                "thumb_lbl": thumb_lbl,
-                "skin_text_col": skin_text_col,
-                "skin_name_lbl": skin_name_lbl,
-                "skin_sub_lbl": skin_sub_lbl,
-                "pack_id": None,
-                "drop_active": False,
-                "cur_card_border": BORDER_SUBTLE,
-                "cur_slot_bg": _SLOT_EMPTY_BG,
-                "cur_slot_border": _SLOT_EMPTY_BORDER,
-            }
-            self._hero_card_ui[opt.adapter_id] = ui_entry
-
-            slot_widgets = (
-                slot_frame,
-                thumb_lbl,
-                skin_text_col,
-                skin_name_lbl,
-                skin_sub_lbl,
-            )
-            for w in slot_widgets:
-                w.bind(
-                    "<ButtonPress-1>",
-                    lambda e, aid=opt.adapter_id: self._on_hero_slot_press(e, aid),
-                )
-                w.bind("<B1-Motion>", self._on_drag_motion)
-                w.bind("<ButtonRelease-1>", self._on_drag_release)
-                w.bind(
-                    "<ButtonPress-3>",
-                    lambda e, aid=opt.adapter_id: self._on_hero_slot_right_click(e, aid),
-                )
-
     def _bind_dnd(self) -> None:
         self.drop_target_register(DND_FILES)
         self.dnd_bind("<<Drop>>", self._on_drop_files)
@@ -1130,8 +1087,8 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             )
 
         if status.external_manager_conflict:
-            self.conflict_banner.configure(
-                text="检测到其他管理器插件，建议先用原管理器还原后再安装。"
+            self.conflict_banner_label.configure(
+                text="⚠ 检测到其他管理器安装的皮肤插件，可点击右侧按钮一键还原游戏皮肤后再安装。"
             )
             self.conflict_banner.grid(
                 row=1, column=0, columnspan=5, sticky="ew", padx=10, pady=(0, 6)
@@ -1155,17 +1112,40 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         return next((p for p in self.packs if p.pack_id == pack_id), None)
 
     def _assigned_pack_for_adapter(self, adapter_id: str) -> PackInfo | None:
-        return next((p for p in self.packs if p.assigned_adapter_id == adapter_id), None)
+        return next(
+            (p for p in self.packs if adapter_id in p.assigned_adapter_ids),
+            None,
+        )
 
     def _unassigned_packs(self) -> list[PackInfo]:
-        return [p for p in self.packs if p.assigned_adapter_id is None]
+        # Right-hand skin library ALWAYS displays all imported packs so one skin can
+        # be dragged onto multiple heroes or multiple native skins of the same hero.
+        return list(self.packs)
+
+    def _ordered_slot_assignments(self) -> list[tuple[str, PackInfo]]:
+        pack_map = {p.pack_id: p for p in self.packs}
+        pairs: list[tuple[str, PackInfo]] = []
+        for aid, pid in self.service.enabled_slot_assignments():
+            p = pack_map.get(pid)
+            if p is not None:
+                pairs.append((aid, p))
+        pairs.sort(
+            key=lambda item: (
+                self._hero_order_index.get(base_hero_adapter_id(item[0]), 99),
+                0 if is_default_adapter_id(item[0]) else 1,
+                item[0],
+            )
+        )
+        return pairs
 
     def _assigned_packs_ordered(self) -> list[PackInfo]:
-        assigned = [p for p in self.packs if p.assigned_adapter_id is not None]
-        assigned.sort(
-            key=lambda p: self._hero_order_index.get(p.assigned_adapter_id or "", 99)
-        )
-        return assigned
+        seen: set[str] = set()
+        out: list[PackInfo] = []
+        for _aid, p in self._ordered_slot_assignments():
+            if p.pack_id not in seen:
+                seen.add(p.pack_id)
+                out.append(p)
+        return out
 
     def _file_mtime(self, path: Path | None) -> int:
         if path is None or not path.is_file():
@@ -1260,148 +1240,6 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         )
         self._slot_thumb_cache[key] = img
         return img
-
-    # ---- Left 1/4 Hero Slots Rendering -----------------------------------
-
-    def _render_all_hero_slots(self) -> None:
-        assigned_count = 0
-        for opt in self.hero_options:
-            pack = self._assigned_pack_for_adapter(opt.adapter_id)
-            if pack is not None:
-                assigned_count += 1
-            self._update_hero_card(opt.adapter_id, pack, animate=False)
-        self.hero_summary_label.configure(text=f"{assigned_count} / {len(self.hero_options)}")
-
-    def _update_hero_card(
-        self,
-        adapter_id: str,
-        pack: PackInfo | None,
-        *,
-        animate: bool = True,
-    ) -> None:
-        ui = self._hero_card_ui.get(adapter_id)
-        if ui is None:
-            return
-        ui["pack_id"] = pack.pack_id if pack is not None else None
-        is_drop = bool(ui.get("drop_active"))
-
-        if pack is None:
-            self._active_slot_refs.pop(adapter_id, None)
-            target_card_border = BORDER_ACCENT if is_drop else BORDER_SUBTLE
-            target_slot_bg = _SLOT_DROP_BG if is_drop else _SLOT_EMPTY_BG
-            target_slot_border = _SLOT_DROP_BORDER if is_drop else _SLOT_EMPTY_BORDER
-
-            ui["card"].configure(fg_color=BG_CARD_HOVER if is_drop else BG_DROP)
-            ui["slot_frame"].configure(cursor="arrow")
-            self._transition_hero_colors(
-                ui, target_card_border, target_slot_bg, target_slot_border, animate=animate
-            )
-
-            ui["thumb_lbl"].grid_forget()
-            ui["skin_text_col"].grid_forget()
-            ui["empty_lbl"].configure(
-                text="松开绑定此角色" if is_drop else "空置 · 拖入皮肤",
-                text_color=TAG_HERO_TEXT if is_drop else TEXT_MUTED,
-            )
-            ui["empty_lbl"].place(relx=0.5, rely=0.5, anchor="center")
-            ui["status_badge"].grid_forget()
-            return
-
-        # Occupied hero slot
-        thumb = self._get_cached_slot_thumb(pack)
-        self._active_slot_refs[adapter_id] = thumb
-
-        target_card_border = BORDER_ACCENT if is_drop else _CARD_FILLED_BORDER
-        target_slot_bg = _SLOT_DROP_BG if is_drop else _SLOT_FILLED_BG
-        target_slot_border = _SLOT_DROP_BORDER if is_drop else _SLOT_FILLED_BORDER
-
-        ui["card"].configure(fg_color=BG_CARD_HOVER if is_drop else BG_DROP)
-        ui["slot_frame"].configure(cursor="hand2")
-        self._transition_hero_colors(
-            ui, target_card_border, target_slot_bg, target_slot_border, animate=animate
-        )
-
-        ui["empty_lbl"].place_forget()
-
-        ui["thumb_lbl"].configure(image=thumb, cursor="hand2")
-        ui["thumb_lbl"].grid(row=0, column=0, padx=(6, 7), pady=5, sticky="w")
-
-        short_title = truncate_display_text(skin_card_title(pack.name), 13)
-        sub_parts: list[str] = []
-        if pack.has_spine:
-            sub_parts.append("动态")
-        if pack.audio_route_count > 0:
-            sub_parts.append("语音")
-        sub_text = " · ".join(sub_parts) if sub_parts else "静态皮肤"
-        if is_drop:
-            sub_text = "松开替换为新皮肤"
-
-        ui["skin_name_lbl"].configure(text=short_title, cursor="hand2")
-        ui["skin_sub_lbl"].configure(
-            text=sub_text,
-            text_color=TAG_HERO_TEXT if is_drop else TEXT_SECONDARY,
-            cursor="hand2",
-        )
-        ui["skin_text_col"].configure(cursor="hand2")
-        ui["skin_text_col"].grid(row=0, column=1, padx=(0, 7), pady=4, sticky="ew")
-
-        badge = _tile_status_badge(pack)
-        if badge is not None:
-            b_text, b_bg, b_fg = badge
-            ui["status_badge"].configure(text=b_text, fg_color=b_bg, text_color=b_fg)
-            ui["status_badge"].grid(row=0, column=1, sticky="e")
-        else:
-            ui["status_badge"].grid_forget()
-
-    def _transition_hero_colors(
-        self,
-        ui: dict,
-        card_border: str,
-        slot_bg: str,
-        slot_border: str,
-        *,
-        animate: bool,
-    ) -> None:
-        dur = 110 if animate else 0
-        self._color_anim.animate(
-            ui["card"], "border_color", ui["cur_card_border"], card_border, duration_ms=dur
-        )
-        self._color_anim.animate(
-            ui["slot_frame"], "fg_color", ui["cur_slot_bg"], slot_bg, duration_ms=dur
-        )
-        self._color_anim.animate(
-            ui["slot_frame"], "border_color", ui["cur_slot_border"], slot_border, duration_ms=dur
-        )
-        ui["cur_card_border"] = card_border
-        ui["cur_slot_bg"] = slot_bg
-        ui["cur_slot_border"] = slot_border
-
-    def _pulse_hero_slot(self, adapter_id: str) -> None:
-        ui = self._hero_card_ui.get(adapter_id)
-        if ui is None:
-            return
-        self._color_anim.pulse(
-            ui["slot_frame"],
-            "border_color",
-            "#93C5FD",
-            ui["cur_slot_border"],
-            duration_ms=340,
-        )
-        self._color_anim.pulse(
-            ui["card"],
-            "border_color",
-            "#60A5FA",
-            ui["cur_card_border"],
-            duration_ms=340,
-        )
-
-    def _set_hero_drop_highlight(self, adapter_id: str, active: bool) -> None:
-        ui = self._hero_card_ui.get(adapter_id)
-        if ui is None or bool(ui.get("drop_active")) == active:
-            return
-        ui["drop_active"] = active
-        pack = self._assigned_pack_for_adapter(adapter_id)
-        self._update_hero_card(adapter_id, pack, animate=True)
 
     # ---- Right 3/4 Skin Grid (Pooled, Zero-Rebuild, Smooth Hover) --------
 
@@ -1498,29 +1336,24 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 except Exception:
                     pass
 
-        unassigned = self._unassigned_packs()
-        unassigned_ids = {p.pack_id for p in unassigned}
-        self._selected_pack_ids &= unassigned_ids
-        if self._select_mode and not unassigned:
+        all_packs = self._unassigned_packs()
+        all_ids = {p.pack_id for p in all_packs}
+        self._selected_pack_ids &= all_ids
+        if self._select_mode and not all_packs:
             self._select_mode = False
             self._selected_pack_ids.clear()
         total = len(self.packs)
-        self.skin_title_label.configure(text=f"皮肤库 ({len(unassigned)})")
+        slot_count = len(self.service.enabled_slot_assignments())
+        self.skin_title_label.configure(text=f"皮肤库 ({total})")
         self.skin_count_label.configure(
-            text=f"共 {total} 套 · 已绑定 {total - len(unassigned)} 套"
+            text=f"左侧已绑 {slot_count} 槽 · 可复用到多角色/多皮肤"
         )
-        self._sync_select_mode_controls(unassigned_count=len(unassigned))
+        self._sync_select_mode_controls(unassigned_count=total)
 
-        # Hide assigned packs immediately without destroying them
-        for pid, w in self._skin_tile_pool.items():
-            if pid not in unassigned_ids:
-                self._hover_anim.forget(w)
-                w.grid_forget()
-
-        # Ensure widgets and frames exist for import tile + unassigned packs
+        # Ensure widgets and frames exist for import tile + ALL library packs (bound packs stay visible!)
         self._ensure_import_tile_widget(phys_scale)
         self._skin_tile_widgets.clear()
-        for pack in unassigned:
+        for pack in all_packs:
             lbl = self._ensure_skin_tile_widget(pack, phys_scale)
             self._skin_tile_widgets[pack.pack_id] = lbl
 
@@ -1682,500 +1515,137 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
     # ---- Smooth Internal Drag-and-Drop Engine ----------------------------
 
-    def _on_skin_tile_press(self, event, pack_id: str) -> None:
-        if self.busy:
-            return
-        self._dismiss_context_menu()
-        if self._pack_by_id(pack_id) is None:
-            return
-        if self._select_mode:
-            self._toggle_select_pack(pack_id)
-            return
-        if bool(getattr(event, "state", 0) & 0x0004):
-            self._enter_select_mode(initial_pack_id=pack_id)
-            return
-        self._drag = {
-            "pack_id": pack_id,
-            "source_adapter_id": None,
-            "start_x": int(event.x_root),
-            "start_y": int(event.y_root),
-            "target_x": float(event.x_root),
-            "target_y": float(event.y_root),
-            "cur_x": float(event.x_root),
-            "cur_y": float(event.y_root),
-            "alpha": 0.20,
-            "active": False,
-            "ghost": None,
-            "ghost_photo": None,
-            "hover_target": None,
-            "last_autoscroll": 0.0,
-        }
-
-    def _on_hero_slot_press(self, event, adapter_id: str) -> None:
-        if self.busy:
-            return
-        self._dismiss_context_menu()
-        ui = self._hero_card_ui.get(adapter_id)
-        pack_id = ui.get("pack_id") if ui else None
-        if not pack_id or self._pack_by_id(pack_id) is None:
-            return
-        self._drag = {
-            "pack_id": pack_id,
-            "source_adapter_id": adapter_id,
-            "start_x": int(event.x_root),
-            "start_y": int(event.y_root),
-            "target_x": float(event.x_root),
-            "target_y": float(event.y_root),
-            "cur_x": float(event.x_root),
-            "cur_y": float(event.y_root),
-            "alpha": 0.20,
-            "active": False,
-            "ghost": None,
-            "ghost_photo": None,
-            "hover_target": None,
-            "last_autoscroll": 0.0,
-        }
-
-    def _activate_drag(self, x_root: int, y_root: int) -> None:
-        drag = self._drag
-        if drag is None or drag["active"]:
-            return
-        pack = self._pack_by_id(drag["pack_id"])
-        if pack is None:
-            self._drag = None
-            return
-
-        drag["active"] = True
-        drag["cur_x"] = float(x_root)
-        drag["cur_y"] = float(y_root)
-        drag["target_x"] = float(x_root)
-        drag["target_y"] = float(y_root)
-
-        ghost_pil = render_drag_ghost_pil(
-            pack.thumbnail_path,
-            skin_card_title(pack.name),
-            width=DRAG_GHOST_W,
-            height=DRAG_GHOST_H,
-        )
-        ghost = tk.Toplevel(self)
-        ghost.withdraw()
-        ghost.overrideredirect(True)
-        try:
-            ghost.attributes("-topmost", True)
-            ghost.attributes("-alpha", 0.20)
-        except Exception:
-            pass
-        try:
-            ghost.configure(bg=_GHOST_TRANSPARENT_KEY)
-            ghost.wm_attributes("-transparentcolor", _GHOST_TRANSPARENT_KEY)
-        except Exception:
-            ghost.configure(bg=BG_ROOT)
-
-        photo = ImageTk.PhotoImage(ghost_pil, master=ghost)
-        lbl = tk.Label(
-            ghost,
-            image=photo,
-            bg=ghost.cget("bg"),
-            borderwidth=0,
-            highlightthickness=0,
-        )
-        lbl.pack()
-        ghost.geometry(f"{DRAG_GHOST_W}x{DRAG_GHOST_H}+{x_root + 14}+{y_root + 14}")
-        ghost.deiconify()
-
-        drag["ghost"] = ghost
-        drag["ghost_photo"] = photo
-
-        if drag["source_adapter_id"] is None:
-            self.status_label.configure(
-                text=f"正在拖动「{skin_card_title(pack.name)}」→ 拖至左侧任意角色格即可绑定",
-                text_color=TAG_HERO_TEXT,
-            )
-        else:
-            self.pool_return_pill.grid(row=0, column=1, sticky="w", padx=(10, 0))
-            self.skin_hint_label.grid_forget()
-            self._color_anim.animate(
-                self.skin_panel, "border_color", BORDER_SUBTLE, "#3B629B", duration_ms=130
-            )
-            self.status_label.configure(
-                text=f"正在拖动「{skin_card_title(pack.name)}」→ 拖回右侧皮肤库取消绑定，或拖至其他角色格换位",
-                text_color=TAG_HERO_TEXT,
-            )
-
-        self._ensure_drag_tick()
-
-    def _on_drag_motion(self, event) -> None:
-        drag = self._drag
-        if drag is None or self.busy:
-            return
-        x_root = int(event.x_root)
-        y_root = int(event.y_root)
-
-        if not drag["active"]:
-            if math.hypot(x_root - drag["start_x"], y_root - drag["start_y"]) < _DRAG_THRESHOLD_PX:
-                return
-            self._activate_drag(x_root, y_root)
-            if self._drag is None or not self._drag["active"]:
-                return
-
-        drag["target_x"] = float(x_root)
-        drag["target_y"] = float(y_root)
-        target = self._hit_test_drop_target(x_root, y_root, drag["source_adapter_id"])
-        self._apply_drag_hover_target(target)
-
-    def _ensure_drag_tick(self) -> None:
-        if self._drag_tick_job is None:
-            self._drag_tick_job = self.after(FRAME_MS, self._tick_drag_loop)
-
-    def _stop_drag_tick(self) -> None:
-        if self._drag_tick_job is not None:
-            try:
-                self.after_cancel(self._drag_tick_job)
-            except Exception:
-                pass
-            self._drag_tick_job = None
-
-    def _tick_drag_loop(self) -> None:
-        """60fps spring-damped ghost glide, smooth fade-in, and edge auto-scroll."""
-        self._drag_tick_job = None
-        drag = self._drag
-        if drag is None or not drag.get("active") or not self.winfo_exists():
-            return
-
-        ghost = drag.get("ghost")
-        if ghost is not None and ghost.winfo_exists():
-            # Smooth spring-damped glide toward pointer
-            drag["cur_x"] += (drag["target_x"] - drag["cur_x"]) * 0.48
-            drag["cur_y"] += (drag["target_y"] - drag["cur_y"]) * 0.48
-            gx = int(round(drag["cur_x"])) + 14
-            gy = int(round(drag["cur_y"])) + 14
-            try:
-                ghost.geometry(f"+{gx}+{gy}")
-            except Exception:
-                pass
-            # Smooth alpha fade-in to 0.92
-            if drag["alpha"] < 0.92:
-                drag["alpha"] = min(0.92, drag["alpha"] + 0.14)
-                try:
-                    ghost.attributes("-alpha", drag["alpha"])
-                except Exception:
-                    pass
-
-        # Gentle edge auto-scroll inside hero_scroll when dragging near top/bottom
-        now = time.perf_counter()
-        if now - drag["last_autoscroll"] >= 0.045:
-            try:
-                px, py = self.winfo_pointerxy()
-                canvas = getattr(self.hero_scroll, "_parent_canvas", None)
-                if canvas is not None and self._point_in_widget(canvas, px, py):
-                    cy = canvas.winfo_rooty()
-                    ch = canvas.winfo_height()
-                    edge = 34
-                    top, bottom = canvas.yview()
-                    if bottom - top < 0.999:
-                        if py < cy + edge:
-                            canvas.yview_moveto(max(0.0, top - 0.028))
-                            drag["last_autoscroll"] = now
-                        elif py > cy + ch - edge:
-                            canvas.yview_moveto(min(1.0 - (bottom - top), top + 0.028))
-                            drag["last_autoscroll"] = now
-            except Exception:
-                pass
-
-        self._drag_tick_job = self.after(FRAME_MS, self._tick_drag_loop)
-
-    def _animate_ghost_fly(
-        self,
-        ghost: tk.Toplevel,
-        photo,
-        start_x: float,
-        start_y: float,
-        end_x: float,
-        end_y: float,
-        start_alpha: float,
-        *,
-        duration_ms: int = 135,
-    ) -> None:
-        """Smoothly glide & fade out the drag ghost into a target slot or back to origin."""
-        t0 = time.perf_counter()
-        dur = max(0.03, duration_ms / 1000.0)
-        # Keep strong reference to PhotoImage until destroyed
-        ghost._fly_photo_ref = photo  # type: ignore[attr-defined]
-        entry: list = [ghost, None]
-
-        def _step() -> None:
-            try:
-                if not ghost.winfo_exists() or not self.winfo_exists():
-                    return
-            except Exception:
-                return
-            raw_t = (time.perf_counter() - t0) / dur
-            if raw_t >= 1.0:
-                self._ghost_fly_jobs = [item for item in self._ghost_fly_jobs if item[0] is not ghost]
-                try:
-                    ghost.destroy()
-                except Exception:
-                    pass
-                return
-            e = ease_out_cubic(raw_t)
-            nx = int(round(start_x + (end_x - start_x) * e))
-            ny = int(round(start_y + (end_y - start_y) * e))
-            na = max(0.0, start_alpha * (1.0 - e))
-            try:
-                ghost.geometry(f"+{nx}+{ny}")
-                ghost.attributes("-alpha", na)
-            except Exception:
-                pass
-            job = self.after(FRAME_MS, _step)
-            entry[1] = job
-
-        job = self.after(FRAME_MS, _step)
-        entry[1] = job
-        self._ghost_fly_jobs.append((ghost, job))
-
-    def _point_in_widget(self, widget, x_root: int, y_root: int) -> bool:
-        try:
-            if not widget.winfo_exists() or not widget.winfo_ismapped():
-                return False
-            rx = widget.winfo_rootx()
-            ry = widget.winfo_rooty()
-            rw = widget.winfo_width()
-            rh = widget.winfo_height()
-            return rx <= x_root <= rx + rw and ry <= y_root <= ry + rh
-        except Exception:
-            return False
-
-    def _hit_test_drop_target(
-        self,
-        x_root: int,
-        y_root: int,
-        source_adapter_id: str | None,
-    ) -> tuple[str, str | None] | None:
-        viewport = getattr(self.hero_scroll, "_parent_canvas", self.hero_scroll)
-        if self._point_in_widget(viewport, x_root, y_root):
-            for adapter_id, ui in self._hero_card_ui.items():
-                if self._point_in_widget(ui["card"], x_root, y_root):
-                    if adapter_id != source_adapter_id:
-                        return ("hero", adapter_id)
-                    return None
-
-        if source_adapter_id is not None and self._point_in_widget(self.skin_panel, x_root, y_root):
-            return ("pool", None)
-
-        return None
-
-    def _apply_drag_hover_target(self, new_target: tuple[str, str | None] | None) -> None:
-        drag = self._drag
-        if drag is None:
-            return
-        prev_target = drag.get("hover_target")
-        if new_target == prev_target:
-            return
-
-        if prev_target is not None:
-            kind, aid = prev_target
-            if kind == "hero" and aid is not None:
-                self._set_hero_drop_highlight(aid, False)
-            elif kind == "pool":
-                rest = "#3B629B" if drag["source_adapter_id"] else BORDER_SUBTLE
-                self._color_anim.animate(
-                    self.skin_panel, "border_color", BORDER_ACCENT, rest, duration_ms=110
-                )
-                self.skin_panel.configure(border_width=1)
-                self.pool_return_pill.configure(fg_color=TAG_HERO_BG, text_color=TAG_HERO_TEXT)
-
-        drag["hover_target"] = new_target
-
-        if new_target is not None:
-            kind, aid = new_target
-            if kind == "hero" and aid is not None:
-                self._set_hero_drop_highlight(aid, True)
-            elif kind == "pool":
-                self.skin_panel.configure(border_width=2)
-                self._color_anim.animate(
-                    self.skin_panel, "border_color", "#3B629B", BORDER_ACCENT, duration_ms=110
-                )
-                self.pool_return_pill.configure(fg_color=ACCENT_BLUE, text_color="#FFFFFF")
-
-    def _cleanup_drag_visuals(
-        self,
-        *,
-        animate_ghost_to: tuple[float, float] | None = None,
-    ) -> None:
-        self._stop_drag_tick()
-        drag = self._drag
-        if drag is None:
-            return
-        ghost = drag.get("ghost")
-        photo = drag.get("ghost_photo")
-        if ghost is not None:
-            try:
-                if ghost.winfo_exists():
-                    if animate_ghost_to is not None:
-                        self._animate_ghost_fly(
-                            ghost,
-                            photo,
-                            drag["cur_x"] + 14,
-                            drag["cur_y"] + 14,
-                            animate_ghost_to[0],
-                            animate_ghost_to[1],
-                            drag.get("alpha", 0.90),
-                        )
-                    else:
-                        ghost.destroy()
-            except Exception:
-                pass
-        for adapter_id in list(self._hero_card_ui.keys()):
-            self._set_hero_drop_highlight(adapter_id, False)
-        self._color_anim.animate(
-            self.skin_panel, "border_color", "#3B629B", BORDER_SUBTLE, duration_ms=130
-        )
-        self.skin_panel.configure(border_width=1)
-        self.pool_return_pill.grid_forget()
-        self.skin_hint_label.grid(row=0, column=1, sticky="w", padx=(10, 0))
-
-    def _cancel_drag(self, *, animate: bool = True) -> None:
-        if self._drag is None:
-            return
-        was_active = bool(self._drag.get("active"))
-        fly_to = (
-            (self._drag["start_x"] - DRAG_GHOST_W * 0.4, self._drag["start_y"] - DRAG_GHOST_H * 0.4)
-            if (was_active and animate)
-            else None
-        )
-        self._cleanup_drag_visuals(animate_ghost_to=fly_to)
-        self._drag = None
-        if was_active:
-            self.status_label.configure(text="已取消拖动", text_color=TEXT_SECONDARY)
-
-    def _on_drag_release(self, event) -> None:
-        drag = self._drag
-        if drag is None:
-            return
-        was_active = bool(drag.get("active"))
-        pack_id = drag["pack_id"]
-        source_adapter_id = drag["source_adapter_id"]
-        target = (
-            self._hit_test_drop_target(int(event.x_root), int(event.y_root), source_adapter_id)
-            if was_active
-            else None
-        )
-
-        # Compute crisp snap destination for ghost fly-out animation
-        fly_to: tuple[float, float] | None = None
-        if was_active:
-            if target is not None and target[0] == "hero" and target[1] is not None:
-                ui = self._hero_card_ui.get(target[1])
-                if ui is not None:
-                    slot = ui["slot_frame"]
-                    try:
-                        fly_to = (
-                            slot.winfo_rootx() + slot.winfo_width() * 0.5 - DRAG_GHOST_W * 0.5,
-                            slot.winfo_rooty() + slot.winfo_height() * 0.5 - DRAG_GHOST_H * 0.5,
-                        )
-                    except Exception:
-                        fly_to = None
-            elif target is not None and target[0] == "pool":
-                fly_to = (float(event.x_root) - DRAG_GHOST_W * 0.4, float(event.y_root) - DRAG_GHOST_H * 0.4)
-            else:
-                fly_to = (
-                    drag["start_x"] - DRAG_GHOST_W * 0.4,
-                    drag["start_y"] - DRAG_GHOST_H * 0.4,
-                )
-
-        self._cleanup_drag_visuals(animate_ghost_to=fly_to)
-        self._drag = None
-
-        if not was_active or self.busy:
-            return
-
-        if target is not None:
-            kind, target_adapter_id = target
-            if kind == "hero" and target_adapter_id is not None:
-                self._assign_pack_to_hero(pack_id, target_adapter_id)
-                return
-            if kind == "pool" and source_adapter_id is not None:
-                self._unassign_pack(pack_id)
-                return
-
-        self.status_label.configure(text="就绪", text_color=TEXT_SECONDARY)
-
     # ---- Assignment Operations (Drag & Context Menu) ---------------------
 
-    def _assign_pack_to_hero(self, pack_id: str, adapter_id: str) -> None:
-        """Bind a skin pack to a hero slot, returning any displaced skin smoothly to the right pool."""
+    def _assign_pack_to_hero(
+        self,
+        pack_id: str,
+        adapter_id: str,
+        *,
+        from_library: bool = True,
+        source_adapter_id: str | None = None,
+        skip_replace_prompt: bool = False,
+    ) -> None:
+        """Bind a skin pack to a hero's default or custom native skin slot.
+
+        - Dragging from the right library keeps any OTHER slots this pack is bound to
+          (so one skin can be assigned to multiple heroes or multiple native skins!).
+        - Dragging onto an already-occupied default hero slot offers a clean choice:
+          replace default skin OR pick another native skin of that hero to add!
+        """
         if self.busy:
             return
         pack = self._pack_by_id(pack_id)
-        hero_opt = self._hero_by_adapter.get(adapter_id)
-        if pack is None or hero_opt is None:
+        if pack is None:
             return
-        if pack.assigned_adapter_id == adapter_id:
+        old_occupant = self._assigned_pack_for_adapter(adapter_id)
+        if old_occupant is not None and old_occupant.pack_id == pack_id:
+            if source_adapter_id and source_adapter_id != adapter_id:
+                self.service.unassign_slot(source_adapter_id)
+                self._reload_pack_assignments_in_place()
+                self._render_all_hero_slots()
+                self._sync_skin_grid()
+                self._update_buttons()
             return
 
-        old_occupant = self._assigned_pack_for_adapter(adapter_id)
-        old_adapter_of_pack = pack.assigned_adapter_id
+        # Plan A smart prompt when dragging a 2nd skin onto an already-occupied default hero card
+        if (
+            from_library
+            and not skip_replace_prompt
+            and is_default_adapter_id(adapter_id)
+            and old_occupant is not None
+            and old_occupant.pack_id != pack_id
+        ):
+            hero_opt = self._hero_by_adapter.get(adapter_id)
+            hero_short = short_hero_label(hero_opt.display_name) if hero_opt else adapter_id
+            old_short = skin_card_title(old_occupant.name)
+            new_short = skin_card_title(pack.name)
+            choice = messagebox.askyesnocancel(
+                "选择绑定方式",
+                f"「{hero_short}」的默认皮肤已绑定「{old_short}」。\n\n"
+                f"• 点击「是」：替换默认皮肤为「{new_short}」\n"
+                f"• 点击「否」：新增绑定到「{hero_short}」的其他原版皮肤（可在游戏衣柜自由切换）",
+                parent=self,
+            )
+            if choice is None:
+                return
+            if choice is False:
+                self._open_add_skin_slot_dialog(adapter_id, bind_pack_id=pack_id)
+                return
+
         try:
-            replaced_name = self.service.assign_pack(pack_id, adapter_id, allow_replace=True)
+            if source_adapter_id and source_adapter_id != adapter_id:
+                replaced_name = self.service.move_slot_binding(
+                    source_adapter_id, adapter_id, allow_replace=True
+                )
+            else:
+                replaced_name = self.service.assign_pack_to_slot(
+                    pack_id, adapter_id, allow_replace=True
+                )
         except Exception as err:
             messagebox.showerror("绑定失败", translate_runtime_warning(str(err)), parent=self)
             return
 
-        updated: list[PackInfo] = []
-        for p in self.packs:
-            if p.pack_id == pack_id:
-                updated.append(
-                    replace(
-                        p,
-                        assigned_adapter_id=adapter_id,
-                        assigned_hero=hero_opt.hero,
-                        assigned_hero_display=hero_opt.display_name,
-                    )
-                )
-            elif old_occupant is not None and p.pack_id == old_occupant.pack_id:
-                updated.append(
-                    replace(
-                        p,
-                        assigned_adapter_id=None,
-                        assigned_hero=None,
-                        assigned_hero_display=None,
-                    )
-                )
-            else:
-                updated.append(p)
-        self.packs = updated
-
+        self._reload_pack_assignments_in_place()
         self._render_all_hero_slots()
         self._pulse_hero_slot(adapter_id)
-        displaced_ids = {old_occupant.pack_id} if old_occupant is not None else None
-        self._sync_skin_grid(highlight_pack_ids=displaced_ids)
+        highlight_ids = {pack_id}
+        if old_occupant is not None:
+            highlight_ids.add(old_occupant.pack_id)
+        self._sync_skin_grid(highlight_pack_ids=highlight_ids)
         self._update_buttons()
 
-        hero_short = short_hero_label(hero_opt.display_name)
+        slot_disp = self.service.slot_display_name(adapter_id)
         skin_short = skin_card_title(pack.name)
         if replaced_name:
             old_short = skin_card_title(replaced_name)
             self.status_label.configure(
-                text=f"已替换：{hero_short} ← {skin_short}（「{old_short}」已退回皮肤库，点击「一键安装」生效）",
+                text=f"已替换：{slot_disp} ← {skin_short}（原「{old_short}」已解绑，点击「一键安装」生效）",
                 text_color=TAG_HERO_TEXT,
             )
-        elif old_adapter_of_pack is not None:
+        elif source_adapter_id is not None:
             self.status_label.configure(
-                text=f"已移位：{hero_short} ← {skin_short}（点击「一键安装」生效）",
+                text=f"已移位：{slot_disp} ← {skin_short}（点击「一键安装」生效）",
                 text_color=TAG_WARN_TEXT if pack.deployed else TAG_HERO_TEXT,
             )
         else:
             self.status_label.configure(
-                text=f"已绑定：{hero_short} ← {skin_short}（点击「一键安装」生效）",
+                text=f"已绑定：{slot_disp} ← {skin_short}（点击「一键安装」生效）",
                 text_color=TAG_HERO_TEXT,
             )
 
+    def _unassign_slot(self, adapter_id: str) -> None:
+        """Unbind only a single left-side hero skin slot."""
+        if self.busy:
+            return
+        pack = self._assigned_pack_for_adapter(adapter_id)
+        if pack is None:
+            return
+        self.service.unassign_slot(adapter_id)
+        self._reload_pack_assignments_in_place()
+        self._render_all_hero_slots()
+        self._sync_skin_grid(highlight_pack_ids={pack.pack_id})
+        self._update_buttons()
+
+        skin_short = skin_card_title(pack.name)
+        slot_disp = self.service.slot_display_name(adapter_id)
+        if pack.deployed:
+            self.status_label.configure(
+                text=f"已取消 {slot_disp} 的「{skin_short}」绑定（需点击「一键安装」或「一键还原」生效）",
+                text_color=TAG_WARN_TEXT,
+            )
+        else:
+            self.status_label.configure(
+                text=f"已取消 {slot_disp} 的「{skin_short}」绑定",
+                text_color=TEXT_SECONDARY,
+            )
+
     def _unassign_pack(self, pack_id: str) -> None:
-        """Unbind a skin pack from its hero slot and smoothly return it to the right skin pool."""
+        """Unbind a skin pack from ALL hero skin slots."""
         if self.busy:
             return
         pack = self._pack_by_id(pack_id)
-        if pack is None or pack.assigned_adapter_id is None:
+        if pack is None or not pack.assigned_adapter_ids:
             return
         try:
             self.service.assign_pack(pack_id, None)
@@ -2183,17 +1653,7 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             messagebox.showerror("取消绑定失败", translate_runtime_warning(str(err)), parent=self)
             return
 
-        self.packs = [
-            replace(
-                p,
-                assigned_adapter_id=None,
-                assigned_hero=None,
-                assigned_hero_display=None,
-            )
-            if p.pack_id == pack_id
-            else p
-            for p in self.packs
-        ]
+        self._reload_pack_assignments_in_place()
         self._render_all_hero_slots()
         self._sync_skin_grid(highlight_pack_ids={pack_id})
         self._update_buttons()
@@ -2201,12 +1661,12 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         skin_short = skin_card_title(pack.name)
         if pack.deployed:
             self.status_label.configure(
-                text=f"已取消「{skin_short}」的角色绑定（需点击「一键安装」或「一键还原」才会生效）",
+                text=f"已取消「{skin_short}」的全部角色绑定（需点击「一键安装」或「一键还原」才会生效）",
                 text_color=TAG_WARN_TEXT,
             )
         else:
             self.status_label.configure(
-                text=f"已将「{skin_short}」放回皮肤库",
+                text=f"已取消「{skin_short}」的全部角色绑定",
                 text_color=TEXT_SECONDARY,
             )
 
@@ -2221,7 +1681,9 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 pass
             self._active_menu = None
 
-    def _build_skin_context_menu(self, pack: PackInfo) -> tk.Menu:
+    def _build_skin_context_menu(
+        self, pack: PackInfo, *, slot_adapter_id: str | None = None
+    ) -> tk.Menu:
         menu = tk.Menu(
             self,
             tearoff=0,
@@ -2251,9 +1713,20 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 self._export_pack(p) if (p := self._pack_by_id(pid)) else None
             ),
         )
-        if pack.assigned_adapter_id is not None:
+        if slot_adapter_id is not None:
             menu.add_command(
-                label="  取消角色绑定",
+                label="  取消此槽位绑定",
+                command=lambda aid=slot_adapter_id: self._unassign_slot(aid),
+            )
+            if not is_default_adapter_id(slot_adapter_id):
+                menu.add_command(
+                    label="  移除此原版皮肤槽",
+                    command=lambda aid=slot_adapter_id: self._remove_custom_skin_slot(aid),
+                )
+        elif pack.assigned_adapter_ids:
+            n = len(pack.assigned_adapter_ids)
+            menu.add_command(
+                label=f"  取消全部角色绑定 ({n})" if n > 1 else "  取消角色绑定",
                 command=lambda pid=pack.pack_id: self._unassign_pack(pid),
             )
         menu.add_separator()
@@ -2268,7 +1741,9 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         )
         return menu
 
-    def _show_pack_context_menu(self, event, pack_id: str) -> None:
+    def _show_pack_context_menu(
+        self, event, pack_id: str, *, slot_adapter_id: str | None = None
+    ) -> None:
         if self.busy:
             return
         self._cancel_drag(animate=False)
@@ -2276,7 +1751,7 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         pack = self._pack_by_id(pack_id)
         if pack is None:
             return
-        menu = self._build_skin_context_menu(pack)
+        menu = self._build_skin_context_menu(pack, slot_adapter_id=slot_adapter_id)
         self._active_menu = menu
         try:
             menu.tk_popup(int(event.x_root), int(event.y_root))
@@ -2290,12 +1765,12 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         ui = self._hero_card_ui.get(adapter_id)
         pack_id = ui.get("pack_id") if ui else None
         if pack_id:
-            self._show_pack_context_menu(event, pack_id)
+            self._show_pack_context_menu(event, pack_id, slot_adapter_id=adapter_id)
 
     # ---- Button States & Background Runner -------------------------------
 
     def _update_buttons(self) -> None:
-        assigned_count = sum(1 for p in self.packs if p.enabled)
+        assigned_count = len(self._ordered_slot_assignments())
         game_ok = bool(self.game_status and self.game_status.found)
         deployed = bool(self.game_status and self.game_status.deployed)
 
@@ -2309,6 +1784,8 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             state="disabled" if (self.busy or self._checking_update) else "normal"
         )
         self.pvp_player_only_switch.configure(state=state_normal)
+        if hasattr(self, "btn_restore_external"):
+            self.btn_restore_external.configure(state=state_normal)
 
         deploy_label = f"一键安装 ({assigned_count})" if assigned_count > 0 else "一键安装"
         self.btn_deploy.configure(
@@ -2767,21 +2244,23 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
     def _deploy_clicked(self) -> None:
         if self.busy:
             return
-        target_packs = self._assigned_packs_ordered()
-        if not target_packs:
+        slot_assignments = self._ordered_slot_assignments()
+        if not slot_assignments:
             messagebox.showinfo("提示", "请先将右侧皮肤拖动至左侧角色格完成绑定。", parent=self)
             return
-        self._confirm_and_deploy(target_packs)
+        self._confirm_and_deploy(slot_assignments)
 
-    def _confirm_and_deploy(self, target_packs: list[PackInfo]) -> None:
+    def _confirm_and_deploy(
+        self, slot_assignments: list[tuple[str, PackInfo]]
+    ) -> None:
         status = self.service.get_game_status()
         if not status.found:
             messagebox.showerror("未找到游戏", "请先选择游戏目录。", parent=self)
             return
 
         summary_lines = [
-            f"• {p.assigned_hero_display}  ←  {p.name}"
-            for p in target_packs
+            f"• {self.service.slot_display_name(aid)}  ←  {p.name}"
+            for aid, p in slot_assignments
         ]
         notes = []
         if self.service.pvp_player_only:
@@ -2793,47 +2272,64 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
         if status.game_update_detected:
             notes.append("提示：检测到游戏版本已更新，本次安装将按最新游戏文件重新构建。")
 
-        header_line = f"确认关闭游戏并一键安装左侧已绑定的 {len(target_packs)} 套皮肤？"
-        confirm_msg = f"{header_line}\n\n" + "\n".join(summary_lines)
-        if notes:
-            confirm_msg += "\n\n" + "\n".join(notes)
-
-        if not messagebox.askyesno("一键安装皮肤", confirm_msg, parent=self):
+        header_line = f"确认关闭游戏并一键安装左侧已绑定的 {len(slot_assignments)} 个皮肤槽位？"
+        if not ask_scrollable_confirm(
+            self,
+            title="一键安装皮肤",
+            header=header_line,
+            items=summary_lines,
+            notes=notes,
+            confirm_text="确认安装",
+            cancel_text="取消",
+        ):
             return
 
-        pack_ids = [p.pack_id for p in target_packs]
+        slot_pairs = [(aid, p.pack_id) for aid, p in slot_assignments]
 
         def _done(result: DeployResult) -> None:
-            names = "\n".join(f"• {item}" for item in result.deployed_packs)
-            msg = f"安装完成：\n\n{names}"
+            deployed_items = [f"• {item}" for item in result.deployed_packs]
             has_important_warn = any(
                 ("验证游戏文件的完整性" in w) or ("动态 Spine" in w) or ("回退" in w)
                 for w in (result.warnings or [])
             )
+            warn_notes: list[str] = []
             if result.warnings:
                 label = "重要提示" if has_important_warn else "兼容提示"
-                msg += f"\n\n{label} ({len(result.warnings)})：\n" + "\n".join(
-                    f"- {w}" for w in result.warnings[:8]
-                )
+                warn_notes.append(f"{label} ({len(result.warnings)})：")
+                warn_notes.extend(f"- {w}" for w in result.warnings)
             if has_important_warn:
                 self.status_label.configure(
-                    text=f"已安装 {len(result.deployed_packs)} 套皮肤（含重要提示，请查看弹窗）",
+                    text=f"已安装 {len(result.deployed_packs)} 个槽位（含重要提示，请查看弹窗）",
                     text_color=TAG_WARN_TEXT,
                 )
-                messagebox.showwarning("安装完成（含重要提示）", msg, parent=self)
+                show_scrollable_result(
+                    self,
+                    title="安装完成（含重要提示）",
+                    header=f"已完成 {len(result.deployed_packs)} 个皮肤槽位安装（含重要提示）：",
+                    items=deployed_items,
+                    notes=warn_notes,
+                    is_warning=True,
+                )
             else:
                 self.status_label.configure(
-                    text=f"已安装 {len(result.deployed_packs)} 套皮肤",
+                    text=f"已安装 {len(result.deployed_packs)} 个皮肤槽位",
                     text_color=TAG_DEPLOYED_TEXT,
                 )
-                messagebox.showinfo("安装完成", msg, parent=self)
+                show_scrollable_result(
+                    self,
+                    title="安装完成",
+                    header=f"已成功安装 {len(result.deployed_packs)} 个皮肤槽位：",
+                    items=deployed_items,
+                    notes=warn_notes or None,
+                    is_warning=False,
+                )
 
         self._run_async(
-            f"正在安装 {len(pack_ids)} 套皮肤…",
-            lambda ids=pack_ids: self.service.deploy_packs(ids),
+            f"正在安装 {len(slot_pairs)} 个皮肤槽位…",
+            lambda pairs=slot_pairs: self.service.deploy_slots(pairs),
             _done,
             show_spinner=True,
-            spinner_title=f"正在一键安装 {len(pack_ids)} 套皮肤…",
+            spinner_title=f"正在一键安装 {len(slot_pairs)} 个皮肤槽位…",
             spinner_subtitle="正在写入游戏资源与运行配置，请勿关闭窗口",
         )
 
@@ -2875,6 +2371,106 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             "正在还原原版…" if deployed else "正在取消左侧皮肤绑定…",
             self.service.undeploy_all,
             _done,
+        )
+
+    def _restore_external_manager_clicked(self) -> None:
+        if self.busy:
+            return
+        try:
+            info = self.service.inspect_external_manager_conflict()
+        except Exception as exc:
+            messagebox.showerror("检测失败", str(exc), parent=self)
+            return
+
+        items: list[str] = [f"• 检测到来源：{info.get('source_label', '未知')}"]
+        if info.get("has_manifest"):
+            b_cnt = int(info.get("restorable_bundles") or 0)
+            cat_txt = " + catalog.bin" if info.get("has_catalog_backup") else ""
+            items.append(f"• 可无损还原的原版游戏备份：{b_cnt} 个 .bundle{cat_txt}")
+            for missing in info.get("missing_backup_bundles") or []:
+                items.append(f"• 缺少备份的改动文件：{missing}")
+        else:
+            items.append("• 未定位到原管理器备份目录，将清理冲突插件并自动扫描残留改动")
+        for rel in info.get("plugin_artifacts") or []:
+            items.append(f"• 将清理冲突插件/配置：{rel}")
+
+        notes = [
+            "此操作仅还原其他皮肤管理器的修改并清理其冲突插件，不会影响 BepInEx 主框架及其他非皮肤 Mod。",
+            "执行前请先完全关闭《The Bazaar》游戏进程。",
+        ]
+        if not info.get("has_manifest") or info.get("missing_backup_bundles"):
+            notes.append(
+                "若原版 .bundle 备份已丢失且存在残留改动，还原完成后会明确列出受影响英雄并提示在 Steam 验证文件完整性。"
+            )
+
+        if not ask_scrollable_confirm(
+            self,
+            title="一键还原其他管理器皮肤",
+            header="确认关闭游戏并还原其他管理器对游戏皮肤的修改？",
+            items=items,
+            notes=notes,
+            confirm_text="确认一键还原",
+            cancel_text="取消",
+        ):
+            return
+
+        def _done(report: dict) -> None:
+            result_items: list[str] = []
+            restored_b = report.get("restored_bundles") or []
+            if restored_b:
+                result_items.append(f"• 已还原原版 .bundle（{len(restored_b)} 个）：" + "、".join(restored_b[:8]))
+            if report.get("restored_catalog"):
+                result_items.append("• 已还原原版 catalog.bin")
+            cleaned = report.get("cleaned_plugins") or []
+            if cleaned:
+                result_items.append(f"• 已清理冲突插件/配置（{len(cleaned)} 项）：" + "、".join(cleaned))
+            if not result_items:
+                result_items.append("• 游戏目录已无冲突皮肤插件。")
+
+            res_notes: list[str] = []
+            if report.get("needs_steam_verify"):
+                unrestored = report.get("unrestored_files") or []
+                stale_heroes = report.get("stale_modded_heroes") or []
+                if unrestored:
+                    res_notes.append("以下文件缺少有效原版备份，未能本地恢复：" + "、".join(unrestored))
+                if stale_heroes:
+                    res_notes.append("检测到以下英雄的动态立绘仍残留外部修改：" + "、".join(stale_heroes))
+                res_notes.append(
+                    "请在 Steam 库右键《The Bazaar》→ 属性 → 已安装文件 →「验证游戏文件的完整性」，补回原版文件后再用本软件安装皮肤。"
+                )
+                self.status_label.configure(
+                    text="已清理外部管理器插件，部分文件需通过 Steam 验证完整性补回原版",
+                    text_color=TAG_WARN_TEXT,
+                )
+                show_scrollable_result(
+                    self,
+                    title="清理完成（需 Steam 验证完整性）",
+                    header="已清理其他管理器的冲突插件，但检测到部分原版资源缺少备份：",
+                    items=result_items,
+                    notes=res_notes,
+                    is_warning=True,
+                )
+            else:
+                self.status_label.configure(
+                    text="✓ 已一键还原其他管理器皮肤，现在可以正常安装皮肤",
+                    text_color=TAG_DEPLOYED_TEXT,
+                )
+                show_scrollable_result(
+                    self,
+                    title="还原完成",
+                    header="已成功还原其他管理器的皮肤修改，游戏已恢复纯净原版状态：",
+                    items=result_items,
+                    notes=["现在可以直接在左侧绑定皮肤并点击「一键安装」。"],
+                    is_warning=False,
+                )
+
+        self._run_async(
+            "正在还原其他管理器皮肤…",
+            self.service.restore_external_manager_skins,
+            _done,
+            show_spinner=True,
+            spinner_title="正在一键还原其他管理器皮肤…",
+            spinner_subtitle="正在校验原版备份并清理冲突插件，请勿关闭窗口",
         )
 
     # ---- GitHub Auto-Update ----------------------------------------------
@@ -3003,21 +2599,171 @@ class BazaarSkinLiteApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self._update_dialog = None
         self._update_dialog = UpdateDialog(self, info, startup_prompt=startup_prompt)
 
-    def _open_skin_store(self) -> None:
-        if self._store_dialog is not None:
+    def _is_store_dialog_open(self) -> bool:
+        if self._store_dialog is None:
+            return False
+        try:
+            return bool(self._store_dialog.winfo_exists())
+        except Exception:
+            return False
+
+    def _on_store_dm_event(self, event: tuple) -> None:
+        self._store_bg_events.put(event)
+
+    def _ensure_store_bg_polling(self) -> None:
+        if self._store_bg_poll_job is None and self.winfo_exists():
+            self._store_bg_poll_job = self.after(120, self._poll_store_bg_events)
+
+    def _on_store_background_mode(self) -> None:
+        self._ensure_store_bg_polling()
+        snap = self._store_dm.snapshot()
+        active = snap["active_item"]
+        rem = snap["queue_len"]
+        self._update_store_button_badge()
+        if not self.busy and active is not None:
+            q_note = f"（另有 {rem} 款排队中）" if rem > 0 else ""
+            self.status_label.configure(
+                text=f"已转为后台下载：「{active.name}」{q_note} · 可随时点击右上角查看进度",
+                text_color=TAG_HERO_TEXT,
+            )
+
+    def _update_store_button_badge(self) -> None:
+        if not hasattr(self, "btn_skin_store") or not self.btn_skin_store.winfo_exists():
+            return
+        snap = self._store_dm.snapshot()
+        if snap["running"]:
+            pending = (1 if snap["active_item"] is not None else 0) + snap["queue_len"]
+            prog = snap["active_progress"]
+            if pending <= 1 and prog is not None and prog[1] > 0:
+                pct = int(round(max(0.0, min(1.0, prog[0] / float(prog[1]))) * 100))
+                label = f"下载中 {pct}%"
+            else:
+                label = f"下载中 ({max(1, pending)})"
+            self.btn_skin_store.configure(
+                text=label,
+                width=98,
+                fg_color="#1D4ED8",
+                hover_color=ACCENT_BLUE_HOVER,
+            )
+        else:
+            self.btn_skin_store.configure(
+                text="在线皮肤库",
+                width=86,
+                fg_color=ACCENT_BLUE,
+                hover_color=ACCENT_BLUE_HOVER,
+            )
+
+    def _poll_store_bg_events(self) -> None:
+        self._store_bg_poll_job = None
+        if not self.winfo_exists():
+            return
+        processed = 0
+        dialog_open = self._is_store_dialog_open()
+        while processed < 24:
             try:
-                if self._store_dialog.winfo_exists():
-                    self._store_dialog.lift()
-                    self._store_dialog.focus_force()
-                    return
+                ev = self._store_bg_events.get_nowait()
+            except queue.Empty:
+                break
+            processed += 1
+            kind = ev[0]
+            if kind in ("dl_queued", "dl_queued_cancelled", "dl_started"):
+                self._update_store_button_badge()
+                if kind == "dl_started" and not dialog_open and not self.busy:
+                    item, rem = ev[1], ev[2]
+                    q_note = f"（剩余 {rem} 款）" if rem > 0 else ""
+                    self.status_label.configure(
+                        text=f"后台下载中：「{item.name}」…{q_note}",
+                        text_color=TAG_HERO_TEXT,
+                    )
+            elif kind == "dl_progress":
+                self._update_store_button_badge()
+                if not dialog_open and not self.busy:
+                    _pid, done, total, bps, label = ev[1], ev[2], ev[3], ev[4], ev[5]
+                    snap = self._store_dm.snapshot()
+                    active = snap["active_item"]
+                    rem = snap["queue_len"]
+                    if active is not None:
+                        q_note = f"（剩余 {rem} 款）" if rem > 0 else ""
+                        if total > 0:
+                            pct = int(round(max(0.0, min(1.0, done / float(total))) * 100))
+                            if done >= total:
+                                detail = "校验并导入中…"
+                            else:
+                                spd = (
+                                    f"{bps / (1024 * 1024):.1f} MB/s"
+                                    if bps >= 1024 * 1024
+                                    else f"{bps / 1024:.0f} KB/s"
+                                )
+                                detail = f"{pct}% · {spd}" if bps > 0 else f"{pct}%"
+                            self.status_label.configure(
+                                text=f"后台下载中：「{active.name}」{detail}{q_note}",
+                                text_color=TAG_HERO_TEXT,
+                            )
+                        else:
+                            self.status_label.configure(
+                                text=f"后台下载中：「{active.name}」({label}){q_note}",
+                                text_color=TAG_HERO_TEXT,
+                            )
+            elif kind == "dl_done":
+                item, status, err, _has_more = ev[1], ev[2], ev[3], ev[4]
+                if status == "ok":
+                    self._store_bg_ok_count += 1
+                    self.refresh_async()
+                    if not dialog_open and not self.busy:
+                        self.status_label.configure(
+                            text=f"✓ 后台已导入皮肤「{item.name}」",
+                            text_color=TAG_DEPLOYED_TEXT,
+                        )
+                elif status == "error":
+                    self._store_bg_err_count += 1
+                    if not dialog_open and not self.busy:
+                        self.status_label.configure(
+                            text=f"后台下载「{item.name}」失败：{err}",
+                            text_color=DANGER_TEXT,
+                        )
+                self._update_store_button_badge()
+            elif kind == "dl_idle":
+                self._update_store_button_badge()
+                ok_n = self._store_bg_ok_count
+                err_n = self._store_bg_err_count
+                self._store_bg_ok_count = 0
+                self._store_bg_err_count = 0
+                if not dialog_open and not self.busy and (ok_n > 0 or err_n > 0):
+                    if err_n == 0:
+                        self.status_label.configure(
+                            text=f"✓ 后台皮肤下载完成：成功导入 {ok_n} 款皮肤",
+                            text_color=TAG_DEPLOYED_TEXT,
+                        )
+                    else:
+                        self.status_label.configure(
+                            text=f"后台皮肤下载结束：成功 {ok_n} 款，失败 {err_n} 款（可打开在线皮肤库重试）",
+                            text_color=DANGER_TEXT if ok_n == 0 else TAG_HERO_TEXT,
+                        )
+
+        if self.winfo_exists() and (
+            self._store_dm.is_running
+            or self._is_store_dialog_open()
+            or not self._store_bg_events.empty()
+        ):
+            self._store_bg_poll_job = self.after(120, self._poll_store_bg_events)
+
+    def _open_skin_store(self) -> None:
+        if self._is_store_dialog_open():
+            try:
+                assert self._store_dialog is not None
+                self._store_dialog.lift()
+                self._store_dialog.focus_force()
+                return
             except Exception:
                 pass
-            self._store_dialog = None
         self._store_dialog = SkinStoreDialog(
             self,
             self.service,
+            download_manager=self._store_dm,
             on_skin_imported=self.refresh_async,
+            on_background_download=self._on_store_background_mode,
         )
+        self._ensure_store_bg_polling()
 
     def _open_available_update(self) -> None:
         if self._available_update is not None:
@@ -3086,6 +2832,10 @@ def _run_self_check(output_file: Path | None = None) -> int:
     )
     from ui.animations import ColorTransitionManager as _ColorAnim  # noqa: F401
     from ui.card_render import compose_framed_skin_tile as _RenderTile  # noqa: F401
+    from ui.confirm_dialog import ScrollableListDialog as _ConfirmDlg  # noqa: F401
+    from ui.drag_controller import DragControllerMixin as _DragMixin  # noqa: F401
+    from ui.hero_roster_panel import HeroRosterPanelMixin as _RosterMixin  # noqa: F401
+    from ui.native_skin_picker import NativeSkinPickerDialog as _PickerDlg  # noqa: F401
     from ui.settings_dialog import SkinSettingsDialog as _Dlg  # noqa: F401
     from ui.skin_store_dialog import SkinStoreDialog as _StoreDlg  # noqa: F401
     from ui.theme import APP_TITLE as _Title  # noqa: F401

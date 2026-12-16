@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import re
 import sys
 import tempfile
 import zlib
@@ -56,20 +57,62 @@ def _load_unitypy(unity_version: str):
     return UnityPy
 
 
+def _asset_name_candidates(asset_name: str) -> list[str]:
+    """Return exact asset_name plus fallback naming aliases.
+
+    Handles both prefix aliases (e.g. Skin_PYG_19a_StoreImage -> Skin_PYG_19_StoreImage,
+    Skin_DOO_04a_StoreImage -> Skin_DOO_4a_StoreImage) and _StoreImage <-> _StoreImage_TUI.
+    """
+    from native_skins import skin_prefix_aliases
+
+    tails: list[str] = []
+    m = re.match(r"^(Skin_[A-Za-z]{3}_\d{1,2}[A-Za-z]?)(_.*)$", asset_name)
+    if not m:
+        cands = [asset_name]
+        if asset_name.endswith("_StoreImage"):
+            cands.append(asset_name + "_TUI")
+        elif asset_name.endswith("_StoreImage_TUI"):
+            cands.append(asset_name[:-4])
+        return cands
+
+    prefix, tail = m.group(1), m.group(2)
+    tails.append(tail)
+    if tail == "_StoreImage":
+        tails.append("_StoreImage_TUI")
+    elif tail == "_StoreImage_TUI":
+        tails.append("_StoreImage")
+
+    cands: list[str] = []
+    seen: set[str] = set()
+    for pfx in skin_prefix_aliases(prefix):
+        for t in tails:
+            cand = f"{pfx}{t}"
+            if cand not in seen:
+                seen.add(cand)
+                cands.append(cand)
+    return cands
+
+
 def _texture(environment, asset_name: str):
-    matches = []
+    candidates = _asset_name_candidates(asset_name)
+    by_name: dict[str, list] = {}
     for item in environment.objects:
         if item.type.name != "Texture2D":
             continue
         texture = item.read()
-        if texture.m_Name == asset_name:
-            matches.append(texture)
-    if len(matches) != 1:
-        raise RuntimeError(
-            f"Expected exactly one Texture2D named {asset_name!r}; "
-            f"found {len(matches)}."
-        )
-    return matches[0]
+        by_name.setdefault(texture.m_Name, []).append(texture)
+    for cand in candidates:
+        matches = by_name.get(cand)
+        if matches:
+            if len(matches) != 1:
+                raise RuntimeError(
+                    f"Expected exactly one Texture2D named {cand!r}; "
+                    f"found {len(matches)}."
+                )
+            return matches[0]
+    raise RuntimeError(
+        f"Expected exactly one Texture2D named {asset_name!r}; found 0."
+    )
 
 
 def bundle_crc32(environment) -> int:

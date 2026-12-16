@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 import zipfile
 import zlib
 from collections.abc import Callable, Iterator
@@ -52,8 +53,10 @@ TARGET_SPINE_VERSION = "4.2.43"
 CONVERTIBLE_SPINE_VERSIONS = ("3.5", "3.6", "3.7", "3.8", "4.0", "4.1")
 SPINE_CONVERTER_VERSION = "v3.8"
 SPINE_CONVERTER_NAME = "SpineSkeletonDataConverter.exe"
-SPINE_BUNDLE_CACHE_VERSION = "v2-single-pma"
-SPINE_BUNDLE_CACHE_MAX_ENTRIES = 16
+SPINE_BUNDLE_CACHE_VERSION = "v6-orig-cache-prefix-fix"
+SPINE_BUNDLE_CACHE_MAX_ENTRIES = 32
+SPINE_BUNDLE_CACHE_MAX_BYTES = 3 * 1024 * 1024 * 1024
+_ORIG_SPINE_FILES = ("orig.skel", "orig.atlas", "orig.png", "meta.json")
 
 
 @contextmanager
@@ -470,6 +473,17 @@ def targets(registry: AdapterRegistry | None = None) -> tuple[SpineTarget, ...]:
     return tuple(resolved)
 
 
+def target_for_adapter_id(
+    adapter_id: str,
+    registry: AdapterRegistry | None = None,
+) -> SpineTarget | None:
+    reg = registry or AdapterRegistry.load()
+    record = reg.find_by_id(str(adapter_id or "").strip())
+    if record is None:
+        return None
+    return _target_from_adapter(record)
+
+
 def _target_from_adapter(record: AdapterRecord) -> SpineTarget | None:
     primary_deployments = []
     all_deployments = []
@@ -731,12 +745,100 @@ def _ensure_single_pma(image: Image.Image, atlas_text: str = "") -> Image.Image:
     return rgba
 
 
-def _prepared_json(package: SpinePackage, placement: SpinePlacement) -> tuple[str, dict]:
+def _prefix_candidates(prefix: str) -> list[str]:
+    """Return exact prefix plus Tempo Storm naming fallbacks (Skin_DOO_04a -> Skin_DOO_4a, Skin_PYG_18a -> Skin_PYG_18)."""
+    from native_skins import skin_prefix_aliases
+
+    return skin_prefix_aliases(prefix)
+
+
+def _resolve_prefix_in_environment(environment, expected_prefix: str) -> str:
+    """Resolve actual Spine asset prefix inside a loaded bundle (handling Skin_DOO_4a / Skin_PYG_18 / Skin_PYG_19)."""
+    text_names: set[str] = set()
+    sd_names: set[str] = set()
+    for item in environment.objects:
+        tname = item.type.name
+        if tname not in ("TextAsset", "MonoBehaviour"):
+            continue
+        try:
+            name = str(getattr(item.read(), "m_Name", "") or "")
+        except Exception:
+            continue
+        if tname == "TextAsset":
+            text_names.add(name)
+        elif name.endswith("_SkeletonData"):
+            sd_names.add(name)
+    for cand in _prefix_candidates(expected_prefix):
+        has_skel_or_json = (cand + ".skel") in text_names or (cand + ".json") in text_names
+        if has_skel_or_json and (cand + ".atlas") in text_names and (cand + "_SkeletonData") in sd_names:
+            return cand
+    return expected_prefix
+
+
+def _normalize_skeleton_component_animations(
+    environment,
+    skeleton_data_path_id: int,
+) -> tuple[set[str], int]:
+    """Rewrite non-'idle' animation names (e.g. 'idle_long', 'Idle_long', 'Idle', '') on
+    SkeletonAnimation / SkeletonGraphic components bound to skeleton_data_path_id to 'idle',
+    returning (original_non_idle_names, modified_component_count).
+    """
+    extra_aliases: set[str] = set()
+    modified = 0
+    for item in environment.objects:
+        if item.type.name != "MonoBehaviour":
+            continue
+        try:
+            mt = item.read_typetree()
+        except Exception:
+            continue
+        sda = mt.get("skeletonDataAsset")
+        if not isinstance(sda, dict) or sda.get("m_PathID") != skeleton_data_path_id:
+            continue
+        changed = False
+        if "_animationName" in mt:
+            orig = str(mt.get("_animationName") or "")
+            if orig and orig != "idle":
+                extra_aliases.add(orig)
+                mt["_animationName"] = "idle"
+                changed = True
+            elif not orig:
+                mt["_animationName"] = "idle"
+                changed = True
+            if "loop" in mt and not mt.get("loop"):
+                mt["loop"] = True
+                changed = True
+        if "startingAnimation" in mt:
+            orig = str(mt.get("startingAnimation") or "")
+            if orig and orig != "idle":
+                extra_aliases.add(orig)
+                mt["startingAnimation"] = "idle"
+                changed = True
+            elif not orig:
+                mt["startingAnimation"] = "idle"
+                changed = True
+            if "startingLoop" in mt and not mt.get("startingLoop"):
+                mt["startingLoop"] = True
+                changed = True
+        if changed:
+            item.save_typetree(mt)
+            modified += 1
+    return extra_aliases, modified
+
+
+def _prepared_json(
+    package: SpinePackage,
+    placement: SpinePlacement,
+    extra_idle_aliases: set[str] | None = None,
+) -> tuple[str, dict]:
     payload = json.loads(package.json_path.read_text(encoding="utf-8-sig"))
     animations = payload.get("animations") or {}
     if placement.animation not in animations:
         raise ValueError(f"Animation does not exist: {placement.animation}")
     animations["idle"] = deepcopy(animations[placement.animation])
+    for alias in extra_idle_aliases or ():
+        if alias and alias not in animations:
+            animations[alias] = deepcopy(animations[placement.animation])
     bones = payload.get("bones") or []
     if not bones:
         raise ValueError("Spine JSON contains no bones.")
@@ -758,6 +860,288 @@ def _extract_raw_textasset_bytes(item) -> bytes:
 # Using a fixed reference instead of per-hero original_height ensures the exact same skin
 # renders at the same screen scale and position across all 8 heroes.
 UNIVERSAL_REFERENCE_HEIGHT = 3500.0
+
+# Canonical MainMenu combined Transform localScale.y (Vanessa 0.2236 / Jules 0.2230 / Mak 0.2213 / Stelle 0.2188).
+# Individual native skins vary widely (e.g. Skin_MAK_14a = 0.1178, Skin_STE_15a = 0.3318), so we measure
+# the target bundle's MainMenu Transform scale for `target.prefix` and compensate SkeletonData.scale.
+CANONICAL_MAINMENU_TRANSFORM_SCALE = 0.222
+
+
+def _build_bundle_scene_graph(
+    environment,
+) -> tuple[dict, dict, dict, dict, dict, dict, dict]:
+    """Collect GameObject & Transform hierarchy maps from a loaded UnityPy bundle."""
+    by_pid = {item.path_id: item for item in environment.objects}
+    go_objs: dict[int, object] = {}
+    go_trees: dict[int, dict] = {}
+    tr_to_go: dict[int, int] = {}
+    tr_parent: dict[int, int] = {}
+    tr_children: dict[int, list[int]] = {}
+    tr_scale_y: dict[int, float] = {}
+
+    for item in environment.objects:
+        tname = item.type.name
+        if tname == "GameObject":
+            try:
+                tree = item.read_typetree()
+            except Exception:
+                continue
+            go_objs[item.path_id] = item
+            go_trees[item.path_id] = tree
+        elif tname in ("Transform", "RectTransform"):
+            try:
+                tt = item.read_typetree()
+            except Exception:
+                continue
+            gpid = (tt.get("m_GameObject") or {}).get("m_PathID")
+            if gpid is None:
+                continue
+            tr_to_go[item.path_id] = gpid
+            tr_parent[item.path_id] = (tt.get("m_Father") or {}).get("m_PathID", 0)
+            tr_children[item.path_id] = [
+                ch.get("m_PathID", 0)
+                for ch in (tt.get("m_Children") or [])
+                if isinstance(ch, dict)
+            ]
+            sc = tt.get("m_LocalScale") or {}
+            tr_scale_y[item.path_id] = abs(float(sc.get("y", 1.0)))
+
+    return by_pid, go_objs, go_trees, tr_to_go, tr_parent, tr_children, tr_scale_y
+
+
+def _find_matching_skeleton_transforms(
+    by_pid: dict,
+    go_trees: dict,
+    tr_to_go: dict,
+    skeleton_data_path_id: int,
+) -> list[int]:
+    """Return Transform path_ids of SkeletonAnimation GameObjects bound to skeleton_data_path_id."""
+    matched: list[int] = []
+    for tr_pid, gpid in tr_to_go.items():
+        gt = go_trees.get(gpid)
+        if not gt:
+            continue
+        for comp_ref in gt.get("m_Component") or []:
+            cpid = (comp_ref.get("component") or {}).get("m_PathID")
+            cobj = by_pid.get(cpid)
+            if cobj is None or cobj.type.name != "MonoBehaviour":
+                continue
+            try:
+                mt = cobj.read_typetree()
+            except Exception:
+                continue
+            sda = mt.get("skeletonDataAsset")
+            if isinstance(sda, dict) and sda.get("m_PathID") == skeleton_data_path_id:
+                matched.append(tr_pid)
+                break
+    return matched
+
+
+def _measure_mainmenu_transform_scale(
+    environment,
+    skeleton_data_path_id: int,
+    *,
+    scene_graph: tuple[dict, dict, dict, dict, dict, dict, dict] | None = None,
+    skel_trs: list[int] | None = None,
+) -> float | None:
+    """Measure the combined localScale.y under MainMenu for a target SkeletonDataAsset."""
+    try:
+        by_pid, _go_objs, go_trees, tr_to_go, tr_parent, _tr_children, tr_scale_y = (
+            scene_graph if scene_graph is not None else _build_bundle_scene_graph(environment)
+        )
+        if skel_trs is None:
+            skel_trs = _find_matching_skeleton_transforms(
+                by_pid, go_trees, tr_to_go, skeleton_data_path_id
+            )
+        for tr_pid in skel_trs:
+            cur = tr_pid
+            prod = 1.0
+            in_main_menu = False
+            hops = 0
+            while cur and cur in tr_to_go and hops < 32:
+                hops += 1
+                gpid = tr_to_go[cur]
+                name = str((go_trees.get(gpid) or {}).get("m_Name") or "")
+                if name == "MainMenu":
+                    in_main_menu = True
+                    break
+                prod *= tr_scale_y.get(cur, 1.0)
+                cur = tr_parent.get(cur, 0)
+            if in_main_menu and prod > 0.01:
+                return prod
+    except Exception as exc:
+        LOGGER.warning("measure_mainmenu_scale_failed err=%s", exc)
+    return None
+
+
+def _disable_native_skin_vfx(
+    environment,
+    prefix: str,
+    skeleton_data_path_id: int,
+    *,
+    scene_graph: tuple[dict, dict, dict, dict, dict, dict, dict] | None = None,
+    skel_trs: list[int] | None = None,
+) -> int:
+    """Deactivate native skin particle/VFX child GameObjects for the replaced skin only.
+
+    Leaves other skins sharing the same bundle, portrait UI SpriteRenderers, and Spine
+    SkeletonPartsRenderer children untouched.
+    """
+    disabled = 0
+    try:
+        by_pid, go_objs, go_trees, tr_to_go, _tr_parent, tr_children, _tr_scale_y = (
+            scene_graph if scene_graph is not None else _build_bundle_scene_graph(environment)
+        )
+        particle_gos: set[int] = set()
+        for gpid, gt in go_trees.items():
+            for comp_ref in gt.get("m_Component") or []:
+                cpid = (comp_ref.get("component") or {}).get("m_PathID")
+                cobj = by_pid.get(cpid)
+                if cobj is not None and cobj.type.name in (
+                    "ParticleSystem",
+                    "ParticleSystemRenderer",
+                    "VisualEffect",
+                ):
+                    particle_gos.add(gpid)
+                    break
+
+        memo_has_ps: dict[int, bool] = {}
+
+        def _subtree_has_particle(tr_pid: int) -> bool:
+            cached = memo_has_ps.get(tr_pid)
+            if cached is not None:
+                return cached
+            memo_has_ps[tr_pid] = False  # cycle guard
+            gpid = tr_to_go.get(tr_pid)
+            if gpid in particle_gos:
+                memo_has_ps[tr_pid] = True
+                return True
+            for ch in tr_children.get(tr_pid, ()):
+                if _subtree_has_particle(ch):
+                    memo_has_ps[tr_pid] = True
+                    return True
+            return False
+
+        target_go_pids: set[int] = set()
+        if skel_trs is None:
+            skel_trs = _find_matching_skeleton_transforms(
+                by_pid, go_trees, tr_to_go, skeleton_data_path_id
+            )
+        for spid in skel_trs:
+            for ch_pid in tr_children.get(spid, ()):
+                cgpid = tr_to_go.get(ch_pid)
+                if cgpid is None:
+                    continue
+                cname = str((go_trees.get(cgpid) or {}).get("m_Name") or "").strip()
+                cname_cf = cname.casefold()
+                # Never touch Spine SkeletonPartsRenderer children ('0', '1', ...)
+                if cname.isdigit():
+                    continue
+                is_vfx_name = (
+                    cname_cf in {"trigger", "vfx", "fx root", "fx_root"}
+                    or cname_cf.endswith(("_vfx", "_fx"))
+                    or cname_cf.startswith("primary_frame_mask_ref")
+                )
+                if is_vfx_name or _subtree_has_particle(ch_pid):
+                    target_go_pids.add(cgpid)
+
+        # Standalone VFX root prefabs (e.g. Skin_MAK_02a_VFX, Skin_MAK_05a_VFX)
+        standalone_vfx_name = f"{prefix}_VFX".casefold()
+        for gpid, gt in go_trees.items():
+            if str(gt.get("m_Name") or "").strip().casefold() == standalone_vfx_name:
+                target_go_pids.add(gpid)
+
+        # Recursively collect EVERY GameObject in each VFX subtree so even if the game's
+        # SkinEditComponent.SetVFX() re-activates the top 'Trigger' node at runtime, all
+        # child GameObjects, ParticleSystemRenderers, ParticleSystems, and BoneFollowers stay off.
+        go_to_trs: dict[int, list[int]] = {}
+        for tr_pid, gpid in tr_to_go.items():
+            go_to_trs.setdefault(gpid, []).append(tr_pid)
+
+        all_vfx_go_pids: set[int] = set()
+        stack: list[int] = []
+        for gpid in target_go_pids:
+            all_vfx_go_pids.add(gpid)
+            stack.extend(go_to_trs.get(gpid, ()))
+        visited_trs: set[int] = set()
+        while stack:
+            cur_tr = stack.pop()
+            if cur_tr in visited_trs:
+                continue
+            visited_trs.add(cur_tr)
+            gpid = tr_to_go.get(cur_tr)
+            if gpid is not None:
+                all_vfx_go_pids.add(gpid)
+            for ch in tr_children.get(cur_tr, ()):
+                if ch not in visited_trs:
+                    stack.append(ch)
+
+        for gpid in all_vfx_go_pids:
+            go_obj = go_objs.get(gpid)
+            gt = go_trees.get(gpid)
+            if go_obj is None or gt is None:
+                continue
+            if gt.get("m_IsActive", True):
+                gt["m_IsActive"] = False
+                go_obj.save_typetree(gt)
+                disabled += 1
+            for comp_ref in gt.get("m_Component") or []:
+                cpid = (comp_ref.get("component") or {}).get("m_PathID")
+                cobj = by_pid.get(cpid)
+                if cobj is None:
+                    continue
+                ctype = cobj.type.name
+                if ctype in (
+                    "ParticleSystemRenderer",
+                    "MeshRenderer",
+                    "SpriteRenderer",
+                    "LineRenderer",
+                    "TrailRenderer",
+                    "Animator",
+                    "Animation",
+                    "MonoBehaviour",
+                ):
+                    try:
+                        ct = cobj.read_typetree()
+                        if ct.get("m_Enabled", False):
+                            ct["m_Enabled"] = False
+                            cobj.save_typetree(ct)
+                    except Exception:
+                        pass
+                elif ctype == "ParticleSystem":
+                    try:
+                        pt = cobj.read_typetree()
+                        changed = False
+                        if pt.get("playOnAwake", False):
+                            pt["playOnAwake"] = False
+                            changed = True
+                        if pt.get("looping", False):
+                            pt["looping"] = False
+                            changed = True
+                        em = pt.get("EmissionModule")
+                        if isinstance(em, dict):
+                            if em.get("enabled", False):
+                                em["enabled"] = False
+                                changed = True
+                            rot = em.get("rateOverTime")
+                            if isinstance(rot, dict) and rot.get("scalar", 0.0) != 0.0:
+                                rot["scalar"] = 0.0
+                                changed = True
+                            rod = em.get("rateOverDistance")
+                            if isinstance(rod, dict) and rod.get("scalar", 0.0) != 0.0:
+                                rod["scalar"] = 0.0
+                                changed = True
+                            if em.get("m_BurstCount", 0) != 0 or em.get("m_Bursts"):
+                                em["m_BurstCount"] = 0
+                                em["m_Bursts"] = []
+                                changed = True
+                        if changed:
+                            cobj.save_typetree(pt)
+                    except Exception:
+                        pass
+    except Exception as exc:
+        LOGGER.warning("disable_native_skin_vfx_failed prefix=%s err=%s", prefix, exc)
+    return disabled
 
 
 def _export_original_spine_assets(
@@ -819,55 +1203,103 @@ def patch_bundle(
         source_crc = bundle_crc32(environment)
 
     with _stage(progress, "计算 Spine 自动缩放"):
+        actual_prefix = _resolve_prefix_in_environment(environment, target.prefix)
+        if actual_prefix != target.prefix:
+            LOGGER.info(
+                "patch_bundle_prefix_alias target=%s requested=%s resolved=%s",
+                target.adapter_id,
+                target.prefix,
+                actual_prefix,
+            )
         if orig_export_dir is not None:
             _export_original_spine_assets(
                 environment,
-                target.prefix,
-                orig_export_dir / target.prefix,
+                actual_prefix,
+                orig_export_dir / actual_prefix,
             )
         _x, _y, original_width, original_height = _binary_bounds(
-            environment, target.prefix, hero_label=target.hero or target.adapter_id
+            environment, actual_prefix, hero_label=target.hero or target.adapter_id
         )
         _original_atlas_item, original_atlas = _named(
-            environment, "TextAsset", target.prefix + ".atlas"
+            environment, "TextAsset", actual_prefix + ".atlas"
         )
         replacement_height = float(
             json.loads(package.json_path.read_text(encoding="utf-8-sig"))["skeleton"]["height"]
         )
+        skeleton_data_item, _ = _named(
+            environment, "MonoBehaviour", actual_prefix + "_SkeletonData"
+        )
+        scene_graph = _build_bundle_scene_graph(environment)
+        skel_trs = _find_matching_skeleton_transforms(
+            scene_graph[0], scene_graph[2], scene_graph[3], skeleton_data_item.path_id
+        )
+        bundle_mm_scale = _measure_mainmenu_transform_scale(
+            environment,
+            skeleton_data_item.path_id,
+            scene_graph=scene_graph,
+            skel_trs=skel_trs,
+        )
+        mm_compensation = 1.0
+        if bundle_mm_scale is not None and bundle_mm_scale > 0.01:
+            mm_compensation = max(
+                0.4, min(2.5, CANONICAL_MAINMENU_TRANSFORM_SCALE / bundle_mm_scale)
+            )
         automatic_scale = (
             0.01
             * UNIVERSAL_REFERENCE_HEIGHT
             / (replacement_height / max(package.atlas_scale, 1e-4))
+            * mm_compensation
         )
         final_scale = automatic_scale * placement.scale_multiplier
-        json_text, payload = _prepared_json(package, placement)
+        extra_idle_aliases, normalized_anim_comps = _normalize_skeleton_component_animations(
+            environment, skeleton_data_item.path_id
+        )
+        json_text, payload = _prepared_json(
+            package, placement, extra_idle_aliases=extra_idle_aliases
+        )
 
     with _stage(progress, "写入骨骼、Atlas 与纹理"):
         _, skeleton_text = _find_original_skel_asset(
-            environment, target.prefix, hero_label=target.hero or target.adapter_id
+            environment, actual_prefix, hero_label=target.hero or target.adapter_id
         )
-        skeleton_text.m_Name = target.prefix + ".json"
+        skeleton_text.m_Name = actual_prefix + ".json"
         skeleton_text.m_Script = json_text
         skeleton_text.save()
 
         raw_atlas_text = package.atlas_path.read_text(encoding="utf-8-sig")
         original_atlas.m_Script = _rewrite_atlas(
-            raw_atlas_text, target.prefix + ".png"
+            raw_atlas_text, actual_prefix + ".png"
         )
         original_atlas.save()
 
-        _, texture = _named(environment, "Texture2D", target.prefix)
+        _, texture = _named(environment, "Texture2D", actual_prefix)
         with Image.open(package.texture_path) as source_image:
             expected = _ensure_single_pma(source_image, raw_atlas_text)
         texture.image = expected
         texture.save()
 
-        skeleton_data_item, _ = _named(
-            environment, "MonoBehaviour", target.prefix + "_SkeletonData"
-        )
         tree = skeleton_data_item.read_typetree()
         tree["scale"] = final_scale
         skeleton_data_item.save_typetree(tree)
+
+        vfx_disabled_count = _disable_native_skin_vfx(
+            environment,
+            actual_prefix,
+            skeleton_data_item.path_id,
+            scene_graph=scene_graph,
+            skel_trs=skel_trs,
+        )
+        if vfx_disabled_count > 0 or normalized_anim_comps > 0 or abs(mm_compensation - 1.0) > 0.02:
+            LOGGER.info(
+                "patch_bundle_normalized target=%s prefix=%s mm_scale=%s mm_comp=%.4f vfx_disabled=%s anim_comps_fixed=%s extra_aliases=%s",
+                target.adapter_id,
+                actual_prefix,
+                f"{bundle_mm_scale:.4f}" if bundle_mm_scale is not None else "none",
+                mm_compensation,
+                vfx_disabled_count,
+                normalized_anim_comps,
+                sorted(extra_idle_aliases),
+            )
 
     with _stage(progress, "序列化新 Unity Bundle"):
         output_bundle.parent.mkdir(parents=True, exist_ok=True)
@@ -876,16 +1308,16 @@ def patch_bundle(
     with _stage(progress, "重新加载并验证 Bundle"):
         verification = UnityPy.load(output_bundle.read_bytes())
         output_crc = bundle_crc32(verification)
-    _, saved_json = _named(verification, "TextAsset", target.prefix + ".json")
+    _, saved_json = _named(verification, "TextAsset", actual_prefix + ".json")
     saved_payload = json.loads(saved_json.m_Script)
-    _, saved_atlas = _named(verification, "TextAsset", target.prefix + ".atlas")
-    _, saved_texture = _named(verification, "Texture2D", target.prefix)
+    _, saved_atlas = _named(verification, "TextAsset", actual_prefix + ".atlas")
+    _, saved_texture = _named(verification, "Texture2D", actual_prefix)
     saved_data, _ = _named(
-        verification, "MonoBehaviour", target.prefix + "_SkeletonData"
+        verification, "MonoBehaviour", actual_prefix + "_SkeletonData"
     )
     if "idle" not in saved_payload.get("animations", {}):
         raise RuntimeError("Saved Spine JSON is missing idle.")
-    if saved_atlas.m_Script.splitlines()[0] != target.prefix + ".png":
+    if saved_atlas.m_Script.splitlines()[0] != actual_prefix + ".png":
         raise RuntimeError("Saved atlas page does not match the target material.")
     if "pma:true" not in saved_atlas.m_Script.splitlines()[:10]:
         raise RuntimeError("Saved atlas is not marked as PMA.")
@@ -894,6 +1326,7 @@ def patch_bundle(
     if abs(float(saved_data.read_typetree()["scale"]) - final_scale) > 1e-5:
         raise RuntimeError("Saved SkeletonData scale does not match the profile.")
     return {
+        "resolved_prefix": actual_prefix,
         "source_crc32": source_crc,
         "output_crc32": output_crc,
         "automatic_scale": automatic_scale,
@@ -904,6 +1337,10 @@ def patch_bundle(
             replacement_height,
         ],
         "output_sha256": sha256_file(output_bundle),
+        "mainmenu_transform_scale": bundle_mm_scale,
+        "mainmenu_scale_compensation": mm_compensation,
+        "vfx_disabled_count": vfx_disabled_count,
+        "normalized_anim_components": normalized_anim_comps,
     }
 
 
@@ -1006,10 +1443,7 @@ def serialize_spine_request(
 def _load_spine_request(record: dict) -> tuple[SpinePackage, SpineTarget, SpinePlacement]:
     if int(record.get("schema_version") or 0) != 1:
         raise ValueError("Unsupported Spine deployment request schema.")
-    target = next(
-        (item for item in targets() if item.adapter_id == record.get("adapter_id")),
-        None,
-    )
+    target = target_for_adapter_id(str(record.get("adapter_id") or ""))
     if target is None:
         raise ValueError(f"Unknown Spine adapter: {record.get('adapter_id')}")
     package_record = record.get("package") or {}
@@ -1133,10 +1567,30 @@ def _compute_spine_bundle_cache_key(
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _orig_spine_complete(folder: Path) -> bool:
+    return all((folder / name).is_file() for name in _ORIG_SPINE_FILES)
+
+
+def _orig_spine_cache_dir(source_sha256: str, prefix: str) -> Path:
+    safe_prefix = re.sub(r"[^A-Za-z0-9_.-]+", "_", prefix)
+    return _spine_bundle_cache_dir() / "orig" / source_sha256.casefold() / safe_prefix
+
+
+def _copy_orig_spine_files(src: Path, dst: Path) -> bool:
+    if not _orig_spine_complete(src):
+        return False
+    dst.mkdir(parents=True, exist_ok=True)
+    for name in _ORIG_SPINE_FILES:
+        shutil.copy2(src / name, dst / name)
+    return True
+
+
 def _try_load_cached_spine_bundle(
     cache_key: str,
     output: Path,
     orig_export_dir: Path | None,
+    *,
+    source_sha256: str = "",
 ) -> tuple[str, dict] | None:
     cache_dir = _spine_bundle_cache_dir()
     meta_path = cache_dir / f"{cache_key}.json"
@@ -1150,9 +1604,15 @@ def _try_load_cached_spine_bundle(
         if not prefix or not expected_sha:
             return None
         if orig_export_dir is not None:
-            orig_skel = orig_export_dir / prefix / f"{prefix}.skel"
-            if not orig_skel.is_file():
-                return None
+            dest_orig = orig_export_dir / prefix
+            if not _orig_spine_complete(dest_orig):
+                cached_orig = (
+                    _orig_spine_cache_dir(source_sha256, prefix)
+                    if source_sha256
+                    else None
+                )
+                if cached_orig is None or not _copy_orig_spine_files(cached_orig, dest_orig):
+                    return None
         if sha256_file(bundle_path).casefold() != expected_sha:
             return None
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -1181,6 +1641,9 @@ def _store_cached_spine_bundle(
     prefix: str,
     output: Path,
     result: dict,
+    *,
+    source_sha256: str = "",
+    orig_export_dir: Path | None = None,
 ) -> None:
     try:
         cache_dir = _spine_bundle_cache_dir()
@@ -1202,25 +1665,59 @@ def _store_cached_spine_bundle(
         tmp_meta = cache_dir / f".{cache_key}.json.tmp"
         tmp_meta.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp_meta, meta_path)
-        _prune_spine_bundle_cache(cache_dir)
+        if orig_export_dir is not None and source_sha256:
+            _copy_orig_spine_files(
+                orig_export_dir / prefix,
+                _orig_spine_cache_dir(source_sha256, prefix),
+            )
     except OSError as exc:
         LOGGER.warning("spine_bundle_cache_store_failed key=%s err=%s", cache_key[:12], exc)
 
 
-def _prune_spine_bundle_cache(cache_dir: Path) -> None:
+def prune_spine_bundle_cache(
+    cache_dir: Path | None = None,
+    *,
+    min_entries: int = SPINE_BUNDLE_CACHE_MAX_ENTRIES,
+    max_bytes: int = SPINE_BUNDLE_CACHE_MAX_BYTES,
+) -> None:
+    """Prune stale cached Spine bundles once after deployment completes.
+
+    Keeps at least ``min_entries`` most recently used entries (never thrashing
+    the active deployment's slots) while respecting the total disk budget.
+    """
+    target_dir = cache_dir if cache_dir is not None else _spine_bundle_cache_dir()
+    if not target_dir.is_dir():
+        return
     metas = sorted(
-        cache_dir.glob("*.json"),
+        target_dir.glob("*.json"),
         key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
         reverse=True,
     )
-    for stale_meta in metas[SPINE_BUNDLE_CACHE_MAX_ENTRIES:]:
-        stale_bundle = stale_meta.with_suffix(".bundle")
-        for candidate in (stale_meta, stale_bundle):
+    keep_floor = max(SPINE_BUNDLE_CACHE_MAX_ENTRIES, int(min_entries))
+    total_bytes = 0
+    for idx, meta_path in enumerate(metas):
+        bundle_path = meta_path.with_suffix(".bundle")
+        entry_bytes = 0
+        try:
+            if bundle_path.is_file():
+                entry_bytes += bundle_path.stat().st_size
+            if meta_path.is_file():
+                entry_bytes += meta_path.stat().st_size
+        except OSError:
+            pass
+        if idx < keep_floor and (total_bytes + entry_bytes <= max_bytes or idx < min_entries):
+            total_bytes += entry_bytes
+            continue
+        for candidate in (meta_path, bundle_path):
             try:
                 if candidate.is_file():
                     candidate.unlink()
             except OSError:
                 pass
+
+
+def _prune_spine_bundle_cache(cache_dir: Path) -> None:
+    prune_spine_bundle_cache(cache_dir)
 
 
 def prepare_spine_native_patches(
@@ -1276,8 +1773,9 @@ def prepare_spine_native_patches(
                     / original_sha256
                     / target_path.name
                 )
+            safe_adapter = re.sub(r"[^A-Za-z0-9_.-]+", "_", target.adapter_id)
             output = staging / (
-                f"spine-{request_index:02d}-{bundle_index:02d}-{target_path.name}"
+                f"spine-{safe_adapter}-{request_index:02d}-{bundle_index:02d}-{uuid.uuid4().hex[:6]}-{target_path.name}"
             )
             orig_export_dir = (
                 (manager_root().parent / "mods" / "_orig_spine")
@@ -1296,7 +1794,12 @@ def prepare_spine_native_patches(
                 unity_version=contract.unity_version,
                 normalized=normalized,
             )
-            cached = _try_load_cached_spine_bundle(cache_key, output, orig_export_dir)
+            cached = _try_load_cached_spine_bundle(
+                cache_key,
+                output,
+                orig_export_dir,
+                source_sha256=source_sha256,
+            )
             if cached is not None:
                 prefix, result = cached
                 LOGGER.info(
@@ -1323,7 +1826,17 @@ def prepare_spine_native_patches(
                     placement,
                     orig_export_dir=orig_export_dir,
                 )
-                _store_cached_spine_bundle(cache_key, prefix, output, result)
+                prefix = str(result.get("resolved_prefix") or prefix)
+                _store_cached_spine_bundle(
+                    cache_key,
+                    prefix,
+                    output,
+                    result,
+                    source_sha256=source_sha256,
+                    orig_export_dir=orig_export_dir,
+                )
+            if bundle_index == 0 and isinstance(normalized.get("target"), dict):
+                normalized["target"]["prefix"] = prefix
             if not original_crc32:
                 original_crc32 = f"{int(result['source_crc32']):08x}"
             patched_crc32 = f"{int(result['output_crc32']):08x}"

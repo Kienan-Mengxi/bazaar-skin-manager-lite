@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.5.8",
+    [string]$Version = "1.6.2",
     [string]$ManagedDir = "D:\Steam\steamapps\common\The Bazaar\TheBazaar_Data\Managed"
 )
 

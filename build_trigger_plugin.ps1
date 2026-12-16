@@ -23,7 +23,11 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $bepDll = Join-Path $tmp "BepInEx\core\BepInEx.dll"
 $harmonyDll = Join-Path $tmp "BepInEx\core\0Harmony.dll"
-$src = Join-Path $root "src\BazaarSpineTrigger\BazaarSpineTrigger.cs"
+$srcDir = Join-Path $root "src\BazaarSpineTrigger"
+$csFiles = @(Get-ChildItem -LiteralPath $srcDir -Filter "*.cs" -File | Sort-Object Name | ForEach-Object { $_.FullName })
+if ($csFiles.Count -eq 0) {
+    throw "No C# source files found under $srcDir"
+}
 $outDll = Join-Path $root "resources\runtime\BazaarSpineTrigger.dll"
 
 $mscorlib = Join-Path $managed "mscorlib.dll"
@@ -31,22 +35,24 @@ $netstandard = Join-Path $managed "netstandard.dll"
 $sysDll = Join-Path $managed "System.dll"
 $sysCoreDll = Join-Path $managed "System.Core.dll"
 
-& $csc `
-    /nologo `
-    /noconfig `
-    /nostdlib `
-    /target:library `
-    /optimize+ `
-    /out:"$outDll" `
-    /r:"$mscorlib" `
-    /r:"$netstandard" `
-    /r:"$sysDll" `
-    /r:"$sysCoreDll" `
-    /r:"$bepDll" `
-    /r:"$harmonyDll" `
-    /r:"$unityEngine" `
-    /r:"$unityCore" `
-    "$src"
+$cscArgs = @(
+    "/nologo",
+    "/noconfig",
+    "/nostdlib",
+    "/target:library",
+    "/optimize+",
+    "/out:$outDll",
+    "/r:$mscorlib",
+    "/r:$netstandard",
+    "/r:$sysDll",
+    "/r:$sysCoreDll",
+    "/r:$bepDll",
+    "/r:$harmonyDll",
+    "/r:$unityEngine",
+    "/r:$unityCore"
+) + $csFiles
+
+& $csc @cscArgs
 
 if ($LASTEXITCODE -ne 0) {
     throw "csc.exe compilation failed with exit code $LASTEXITCODE"

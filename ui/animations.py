@@ -367,9 +367,12 @@ def install_foreground_scroll_guard() -> None:
             x_root = int(getattr(event, "x_root", -1))
             y_root = int(getattr(event, "y_root", -1))
             if not window_under_screen_point_belongs_to(self, x_root, y_root):
-                return "break"
+                point_top = _top_level_hwnd_at_point(x_root, y_root)
+                if not _hwnd_belongs_to_current_process(point_top):
+                    return "break"
+                return None
         except Exception:
-            return "break"
+            return None
         return orig_handler(self, event)
 
     ctk.CTkScrollableFrame._mouse_wheel_all = _guarded_mouse_wheel_all  # type: ignore[method-assign]
@@ -403,6 +406,7 @@ class SmoothScrollController:
             self._bound = True
 
     def stop_all(self) -> None:
+        self._canvases.clear()
         self._velocity.clear()
         self._target_canvas.clear()
         if self._tick_job is not None:

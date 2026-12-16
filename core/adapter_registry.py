@@ -40,6 +40,7 @@ class AdapterRegistry:
         self.records = tuple(records)
         self._by_target: dict[tuple[str, str], AdapterRecord] = {}
         self._by_id: dict[str, AdapterRecord] = {}
+        self._by_hero_default: dict[str, AdapterRecord] = {}
         for record in records:
             target_key = (record.hero.casefold(), record.skin.casefold())
             id_key = record.adapter_id.casefold()
@@ -51,6 +52,8 @@ class AdapterRegistry:
                 raise ValueError(f"Duplicate adapter id: {record.adapter_id}")
             self._by_target[target_key] = record
             self._by_id[id_key] = record
+            if id_key.endswith("-default"):
+                self._by_hero_default[record.hero.casefold()] = record
 
     @classmethod
     def load(cls, directory: Path = DEFAULT_ADAPTER_DIRECTORY) -> "AdapterRegistry":
@@ -134,11 +137,132 @@ class AdapterRegistry:
             raise ValueError(f"No adapters found in {directory}")
         return cls(records)
 
+    def _synthesize_skin_adapter(
+        self,
+        base: AdapterRecord,
+        code: str,
+        num: str,
+        var: str,
+    ) -> AdapterRecord:
+        code_u = code.upper()
+        code_l = code.lower()
+        var_l = var.lower()
+        var_u = var.upper()
+        new_prefix = f"Skin_{code_u}_{num}{var_l}"
+        new_token = f"{code_u}_{num}{var_l}"
+        new_skin = f"Skin_{code_u}_{num}/{var_u}"
+        new_bundle = f"TheBazaar_Data/StreamingAssets/aa/StandaloneWindows64/skin_{code_l}_{num}_assets_all.bundle"
+        hero_slug = base.adapter_id.rsplit("-default", 1)[0]
+        new_id = f"{hero_slug}-{new_prefix.lower()}"
+
+        old_token = base.skin_name_contains
+        old_prefix = old_token if old_token.startswith("Skin_") else f"Skin_{old_token}"
+
+        payload = deepcopy(base.payload)
+        payload["id"] = new_id
+        payload["default_authoring"] = False
+        payload["target"] = {
+            "game": str((payload.get("target") or {}).get("game") or "the-bazaar"),
+            "hero": base.hero,
+            "skin": new_skin,
+            "skin_name_contains": new_token,
+        }
+        from native_skins import skin_prefix_aliases
+
+        rewritten_visuals = []
+        alt_prefixes = [a for a in skin_prefix_aliases(new_prefix) if a != new_prefix]
+        # Hero-global slots belong exclusively to the hero's default adapter;
+        # keeping them on synthesized non-default skin adapters causes cross-skin
+        # replacement conflicts on hero_button_<hero> bundles when a hero binds
+        # multiple skins.
+        hero_global_slots = {"hero_select", "hero_icon_small"}
+
+        for slot in payload.get("visual_replacements") or []:
+            if str(slot.get("slot") or "").strip().casefold() in hero_global_slots:
+                continue
+            entry = deepcopy(slot)
+            if isinstance(entry.get("match_names"), list):
+                names: list[str] = []
+                for raw_n in entry["match_names"]:
+                    s = str(raw_n)
+                    rewritten = s.replace(old_prefix, new_prefix).replace(old_token, new_token)
+                    if rewritten not in names:
+                        names.append(rewritten)
+                    if old_prefix in s:
+                        for alt in alt_prefixes:
+                            alt_name = s.replace(old_prefix, alt)
+                            if alt_name not in names:
+                                names.append(alt_name)
+                entry["match_names"] = names
+            dep = entry.get("deployment")
+            if isinstance(dep, dict):
+                dep_target = str(dep.get("target") or "")
+                if Path(dep_target).name.startswith("skin_") and dep_target.endswith("_assets_all.bundle"):
+                    dep["target"] = new_bundle
+                    dep["supported_original_sha256"] = []
+                if dep.get("asset_name"):
+                    dep["asset_name"] = (
+                        str(dep["asset_name"])
+                        .replace(old_prefix, new_prefix)
+                        .replace(old_token, new_token)
+                    )
+            # Additional bundles (e.g. creature companion) belong to 01a only
+            if "additional_deployments" in entry:
+                entry["additional_deployments"] = []
+            rewritten_visuals.append(entry)
+        payload["visual_replacements"] = rewritten_visuals
+
+        rec = AdapterRecord(
+            adapter_id=new_id,
+            adapter_version=base.adapter_version,
+            hero=base.hero,
+            skin=new_skin,
+            skin_name_contains=new_token,
+            supported_builds=base.supported_builds,
+            path=base.path,
+            payload=payload,
+        )
+        self._by_id[new_id.casefold()] = rec
+        self._by_target[(base.hero.casefold(), new_skin.casefold())] = rec
+        return rec
+
     def find(self, hero: str, skin: str) -> AdapterRecord | None:
-        return self._by_target.get((hero.casefold(), skin.casefold()))
+        hit = self._by_target.get((hero.casefold(), skin.casefold()))
+        if hit is not None:
+            return hit
+        from native_skins import HERO_CODE_BY_NAME, parse_skin_key
+
+        parsed = parse_skin_key(skin)
+        if parsed is None:
+            return None
+        code, num, var = parsed
+        expected_code = HERO_CODE_BY_NAME.get(hero.strip().casefold())
+        if expected_code != code:
+            return None
+        base = self._by_hero_default.get(hero.strip().casefold())
+        if base is None:
+            return None
+        return self._synthesize_skin_adapter(base, code, num, var)
 
     def find_by_id(self, adapter_id: str) -> AdapterRecord | None:
-        return self._by_id.get(adapter_id.casefold())
+        hit = self._by_id.get(adapter_id.casefold())
+        if hit is not None:
+            return hit
+        from native_skins import HERO_META_BY_CODE, parse_dynamic_adapter_id
+
+        parsed = parse_dynamic_adapter_id(adapter_id)
+        if parsed is None:
+            return None
+        slug, code, num, var = parsed
+        hero_name, expected_slug = HERO_META_BY_CODE[code]
+        if slug != expected_slug:
+            return None
+        base = self._by_hero_default.get(hero_name.casefold())
+        if base is None:
+            return None
+        if num == "01" and var == "a":
+            return base
+        return self._synthesize_skin_adapter(base, code, num, var)
 
     def default(self) -> AdapterRecord:
         marked = [

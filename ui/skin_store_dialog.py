@@ -6,7 +6,6 @@ from __future__ import annotations
 import queue
 import threading
 import tkinter as tk
-from collections import deque
 from pathlib import Path
 from tkinter import messagebox, simpledialog
 from typing import Callable
@@ -18,12 +17,13 @@ from core.app_logging import get_logger
 from core.lite_service import LiteSkinService
 from core.skin_store import (
     DEFAULT_CATALOG_CDN_URL,
-    DownloadCancelledError,
     StoreCatalog,
+    StoreDownloadManager,
     StoreSkinItem,
     download_thumbnail,
     fetch_skin_catalog,
 )
+from ui.animations import SmoothScrollController
 from ui.theme import (
     ACCENT_BLUE,
     ACCENT_BLUE_HOVER,
@@ -92,11 +92,19 @@ class SkinStoreDialog(ctk.CTkToplevel):
         parent,
         service: LiteSkinService,
         *,
+        download_manager: StoreDownloadManager | None = None,
         on_skin_imported: Callable[[], None] | None = None,
+        on_background_download: Callable[[], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.service = service
         self._on_skin_imported = on_skin_imported
+        self._on_background_download = on_background_download
+        self._owns_download_manager = download_manager is None
+        self._dm: StoreDownloadManager = download_manager or StoreDownloadManager(
+            self.service.download_and_import_store_skin,
+            use_mirror_fn=lambda: bool(self.mirror_var.get()),
+        )
 
         self.title("在线皮肤库 - 一键下载与导入")
         self.geometry("1040x700")
@@ -113,11 +121,8 @@ class SkinStoreDialog(ctk.CTkToplevel):
         self._events: queue.Queue[tuple] = queue.Queue()
         self._poll_job: str | None = None
 
-        self._download_queue: deque[StoreSkinItem] = deque()
-        self._queued_ids: set[str] = set()
-        self._active_item: StoreSkinItem | None = None
-        self._active_cancel: threading.Event | None = None
-        self._download_running: bool = False
+        self._multi_select_mode: bool = False
+        self._selected_ids: set[str] = set()
 
         # Widget registries & strong image refs
         self._cards_by_id: dict[str, dict] = {}
@@ -127,8 +132,11 @@ class SkinStoreDialog(ctk.CTkToplevel):
 
         self.mirror_var = ctk.BooleanVar(value=self.service.store_use_mirror)
         self.search_var = ctk.StringVar(value="")
+        self._smooth_scroll = SmoothScrollController(self)
 
+        self._dm.subscribe(self._on_dm_event)
         self._build_ui()
+        self.bind("<Escape>", self._on_escape_key)
         self._schedule_poll()
         self._refresh_catalog_async()
 
@@ -145,7 +153,7 @@ class SkinStoreDialog(ctk.CTkToplevel):
 
     def _build_ui(self) -> None:
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(2, weight=1)
 
         # 1. Top Toolbar
         header = ctk.CTkFrame(
@@ -155,7 +163,7 @@ class SkinStoreDialog(ctk.CTkToplevel):
             border_color=BORDER_SUBTLE,
             corner_radius=12,
         )
-        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 10))
+        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 8))
         header.grid_columnconfigure(2, weight=1)
 
         ctk.CTkLabel(
@@ -209,6 +217,22 @@ class SkinStoreDialog(ctk.CTkToplevel):
         )
         self.mirror_switch.grid(row=0, column=3, padx=(0, 10), pady=10)
 
+        self.btn_multi_select = ctk.CTkButton(
+            header,
+            text="多选下载",
+            width=82,
+            height=30,
+            font=(FONT_FAMILY, 11, "bold"),
+            fg_color=BG_DROP,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            corner_radius=8,
+            command=self._toggle_multi_select_mode,
+        )
+        self.btn_multi_select.grid(row=0, column=4, padx=(0, 6), pady=10)
+
         self.btn_download_all = ctk.CTkButton(
             header,
             text="一键下载全部",
@@ -221,7 +245,7 @@ class SkinStoreDialog(ctk.CTkToplevel):
             corner_radius=8,
             command=self._download_all_missing,
         )
-        self.btn_download_all.grid(row=0, column=4, padx=(0, 6), pady=10)
+        self.btn_download_all.grid(row=0, column=5, padx=(0, 6), pady=10)
 
         self.btn_refresh = ctk.CTkButton(
             header,
@@ -237,7 +261,89 @@ class SkinStoreDialog(ctk.CTkToplevel):
             corner_radius=8,
             command=self._refresh_catalog_async,
         )
-        self.btn_refresh.grid(row=0, column=5, padx=(0, 12), pady=10)
+        self.btn_refresh.grid(row=0, column=6, padx=(0, 12), pady=10)
+
+        # 1b. Contextual Multi-Select Action Bar (hidden until multi-select mode is enabled)
+        self.multi_bar = ctk.CTkFrame(
+            self,
+            fg_color="#162338",
+            border_width=1,
+            border_color=BORDER_ACCENT,
+            corner_radius=10,
+        )
+        self.multi_bar.grid_columnconfigure(0, weight=1)
+
+        self.multi_summary_label = ctk.CTkLabel(
+            self.multi_bar,
+            text="多选模式 · 点击可下载的皮肤卡片进行勾选",
+            font=(FONT_FAMILY, 12, "bold"),
+            text_color=TAG_HERO_TEXT,
+            anchor="w",
+        )
+        self.multi_summary_label.grid(row=0, column=0, sticky="ew", padx=(14, 10), pady=8)
+
+        self.btn_select_all_missing = ctk.CTkButton(
+            self.multi_bar,
+            text="全选未拥有",
+            width=86,
+            height=28,
+            font=(FONT_FAMILY, 11),
+            fg_color=BG_CARD,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            corner_radius=7,
+            command=self._select_all_downloadable,
+        )
+        self.btn_select_all_missing.grid(row=0, column=1, padx=(0, 6), pady=8)
+
+        self.btn_clear_selection = ctk.CTkButton(
+            self.multi_bar,
+            text="清空所选",
+            width=74,
+            height=28,
+            font=(FONT_FAMILY, 11),
+            fg_color=BG_CARD,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_SECONDARY,
+            corner_radius=7,
+            command=self._clear_selection,
+        )
+        self.btn_clear_selection.grid(row=0, column=2, padx=(0, 6), pady=8)
+
+        self.btn_cancel_multi = ctk.CTkButton(
+            self.multi_bar,
+            text="取消多选",
+            width=78,
+            height=28,
+            font=(FONT_FAMILY, 11),
+            fg_color=DANGER_BG,
+            hover_color=DANGER_HOVER,
+            border_width=1,
+            border_color=DANGER_BORDER,
+            text_color=DANGER_TEXT,
+            corner_radius=7,
+            command=self._exit_multi_select,
+        )
+        self.btn_cancel_multi.grid(row=0, column=3, padx=(0, 8), pady=8)
+
+        self.btn_download_selected = ctk.CTkButton(
+            self.multi_bar,
+            text="↓ 下载所选（0）",
+            width=126,
+            height=28,
+            font=(FONT_FAMILY, 11, "bold"),
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER,
+            text_color="#FFFFFF",
+            corner_radius=7,
+            state="disabled",
+            command=self._download_selected,
+        )
+        self.btn_download_selected.grid(row=0, column=4, padx=(0, 12), pady=8)
 
         # 2. Scrollable 3-column Skin Card Grid
         self.scroll = ctk.CTkScrollableFrame(
@@ -246,13 +352,14 @@ class SkinStoreDialog(ctk.CTkToplevel):
             scrollbar_button_color="#2A3346",
             scrollbar_button_hover_color="#3B4761",
         )
-        self.scroll.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 8))
+        self.scroll.grid(row=2, column=0, sticky="nsew", padx=12, pady=(0, 8))
         for col in range(3):
             self.scroll.grid_columnconfigure(col, weight=1, uniform="store_col")
+        self._smooth_scroll.register(self.scroll)
 
         # 3. Bottom Footer Bar
         footer = ctk.CTkFrame(self, fg_color="transparent")
-        footer.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 14))
+        footer.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 14))
         footer.grid_columnconfigure(0, weight=1)
 
         self.status_label = ctk.CTkLabel(
@@ -297,23 +404,168 @@ class SkinStoreDialog(ctk.CTkToplevel):
 
     # ---- Lifecycle & Event Polling ---------------------------------------
 
+    def _on_dm_event(self, event: tuple) -> None:
+        self._events.put(event)
+
+    def _ask_close_while_downloading(self) -> str:
+        """Ask user whether to continue downloads in background, cancel & close, or stay."""
+        snap = self._dm.snapshot()
+        active_item: StoreSkinItem | None = snap["active_item"]
+        q_len: int = snap["queue_len"]
+
+        if active_item is not None and q_len > 0:
+            summary = f"当前正在下载「{active_item.name}」（另有 {q_len} 款皮肤排队中）。"
+        elif active_item is not None:
+            summary = f"当前正在下载「{active_item.name}」。"
+        else:
+            summary = f"当前仍有 {q_len} 款皮肤在下载队列中。"
+
+        result = {"choice": "stay"}
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("警告：正在下载皮肤")
+        dlg.configure(fg_color=BG_ROOT)
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        apply_window_icon(dlg)
+
+        dlg.grid_columnconfigure(0, weight=1)
+        box = ctk.CTkFrame(
+            dlg,
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color="#8C5822",
+            corner_radius=12,
+        )
+        box.grid(row=0, column=0, sticky="nsew", padx=16, pady=(16, 12))
+        box.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            box,
+            text="⚠ 皮肤下载尚未完成，是否转为后台下载？",
+            font=(FONT_FAMILY, 14, "bold"),
+            text_color=TAG_WARN_TEXT,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 6))
+
+        ctk.CTkLabel(
+            box,
+            text=summary,
+            font=(FONT_FAMILY, 12, "bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+            justify="left",
+            wraplength=420,
+        ).grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 6))
+
+        ctk.CTkLabel(
+            box,
+            text=(
+                "选择「转为后台下载」后，关闭此窗口仍会在后台继续下载并自动导入本地皮肤库；\n"
+                "随时可点击主界面右上角「在线皮肤库」查看实时进度。"
+            ),
+            font=(FONT_FAMILY, 11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+            justify="left",
+            wraplength=420,
+        ).grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 14))
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 16))
+        btn_row.grid_columnconfigure(0, weight=1)
+
+        def _choose(val: str) -> None:
+            result["choice"] = val
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            if dlg.winfo_exists():
+                dlg.destroy()
+
+        ctk.CTkButton(
+            btn_row,
+            text="取消下载并关闭",
+            width=116,
+            height=32,
+            font=(FONT_FAMILY, 11),
+            fg_color=DANGER_BG,
+            hover_color=DANGER_HOVER,
+            border_width=1,
+            border_color=DANGER_BORDER,
+            text_color=DANGER_TEXT,
+            corner_radius=8,
+            command=lambda: _choose("cancel"),
+        ).grid(row=0, column=0, sticky="w")
+
+        ctk.CTkButton(
+            btn_row,
+            text="继续停留",
+            width=82,
+            height=32,
+            font=(FONT_FAMILY, 11),
+            fg_color=BG_DROP,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            corner_radius=8,
+            command=lambda: _choose("stay"),
+        ).grid(row=0, column=1, padx=(8, 8))
+
+        ctk.CTkButton(
+            btn_row,
+            text="转为后台下载",
+            width=116,
+            height=32,
+            font=(FONT_FAMILY, 11, "bold"),
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER,
+            text_color="#FFFFFF",
+            corner_radius=8,
+            command=lambda: _choose("background"),
+        ).grid(row=0, column=2)
+
+        dlg.protocol("WM_DELETE_WINDOW", lambda: _choose("stay"))
+        dlg.bind("<Escape>", lambda _e: _choose("stay"))
+
+        dlg.update_idletasks()
+        w = max(476, dlg.winfo_reqwidth())
+        h = max(210, dlg.winfo_reqheight())
+        try:
+            px = self.winfo_rootx() + (self.winfo_width() - w) // 2
+            py = self.winfo_rooty() + (self.winfo_height() - h) // 2
+            sw = dlg.winfo_screenwidth()
+            sh = dlg.winfo_screenheight()
+            px = max(20, min(px, sw - w - 20))
+            py = max(20, min(py, sh - h - 40))
+            dlg.geometry(f"{w}x{h}+{px}+{py}")
+        except Exception:
+            dlg.geometry(f"{w}x{h}")
+
+        dlg.grab_set()
+        dlg.focus_force()
+        self.wait_window(dlg)
+        return result["choice"]
+
     def _on_close_requested(self) -> None:
-        if self._download_running:
-            if not messagebox.askyesno(
-                "正在下载皮肤",
-                "当前仍有皮肤正在下载，确定取消剩余下载并关闭窗口？",
-                parent=self,
-            ):
+        if self._dm.is_running:
+            choice = self._ask_close_while_downloading()
+            if choice == "stay":
                 return
-            self._download_queue.clear()
-            self._queued_ids.clear()
-            if self._active_cancel is not None:
-                self._active_cancel.set()
+            if choice == "cancel":
+                self._dm.cancel_all()
+            elif choice == "background":
+                if self._on_background_download is not None:
+                    try:
+                        self._on_background_download()
+                    except Exception:
+                        pass
         self.destroy()
 
     def destroy(self) -> None:
-        if self._active_cancel is not None:
-            self._active_cancel.set()
+        self._dm.unsubscribe(self._on_dm_event)
+        self._smooth_scroll.stop_all()
         if self._poll_job is not None:
             try:
                 self.after_cancel(self._poll_job)
@@ -348,10 +600,23 @@ class SkinStoreDialog(ctk.CTkToplevel):
                 self._on_catalog_error(ev[1])
             elif kind == "thumb_ok":
                 self._on_thumb_loaded(ev[1], ev[2], ev[3])
+            elif kind == "dl_queued":
+                self._selected_ids.discard(ev[1])
+                self._refresh_card_state(ev[1])
+                if self._multi_select_mode:
+                    self._update_multi_select_bar()
+            elif kind == "dl_queued_cancelled":
+                self._refresh_card_state(ev[1])
+                if self._multi_select_mode:
+                    self._update_multi_select_bar()
+            elif kind == "dl_started":
+                self._on_download_started(ev[1], ev[2])
             elif kind == "dl_progress":
                 self._on_download_progress(ev[1], ev[2], ev[3], ev[4], ev[5])
             elif kind == "dl_done":
-                self._on_download_finished(ev[1], ev[2], ev[3])
+                self._on_download_finished(ev[1], ev[2], ev[3], ev[4])
+            elif kind == "dl_idle":
+                self._update_summary_status()
         if self.winfo_exists():
             self._schedule_poll()
 
@@ -402,6 +667,8 @@ class SkinStoreDialog(ctk.CTkToplevel):
         self._local_hashes = self.service.get_local_pack_hashes()
         self.btn_refresh.configure(state="normal", text="刷新")
         self._render_cards()
+        self._prune_invalid_selections()
+        self._update_multi_select_bar()
         self._start_thumb_loader(catalog.items)
         self._update_summary_status()
 
@@ -452,9 +719,11 @@ class SkinStoreDialog(ctk.CTkToplevel):
 
     def _item_status(self, item: StoreSkinItem) -> str:
         """Return one of: 'downloading', 'queued', 'installed', 'update', 'available'."""
-        if self._active_item is not None and self._active_item.pack_id == item.pack_id:
+        snap = self._dm.snapshot()
+        active_item = snap["active_item"]
+        if active_item is not None and active_item.pack_id == item.pack_id:
             return "downloading"
-        if item.pack_id in self._queued_ids:
+        if item.pack_id in snap["queued_ids"]:
             return "queued"
         key = item.pack_id.casefold()
         if key in self._local_hashes:
@@ -476,7 +745,17 @@ class SkinStoreDialog(ctk.CTkToplevel):
             fg_color=TAG_HERO_BG,
             text_color=TAG_HERO_TEXT,
         )
-        if not self._download_running:
+        snap = self._dm.snapshot()
+        if snap["running"]:
+            active_item = snap["active_item"]
+            remaining = snap["queue_len"]
+            if active_item is not None:
+                q_note = f"（队列剩余 {remaining} 款）" if remaining else ""
+                self.status_label.configure(
+                    text=f"正在下载「{active_item.name}」…{q_note}",
+                    text_color=TAG_HERO_TEXT,
+                )
+        else:
             self.status_label.configure(
                 text=f"{self._catalog.catalog_name} · 共 {total} 款（本地已导入 {owned} 款） · 全部免费开源并强制 SHA-256 校验",
                 text_color=TEXT_SECONDARY,
@@ -550,15 +829,17 @@ class SkinStoreDialog(ctk.CTkToplevel):
             meta_txt = _format_size(item.size)
             if item.voice_count > 0:
                 meta_txt += f" · {item.voice_count} 语音"
-            ctk.CTkLabel(
+            meta_lbl = ctk.CTkLabel(
                 tag_row,
                 text=meta_txt,
                 font=(FONT_FAMILY, 10),
                 text_color=TEXT_MUTED,
                 anchor="w",
-            ).pack(side="left")
+            )
+            meta_lbl.pack(side="left")
+            pvp_lbl = None
             if item.has_pvp_anim:
-                ctk.CTkLabel(
+                pvp_lbl = ctk.CTkLabel(
                     tag_row,
                     text="PvP演出",
                     font=(FONT_FAMILY, 9, "bold"),
@@ -567,7 +848,8 @@ class SkinStoreDialog(ctk.CTkToplevel):
                     corner_radius=5,
                     padx=5,
                     pady=1,
-                ).pack(side="right")
+                )
+                pvp_lbl.pack(side="right")
 
             # Action button + progress bar
             action_frame = ctk.CTkFrame(card, fg_color="transparent")
@@ -601,6 +883,12 @@ class SkinStoreDialog(ctk.CTkToplevel):
                 anchor="w",
             )
 
+            clickable_widgets = [card, thumb_lbl, title_lbl, sub_lbl, tag_row, meta_lbl]
+            if pvp_lbl is not None:
+                clickable_widgets.append(pvp_lbl)
+            for w in clickable_widgets:
+                w.bind("<Button-1>", lambda _e, it=item: self._on_card_surface_click(it))
+
             self._cards_by_id[item.pack_id] = {
                 "card": card,
                 "thumb_lbl": thumb_lbl,
@@ -610,6 +898,149 @@ class SkinStoreDialog(ctk.CTkToplevel):
                 "item": item,
             }
             self._refresh_card_state(item.pack_id)
+
+    def _is_downloadable(self, item: StoreSkinItem) -> bool:
+        return self._item_status(item) in ("available", "update")
+
+    def _on_escape_key(self, _event=None) -> None:
+        if self._multi_select_mode:
+            self._exit_multi_select()
+
+    def _toggle_multi_select_mode(self) -> None:
+        if self._multi_select_mode:
+            self._exit_multi_select()
+        else:
+            self._enter_multi_select()
+
+    def _enter_multi_select(self) -> None:
+        if self._catalog is None:
+            return
+        self._multi_select_mode = True
+        self._prune_invalid_selections()
+        self.btn_multi_select.configure(
+            text="取消多选",
+            fg_color=DANGER_BG,
+            hover_color=DANGER_HOVER,
+            border_color=DANGER_BORDER,
+            text_color=DANGER_TEXT,
+        )
+        self.multi_bar.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 8))
+        for pack_id in list(self._cards_by_id.keys()):
+            self._refresh_card_state(pack_id)
+        self._update_multi_select_bar()
+
+    def _exit_multi_select(self) -> None:
+        if not self._multi_select_mode and not self._selected_ids:
+            return
+        self._multi_select_mode = False
+        self._selected_ids.clear()
+        self.btn_multi_select.configure(
+            text="多选下载",
+            fg_color=BG_DROP,
+            hover_color=BG_CARD_HOVER,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_PRIMARY,
+        )
+        self.multi_bar.grid_forget()
+        for pack_id in list(self._cards_by_id.keys()):
+            self._refresh_card_state(pack_id)
+
+    def _prune_invalid_selections(self) -> None:
+        if not self._selected_ids or self._catalog is None:
+            return
+        valid = {
+            it.pack_id
+            for it in self._catalog.items
+            if it.pack_id in self._selected_ids and self._is_downloadable(it)
+        }
+        self._selected_ids = valid
+
+    def _update_multi_select_bar(self) -> None:
+        if not self._multi_select_mode:
+            return
+        self._prune_invalid_selections()
+        selected_items = (
+            [it for it in self._catalog.items if it.pack_id in self._selected_ids]
+            if self._catalog is not None
+            else []
+        )
+        count = len(selected_items)
+        total_bytes = sum(it.size for it in selected_items)
+        if count > 0:
+            self.multi_summary_label.configure(
+                text=f"多选模式 · 已选择 {count} 款皮肤（约 {_format_size(total_bytes)}）",
+                text_color=TAG_HERO_TEXT,
+            )
+            self.btn_download_selected.configure(
+                text=f"↓ 下载所选（{count}）",
+                state="normal",
+            )
+            self.btn_clear_selection.configure(state="normal")
+        else:
+            self.multi_summary_label.configure(
+                text="多选模式 · 点击可下载的皮肤卡片进行勾选（按 Esc 可取消多选）",
+                text_color=TEXT_SECONDARY,
+            )
+            self.btn_download_selected.configure(
+                text="↓ 下载所选（0）",
+                state="disabled",
+            )
+            self.btn_clear_selection.configure(state="disabled")
+
+    def _toggle_item_selection(self, item: StoreSkinItem) -> None:
+        if not self._is_downloadable(item):
+            return
+        if item.pack_id in self._selected_ids:
+            self._selected_ids.discard(item.pack_id)
+        else:
+            self._selected_ids.add(item.pack_id)
+        self._refresh_card_state(item.pack_id)
+        self._update_multi_select_bar()
+
+    def _on_card_surface_click(self, item: StoreSkinItem) -> None:
+        if self._multi_select_mode:
+            self._toggle_item_selection(item)
+
+    def _select_all_downloadable(self) -> None:
+        if self._catalog is None:
+            return
+        changed = False
+        for pack_id, ui in self._cards_by_id.items():
+            item: StoreSkinItem = ui["item"]
+            if self._is_downloadable(item) and pack_id not in self._selected_ids:
+                self._selected_ids.add(pack_id)
+                self._refresh_card_state(pack_id)
+                changed = True
+        if not changed:
+            for item in self._catalog.items:
+                if self._is_downloadable(item) and item.pack_id not in self._selected_ids:
+                    self._selected_ids.add(item.pack_id)
+                    self._refresh_card_state(item.pack_id)
+        self._update_multi_select_bar()
+
+    def _clear_selection(self) -> None:
+        if not self._selected_ids:
+            return
+        prev = list(self._selected_ids)
+        self._selected_ids.clear()
+        for pack_id in prev:
+            self._refresh_card_state(pack_id)
+        self._update_multi_select_bar()
+
+    def _download_selected(self) -> None:
+        if self._catalog is None:
+            return
+        self._prune_invalid_selections()
+        targets = [
+            it
+            for it in self._catalog.items
+            if it.pack_id in self._selected_ids and self._is_downloadable(it)
+        ]
+        if not targets:
+            return
+        self._exit_multi_select()
+        for item in targets:
+            self._enqueue_download(item)
 
     def _refresh_card_state(self, pack_id: str) -> None:
         ui = self._cards_by_id.get(pack_id)
@@ -623,7 +1054,7 @@ class SkinStoreDialog(ctk.CTkToplevel):
         card = ui["card"]
 
         if state == "downloading":
-            card.configure(border_color=BORDER_ACCENT)
+            card.configure(fg_color=BG_CARD, border_width=1, border_color=BORDER_ACCENT)
             btn.configure(
                 text="✕ 取消下载",
                 state="normal",
@@ -635,8 +1066,12 @@ class SkinStoreDialog(ctk.CTkToplevel):
             )
             pbar.grid(row=1, column=0, sticky="ew", pady=(5, 2))
             plbl.grid(row=2, column=0, sticky="ew")
+            snap = self._dm.snapshot()
+            prog = snap["active_progress"]
+            if prog is not None:
+                self._apply_progress_to_card(ui, *prog)
         elif state == "queued":
-            card.configure(border_color=BORDER_SUBTLE)
+            card.configure(fg_color=BG_CARD, border_width=1, border_color=BORDER_SUBTLE)
             btn.configure(
                 text="排队等待中（点此取消）",
                 state="normal",
@@ -649,7 +1084,7 @@ class SkinStoreDialog(ctk.CTkToplevel):
             pbar.grid_forget()
             plbl.grid_forget()
         elif state == "installed":
-            card.configure(border_color="#1D4D38")
+            card.configure(fg_color=BG_CARD, border_width=1, border_color="#1D4D38")
             btn.configure(
                 text="✓ 已拥有（最新版）",
                 state="disabled",
@@ -661,8 +1096,44 @@ class SkinStoreDialog(ctk.CTkToplevel):
             )
             pbar.grid_forget()
             plbl.grid_forget()
+        elif self._multi_select_mode:
+            selected = pack_id in self._selected_ids
+            if selected:
+                card.configure(fg_color="#192B44", border_width=2, border_color=BORDER_ACCENT)
+                btn.configure(
+                    text="☑ 已选中（点击取消）",
+                    state="normal",
+                    fg_color=ACCENT_BLUE,
+                    hover_color=ACCENT_BLUE_HOVER,
+                    border_width=0,
+                    text_color="#FFFFFF",
+                )
+            elif state == "update":
+                card.configure(fg_color=BG_CARD, border_width=1, border_color="#784919")
+                btn.configure(
+                    text="☐ 勾选更新",
+                    state="normal",
+                    fg_color=TAG_WARN_BG,
+                    hover_color="#4A2F18",
+                    border_width=1,
+                    border_color="#8C5822",
+                    text_color=TAG_WARN_TEXT,
+                )
+            else:
+                card.configure(fg_color=BG_CARD, border_width=1, border_color=BORDER_SUBTLE)
+                btn.configure(
+                    text="☐ 勾选下载",
+                    state="normal",
+                    fg_color=BG_DROP,
+                    hover_color=BG_CARD_HOVER,
+                    border_width=1,
+                    border_color=BORDER_SUBTLE,
+                    text_color=TEXT_PRIMARY,
+                )
+            pbar.grid_forget()
+            plbl.grid_forget()
         elif state == "update":
-            card.configure(border_color="#784919")
+            card.configure(fg_color=BG_CARD, border_width=1, border_color="#784919")
             btn.configure(
                 text="↑ 更新皮肤（保留设置）",
                 state="normal",
@@ -675,7 +1146,7 @@ class SkinStoreDialog(ctk.CTkToplevel):
             pbar.grid_forget()
             plbl.grid_forget()
         else:
-            card.configure(border_color=BORDER_SUBTLE)
+            card.configure(fg_color=BG_CARD, border_width=1, border_color=BORDER_SUBTLE)
             btn.configure(
                 text="↓ 下载并导入",
                 state="normal",
@@ -691,22 +1162,21 @@ class SkinStoreDialog(ctk.CTkToplevel):
 
     def _on_card_action(self, item: StoreSkinItem) -> None:
         state = self._item_status(item)
-        if state == "downloading":
-            if self._active_cancel is not None:
-                self._active_cancel.set()
-            return
-        if state == "queued":
-            self._queued_ids.discard(item.pack_id)
-            self._download_queue = deque(x for x in self._download_queue if x.pack_id != item.pack_id)
-            self._refresh_card_state(item.pack_id)
+        if state in ("downloading", "queued"):
+            self._dm.cancel_item(item.pack_id)
             return
         if state == "installed":
+            return
+        if self._multi_select_mode:
+            self._toggle_item_selection(item)
             return
         self._enqueue_download(item)
 
     def _download_all_missing(self) -> None:
         if self._catalog is None:
             return
+        if self._multi_select_mode:
+            self._exit_multi_select()
         added = 0
         for item in self._catalog.items:
             if self._item_status(item) in ("available", "update"):
@@ -716,67 +1186,20 @@ class SkinStoreDialog(ctk.CTkToplevel):
             messagebox.showinfo("提示", "在线皮肤库中的全部皮肤你都已拥有最新版！", parent=self)
 
     def _enqueue_download(self, item: StoreSkinItem) -> None:
-        if item.pack_id in self._queued_ids:
-            return
-        if self._active_item is not None and self._active_item.pack_id == item.pack_id:
-            return
-        self._download_queue.append(item)
-        self._queued_ids.add(item.pack_id)
+        self._selected_ids.discard(item.pack_id)
+        self._dm.enqueue(item)
+
+    def _on_download_started(self, item: StoreSkinItem, remaining: int) -> None:
         self._refresh_card_state(item.pack_id)
-        if not self._download_running:
-            self._kick_next_download()
-
-    def _kick_next_download(self) -> None:
-        if not self._download_queue:
-            self._download_running = False
-            self._active_item = None
-            self._active_cancel = None
-            self._update_summary_status()
-            return
-
-        item = self._download_queue.popleft()
-        self._queued_ids.discard(item.pack_id)
-        self._download_running = True
-        self._active_item = item
-        cancel_ev = threading.Event()
-        self._active_cancel = cancel_ev
-        self._refresh_card_state(item.pack_id)
-
-        use_mirror = bool(self.mirror_var.get())
-        remaining = len(self._download_queue)
         q_note = f"（队列剩余 {remaining} 款）" if remaining else ""
         self.status_label.configure(
             text=f"正在下载「{item.name}」…{q_note}",
             text_color=TAG_HERO_TEXT,
         )
 
-        def _worker() -> None:
-            def _progress(done: int, total: int, bps: float, label: str) -> None:
-                self._events.put(("dl_progress", item.pack_id, done, total, bps, label))
-
-            try:
-                self.service.download_and_import_store_skin(
-                    item,
-                    use_mirror=use_mirror,
-                    progress_cb=_progress,
-                    cancel_event=cancel_ev,
-                )
-            except DownloadCancelledError:
-                self._events.put(("dl_done", item, "cancelled", None))
-            except Exception as exc:
-                get_logger().warning("Store download/import failed for %s: %s", item.slug, exc)
-                self._events.put(("dl_done", item, "error", str(exc)))
-            else:
-                self._events.put(("dl_done", item, "ok", None))
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _on_download_progress(
-        self, pack_id: str, done: int, total: int, bps: float, label: str
+    def _apply_progress_to_card(
+        self, ui: dict, done: int, total: int, bps: float, label: str
     ) -> None:
-        ui = self._cards_by_id.get(pack_id)
-        if ui is None or not ui["pbar"].winfo_exists():
-            return
         if total > 0:
             ratio = max(0.0, min(1.0, done / float(total)))
             ui["pbar"].set(ratio)
@@ -784,22 +1207,35 @@ class SkinStoreDialog(ctk.CTkToplevel):
             spd = _format_speed(bps)
             if done >= total:
                 ui["plbl"].configure(text="校验并导入本地皮肤库…")
-            else:
+            elif label:
                 ui["plbl"].configure(text=f"{pct}% · {spd} · {label}")
+            else:
+                ui["plbl"].configure(text=f"{pct}% · 准备下载…")
         else:
             ui["plbl"].configure(text=f"已下载 {_format_size(done)} · {label}")
 
-    def _on_download_finished(self, item: StoreSkinItem, status: str, err: str | None) -> None:
-        self._active_item = None
-        self._active_cancel = None
+    def _on_download_progress(
+        self, pack_id: str, done: int, total: int, bps: float, label: str
+    ) -> None:
+        ui = self._cards_by_id.get(pack_id)
+        if ui is None or not ui["pbar"].winfo_exists():
+            return
+        self._apply_progress_to_card(ui, done, total, bps, label)
+
+    def _on_download_finished(
+        self, item: StoreSkinItem, status: str, err: str | None, has_more: bool
+    ) -> None:
         if status == "ok":
             self._local_hashes = self.service.get_local_pack_hashes()
+            self._selected_ids.discard(item.pack_id)
             self._refresh_card_state(item.pack_id)
+            if self._multi_select_mode:
+                self._update_multi_select_bar()
             self.status_label.configure(
                 text=f"✓ 已成功下载并导入「{item.name}」",
                 text_color=TAG_DEPLOYED_TEXT,
             )
-            if self._on_skin_imported is not None:
+            if self._owns_download_manager and self._on_skin_imported is not None:
                 try:
                     self._on_skin_imported()
                 except Exception:
@@ -816,11 +1252,9 @@ class SkinStoreDialog(ctk.CTkToplevel):
                 text=f"下载「{item.name}」失败：{err}",
                 text_color=DANGER_TEXT,
             )
-            if not self._download_queue:
+            if not has_more:
                 messagebox.showerror(
                     "皮肤下载失败",
                     f"「{item.name}」下载或导入失败：\n\n{err}\n\n可尝试切换「国内加速」开关后重试。",
                     parent=self,
                 )
-
-        self._kick_next_download()

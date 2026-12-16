@@ -1,38 +1,192 @@
-# 大巴扎Mod皮肤管理器
+<div align="center">
 
-轻量级独立便携版《The Bazaar》皮肤管理器，提供**在线皮肤库一键下载**、**拖拽自定义替换角色**、**分场景动态立绘与 3D 动态头像实时预览调节**、**语音自由编排**、**极速增量安装**与**一键还原**。
+<img src="docs/images/logo.png" width="104" alt="Bazaar Skin Manager Lite Logo" />
 
-> - **管理器下载**：[GitHub Releases（最新版 v2.7.4）](https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases)
-> - **在线皮肤库仓库**：[Kienan-Mengxi/bazaar-skin-packs](https://github.com/Kienan-Mengxi/bazaar-skin-packs)（[查看全部 25 款明日方舟动态皮肤包 `skins-v2`](https://github.com/Kienan-Mengxi/bazaar-skin-packs/releases/tag/skins-v2) — 管理器内可直接一键加速下载，也支持手动下载 `.zip` 拖入导入）
+# 大巴扎 Mod 皮肤管理器
 
-## 核心特性
+### Bazaar Skin Manager Lite
 
-- **内置「在线皮肤库」（国内加速 + 一键下载导入）**：顶部点击「在线皮肤库」即可直接浏览、搜索并排队批量下载来自 [bazaar-skin-packs](https://github.com/Kienan-Mengxi/bazaar-skin-packs) 的最新社区全动态皮肤包（默认开启国内多节点镜像加速，失败自动回退 GitHub 直连，全程强制 SHA-256 哈希校验），支持一键更新已有皮肤并保留个人坐标/语音配置，也支持自定义皮肤源 URL。
-- **1/4 角色栏 + 3/4 皮肤库拖拽主界面**：左侧纵向陈列 8 位英雄圆角角色格（含嵌套空置槽位与一键安装/还原按钮），右侧以圆角卡片网格展示皮肤库；支持将右侧皮肤直接拖入左侧角色格绑定（拖入已有皮肤的角色格自动替换并将旧皮肤退回右侧），也支持将已绑定皮肤拖回右侧取消绑定或拖至其他角色格换位。
-- **60fps 流畅动效与右键快捷管理**：内置组件池零重建复用、惯性平滑滚轮滚动、卡片悬停上浮光晕、拖拽弹簧跟随与落位飞入动画；右键任意皮肤卡片或已绑定角色槽即可快速打开「设置（立绘 / 语音）」「导出皮肤包 (.zip)」「取消角色绑定」「删除皮肤」。
-- **局内 3D 动态头像（实时预览 + 一键生成 + 自由换背景）**：
-  - 内置 `BazaarSpineTrigger v1.6.2` 运行时插件，支持 `256×256` 超采样透明破框精灵表在游戏内流畅循环播放，并在游戏启动时后台异步预热贴图、自动 LRU 释放闲置英雄显存（最多常驻 2 套动画贴图，兼顾秒开与低显存占用），同时自动防止马克/猪猪/黑妹/卡洛克等角色在 PvP 场景下皮肤左右镜像。
-  - 在「设置 → 局内头像」中可直接**实时动画预览**动态头像与顶部 3D 破框效果（支持 ⏸ 暂停 / ▶ 播放、自定义更换背景图）。
-  - 内置**「从 Spine 生成 3D 动态头像」**一键生成器：任意导入的第三方 Spine 动态皮肤均可自动分离前景人物与背景图层，一键渲染 `1024×1024` 破框静态头像、景深场景背景与 `256×256` 循环动态精灵表。
+轻量级独立便携版《The Bazaar》皮肤与语音管理工具  
+**在线皮肤库国内加速 · 8 英雄多槽拖拽换肤 · 原生 Spine 动态立绘与 3D 破框头像 · 19 槽位按皮肤精准语音**
+
+<p>
+  <a href="https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases/latest">
+    <img src="https://img.shields.io/github/v/release/Kienan-Mengxi/bazaar-skin-manager-lite?style=flat-square&color=2f81f7&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases">
+    <img src="https://img.shields.io/github/downloads/Kienan-Mengxi/bazaar-skin-manager-lite/total?style=flat-square&color=2ea44f&label=%E6%80%BB%E4%B8%8B%E8%BD%BD%E9%87%8F" alt="Downloads" />
+  </a>
+  <img src="https://img.shields.io/badge/Platform-Windows-0078D6?style=flat-square&logo=windows" alt="Windows" />
+  <a href="https://github.com/Kienan-Mengxi/bazaar-skin-packs">
+    <img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E7%9A%AE%E8%82%A4%E5%BA%93-25%2B%20%E5%8A%A8%E6%80%81%E7%9A%AE%E8%82%A4-e85d9e?style=flat-square" alt="Online Skin Packs" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-f0b429?style=flat-square" alt="MIT License" />
+  </a>
+</p>
+
+<p>
+  <a href="https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases/latest">
+    <img src="https://img.shields.io/badge/%E2%AC%87_%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E7%89%88%E7%AE%A1%E7%90%86%E5%99%A8-2ea44f?style=for-the-badge" alt="Download Manager" />
+  </a>
+  &nbsp;
+  <a href="https://github.com/Kienan-Mengxi/bazaar-skin-packs/releases/tag/skins-v2">
+    <img src="https://img.shields.io/badge/%F0%9F%8E%A8_%E6%B5%8F%E8%A7%88%E5%9C%A8%E7%BA%BF%E7%9A%AE%E8%82%A4%E5%BA%93_(skins--v2)-6f42c1?style=for-the-badge" alt="Browse Skin Packs" />
+  </a>
+</p>
+
+<p>
+  <a href="#preview">效果预览</a> ·
+  <a href="#features">核心亮点</a> ·
+  <a href="#quick-start">快速上手</a> ·
+  <a href="#faq">常见问题</a> ·
+  <a href="#development">源码开发</a>
+</p>
+
+</div>
+
+---
+
+<a id="preview"></a>
+## 🖼️ 界面与效果预览
+
+### 管理器软件界面
+
+<p align="center">
+  <img src="docs/images/ui-main.png" alt="大巴扎 Mod 皮肤管理器主界面" />
+  <br />
+  <b>🎨 1/4 英雄多槽列表 + 3/4 皮肤卡片网格，支持 60fps 丝滑拖拽绑定与复用</b>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/ui-online-store.png" alt="内置在线皮肤库" />
+      <br />
+      <b>🌐 内置在线皮肤库（国内加速 · 25 款全动态皮肤一键下载）</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/ui-scene-editor.png" alt="5 场景实机坐标标定与皮肤设置" />
+      <br />
+      <b>🎯 5 场景实机坐标标定、PvP 开战演出与免重启热更新</b>
+    </td>
+  </tr>
+</table>
+
+### 局内 3D 破框动态头像
+
+<p align="center">
+  <img src="docs/images/avatar-3d-showcase.gif" alt="局内 3D 破框动态头像实时预览" />
+</p>
+
+### 实机全场景原生 Spine 动态效果
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/ingame-main-menu.jpg" alt="主界面动态立绘实机效果" />
+      <br />
+      <b>🏠 主界面原生 Spine 动态立绘</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/ingame-pvp-intro.jpg" alt="PvP 对战开场实机效果" />
+      <br />
+      <b>⚔️ PvP 对战开场演出（仅己方生效）</b>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/ingame-next-day.jpg" alt="进入下一日场景实机效果" />
+      <br />
+      <b>🌙 进入下一日分场景倍率自动归一化</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/ingame-hero-pepe.jpg" alt="8 英雄跨角色自由换肤效果" />
+      <br />
+      <b>🎭 8 位英雄跨角色 / 多原版皮肤槽自由换肤</b>
+    </td>
+  </tr>
+</table>
+
+---
+
+<a id="features"></a>
+## ✨ 核心亮点
+
+| 功能模块 | 亮点说明 |
+| :--- | :--- |
+| 🌐 **内置在线皮肤库** | 直连 [bazaar-skin-packs](https://github.com/Kienan-Mengxi/bazaar-skin-packs)（`25+` 款动态皮肤），默认国内多节点镜像加速 + SHA-256 校验，支持搜索、排队批量下载、一键更新并保留个人配置及自定义皮肤源。 |
+| 🧩 **多皮肤槽与跨角色复用** | 左侧 8 位英雄槽均支持点击「`+ 皮肤`」添加该英雄的其他原版皮肤子槽（自动同步账号**已拥有皮肤**并置顶标记官方中文名与缩略图），单套皮肤可同时拖给多个角色或槽位复用，游戏衣柜随时切换。 |
+| 🧊 **局内 3D 动态头像** | 支持实时动画预览（播放 / 暂停）与自定义换背景；内置「**从 Spine 生成 3D 动态头像**」一键生成器，自动分离前景人物与景深背景并渲染 `256×256` 循环破框精灵表。 |
+| 🎬 **5 场景标定与热更新** | 精确标定主界面、对战开始（PvP）、进入下一日、旅程结算、收藏图鉴 5 大实机场景；自动拉平原版场景放大倍率、支持自定义 PvP 开战动作、防镜像修正与免重启游戏实时热更新。 |
+| 🔊 **19 槽位语音自由编排** | 自动扫描皮肤包全量语音与台词库，支持 19 个游戏语音槽位单选 / 多选随机播放、一键试听、跨角色重映射与清空还原原版，且局内与衣柜切皮**严格按当前装备皮肤同步切换语音**。 |
+
+<details>
+<summary>🔧 <b>展开查看底层技术细节（PMA 合模线修复 / 显存 LRU / VFX 防残留 / NTFS 权限自愈等）</b></summary>
+<br />
+
 - **自动消除 Spine 合模线（单次 PMA 校验修复）**：安装时自动检测并修复重复预乘（`a²/a³`）贴图，确保动态立绘接缝边缘完全平滑无黑线。
-- **全场景实机坐标标定 + 分场景独立热更新**：
-  - 全部 5 个展示场景（**主界面 / 对战开始(PvP) / 进入下一日 / 旅程结算 / 收藏图鉴**）预览锚点与右下角「开始 / PLAY」按钮位置均从实机游戏包精确提取标定。
-  - 默认自动拉平游戏在「对战开始(PvP)」「进入下一日」等场景强行放大的原版倍率（仅作用于己方已装 Mod 角色，对手不受影响），各场景均可分别微调偏移与缩放，点击「热更新到游戏」免重装、免重启游戏实时生效。
-  - 支持自定义 PvP 开战演出动作（含 `Interact / Special` 随机播放）及一键开关「PvP 仅己方显示」。
-- **增量缓存极速多角色安装**：内置内容寻址 Spine Bundle 本地缓存（`data/manager/spine-bundle-cache/`），同时安装多位英雄或修改单个皮肤时，未变更的英雄直接秒级复用已构建缓存，无需重复编解码 UnityFS 资源包。
-- **皮肤语音槽位自由配置**：自动扫描皮肤包携带的全部语音文件（含未默认绑定的全量语音库与台词目录），支持为 19 个游戏语音槽位自由单选/多选语音（多选随机播放）、一键试听、清空还原游戏原版及跨角色自动重映射。
-- **一键导出诊断日志与安全还原**：顶部支持一键「导出诊断」，自动打包管理器日志、`BepInEx/LogOutput.log`、`BepInEx.cfg`、Unity `Player.log`、触发器配置与环境摘要 `.zip` 方便排查问题；内置 `BazaarSkinManager.Runtime v1.5.8` 安全扫描与 NTFS 权限自动修复（即使以管理员身份运行管理器也不再导致普通权限游戏读取头像/语音受阻）；首次安装自动配置内置官方 `BepInEx 5.4.23.5`，随时可「一键还原」恢复游戏原版。
-- **完全独立便携目录**：所有皮肤库、配置、缓存与原版备份全部存放在 `BazaarSkinManagerLite-v<版本号>.exe` 同级的 `data/` 目录中，不与原版 `%LOCALAPPDATA%\BazaarSkinManager` 混用。
+- **全游戏 176 款原版皮肤深度兼容**：安装时自动测量目标皮肤 `MainMenu` 完整缩放链并归一化补偿，统一改写 `idle` 动画循环，同时深度停用原版皮肤自带 VFX 粒子子树并在运行时拦截 `SkinEdit.SetVFX`，避免换肤后出现体积异常、静止不动或原版粒子残留。
+- **低显存动态贴图引擎（`BazaarSpineTrigger v1.6.5`）**：游戏启动时后台异步预热贴图，内置自动 LRU 显存释放（最多常驻 2 套动画贴图，兼顾秒开与低显存占用），同时自动修正马克 / 猪猪 / 黑妹 / 卡洛克等角色在 PvP 场景下的立绘镜像反转。
+- **按皮肤精准语音路由与权限自愈（`BazaarSkinManager.Runtime v1.6.2` + `BepInEx 5.4.23.5`）**：严格按当前装备的原版皮肤匹配语音包并拦截衣柜 `VOEquipSkin` 换装语音；自动导出账号已拥有皮肤清单；自动修复管理员运行导致的 NTFS 权限异常，并自动检测旧版 Mod 残留引导 Steam 校验。
+- **增量缓存与全链路诊断**：基于 `data/manager/spine-bundle-cache/` 复用未变更角色的 UnityFS 构建结果；顶部「导出诊断」一键打包管理器日志、`BepInEx/LogOutput.log`、`BepInEx.cfg`、Unity `Player.log` 与触发器配置 `.zip`。
 
-## 使用方法
+</details>
 
-1. 从 [GitHub Releases](https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases) 下载最新版 `BazaarSkinManagerLite-v<版本号>.exe`（或自行打包获取 `dist/BazaarSkinManagerLite-v<版本号>.exe`），放到任意独立文件夹中双击运行。
-2. 确认顶部自动识别的《The Bazaar》Steam 游戏目录（如未识别可点击「更改目录」手动选择）。
-3. 点击顶部 **「在线皮肤库」** 直接选择下载并导入皮肤（或从 [在线皮肤库仓库](https://github.com/Kienan-Mengxi/bazaar-skin-packs/releases/tag/skins-v2) 手动下载 `.zip` 后直接拖入窗口任意位置完成导入）。
-4. 将右侧皮肤卡片拖动至左侧目标角色格完成绑定（拖回右侧可取消绑定，右键卡片可打开设置、导出或删除）。
-5. 完全关闭《The Bazaar》游戏后，点击左侧底部的 **「一键安装」** 即可安装所有已绑定的角色皮肤；如需恢复原版点击 **「一键还原」**。
+---
 
-## 从源码开发与打包
+<a id="quick-start"></a>
+## 🚀 快速上手
+
+1. **下载运行** — 前往 [GitHub Releases](https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases/latest) 下载最新版 `BazaarSkinManagerLite-v<版本号>.exe`，放入任意独立文件夹双击运行。
+2. **确认路径** — 核对顶部自动识别的《The Bazaar》Steam 游戏目录（若未识别可点击「更改目录」手动指定）。
+3. **获取皮肤** — 点击顶部 **「在线皮肤库」** 一键加速下载并导入，或从 [bazaar-skin-packs](https://github.com/Kienan-Mengxi/bazaar-skin-packs/releases/tag/skins-v2) 手动下载 `.zip` 皮肤包直接拖入窗口任意位置导入。
+4. **拖拽配置** — 将右侧皮肤卡片拖至左侧目标英雄槽完成绑定（点击「`+ 皮肤`」可为同一英雄扩展更多原版皮肤子槽）；右键卡片可进入立绘 / 3D 头像 / 语音高级设置。
+5. **一键安装** — 点击左侧底部 **「一键安装」** 即可生效；如需恢复游戏原版，点击 **「一键还原」** 即可完整回退。
+
+> [!WARNING]
+> 点击 **「一键安装」** 或 **「一键还原」** 前，请确保已**完全关闭《The Bazaar》游戏进程**；安装完成后若仅微调各场景立绘坐标与缩放，可直接使用 **「热更新到游戏」** 免重装、免重启实时生效。
+
+> [!TIP]
+> 首次安装并进入一次游戏后，内置运行时插件会自动同步你当前账号**已拥有的全部英雄皮肤**。之后在管理器内点击英雄卡片的「`+ 皮肤`」，即可直接勾选「仅显示已拥有」快速添加子槽位，在游戏衣柜内随时切换多套自定义皮肤！
+
+---
+
+<a id="faq"></a>
+## ❓ 常见问题
+
+<details>
+<summary><b>1. 下载运行 EXE 时遇到 Windows SmartScreen 或杀毒软件提示怎么办？</b></summary>
+<br />
+本项目为开源免费的 PyInstaller 单文件便携打包程序，未购买商业代码签名证书，部分安全软件可能出现误报。请核对下载地址确为本仓库 <a href="https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases">GitHub Releases</a>，必要时点击「更多信息 → 仍要运行」或将程序目录加入白名单；也可直接参考下方「源码开发」自行运行或打包。
+</details>
+
+<details>
+<summary><b>2. 游戏版本更新后皮肤失效，或安装时提示旧版 Mod 残留怎么办？</b></summary>
+<br />
+《The Bazaar》大版本更新可能会覆盖部分游戏资源包。此时在 Steam 中右键游戏执行「属性 → 已安装文件 → 验证游戏文件的完整性」，待校验完成后重新打开管理器点击 <b>「一键安装」</b> 即可恢复全部皮肤与配置（原有绑定与坐标不会丢失）。
+</details>
+
+<details>
+<summary><b>3. 安装后游戏中没有生效或遇到异常怎么反馈？</b></summary>
+<br />
+请点击管理器顶部的 <b>「导出诊断」</b>，程序会自动收集管理器日志、BepInEx 日志、Unity 日志与当前配置生成 <code>.zip</code> 诊断包，将其附在 <a href="https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/issues">GitHub Issues</a> 中并简述复现步骤即可快速定位。
+</details>
+
+<details>
+<summary><b>4. 所有数据都存在哪里？会污染系统目录吗？</b></summary>
+<br />
+完全绿色便携。所有皮肤库、个人配置、构建缓存与游戏原版备份均存放在 <code>BazaarSkinManagerLite-v&lt;版本号&gt;.exe</code> 同级的 <code>data/</code> 目录中，不写入注册表，也不与 <code>%LOCALAPPDATA%\BazaarSkinManager</code> 混用。
+</details>
+
+---
+
+<a id="development"></a>
+## 🛠️ 源码开发与构建
+
+<details>
+<summary><b>展开查看本地运行、自动化测试与单文件 EXE 打包命令</b></summary>
+<br />
 
 ```powershell
 # 运行自动化测试
@@ -48,3 +202,11 @@
 # 重新打包单文件 EXE（输出至 dist\BazaarSkinManagerLite-v<版本号>.exe）
 .\build_exe.ps1
 ```
+
+</details>
+
+---
+
+## 📄 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源发布。内置第三方组件（`BepInEx`、`SpineSkeletonDataConverter`）遵循其各自原有许可协议（详见 `resources/` 下对应声明文件）。

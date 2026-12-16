@@ -668,3 +668,143 @@ def render_drag_ghost_pil(
         width=4,
     )
     return img_2x.resize((width, height), Image.Resampling.LANCZOS)
+
+
+def render_hero_badge_avatar(
+    path: Path,
+    *,
+    size: int = 24,
+    ring_color: tuple[int, int, int, int] = (56, 76, 110, 255),
+    bg_color: tuple[int, int, int, int] = (22, 31, 48, 255),
+) -> ctk.CTkImage:
+    """Render a crisp 2x HiDPI circular hero badge avatar with subtle dark-slate ring."""
+    ss = 4
+    s = size * ss
+    with Image.open(path) as raw:
+        im = raw.convert("RGBA")
+        w, h = im.size
+        if w != h:
+            side = min(w, h)
+            left = (w - side) // 2
+            top = (h - side) // 2
+            im = im.crop((left, top, left + side, top + side))
+        im = im.resize((s, s), Image.Resampling.LANCZOS)
+    disc = Image.new("RGBA", (s, s), bg_color)
+    disc.alpha_composite(im)
+    mask = Image.new("L", (s, s), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, s - 1, s - 1), fill=255)
+    out = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    out.paste(disc, (0, 0), mask)
+    rw = max(2, int(round(1.5 * ss)))
+    ImageDraw.Draw(out).ellipse(
+        (rw // 2, rw // 2, s - 1 - rw // 2, s - 1 - rw // 2),
+        outline=ring_color,
+        width=rw,
+    )
+    img_2x = out.resize((size * 2, size * 2), Image.Resampling.LANCZOS)
+    return ctk.CTkImage(light_image=img_2x, dark_image=img_2x, size=(size, size))
+
+
+def render_hero_slot_watermark(
+    path: Path,
+    *,
+    width: int = 92,
+    height: int = 64,
+    bg_hex: str = "#0F141D",
+    border_hex: str = "#3B4C66",
+    outer_bg_hex: str = "#131822",
+    border_width: int = 2,
+    corner_radius: int = 9,
+    max_alpha: float = 0.42,
+) -> ctk.CTkImage:
+    """Render a border-flush, full-height hero avatar watermark seamlessly matching CTkFrame's right cap."""
+    from PIL import ImageChops
+
+    # Render at 4x supersampling then downsample to 2x for razor-sharp rounded border & portrait edges.
+    # CustomTkinter draws border_width=2 slightly thinner (~1.75 logical px at 125% DPI due to round(2.5)=2);
+    # matching that exact visual stroke eliminates any 1px step where the right cap joins slot_frame.
+    ss = 4
+    cw, ch = width * ss, height * ss
+    bw = max(ss, int(round((border_width - 0.25) * ss)))
+    r_out = corner_radius * ss
+    r_in = max(1, r_out - bw)
+    inner_h = max(1, ch - bw * 2)
+
+    # 1. Outer card matte (matches BG_DROP behind slot_frame so outer corners never notch!)
+    canvas = Image.new("RGBA", (cw, ch), hex_to_rgba(outer_bg_hex, 255))
+    draw = ImageDraw.Draw(canvas)
+
+    # 2. Outer border cap (left side extends past x=0 so only right corners are rounded)
+    draw.rounded_rectangle(
+        (-r_out * 2, 0, cw - 1, ch - 1),
+        radius=r_out,
+        fill=hex_to_rgba(border_hex, 255),
+    )
+
+    # 3. Inner slot background cap inset by exact border_width on top, right, and bottom
+    inner_right = cw - 1 - bw
+    inner_bottom = ch - 1 - bw
+    draw.rounded_rectangle(
+        (-r_in * 2, bw, inner_right, inner_bottom),
+        radius=r_in,
+        fill=hex_to_rgba(bg_hex, 255),
+    )
+
+    # 4. Full 1:1 character portrait flush against top/bottom/right inner edges (zero vertical crop)
+    sq = inner_h
+    with Image.open(path) as raw:
+        src_rgba = raw.convert("RGBA")
+        sw, sh = src_rgba.size
+        if sw != sh:
+            side = min(sw, sh)
+            left = (sw - side) // 2
+            top = (sh - side) // 2
+            src_rgba = src_rgba.crop((left, top, left + side, top + side))
+        avatar = src_rgba.resize((sq, sq), Image.Resampling.LANCZOS)
+
+    layer = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    ox = (cw - bw) - sq
+    layer.paste(avatar, (ox, bw))
+
+    # Smooth horizontal fade from left edge of portrait (0%) into full subtle watermark (max_alpha)
+    grad = Image.new("L", (cw, ch), 0)
+    gp = grad.load()
+    fade_start = max(0, ox)
+    fade_end = min(cw - bw, ox + int(sq * 0.46))
+    span = max(1, fade_end - fade_start)
+    for x in range(fade_start, cw - bw + 1):
+        t = min(1.0, (x - fade_start) / span)
+        t = t * t * (3.0 - 2.0 * t)
+        a = int(round(255 * max_alpha * t))
+        for y in range(bw, ch - bw):
+            gp[x, y] = a
+
+    # Clip strictly to the inner rounded-right slot shape AND preserve portrait's own alpha
+    # (essential for transparent-background native skin cutouts!)
+    inner_mask = Image.new("L", (cw, ch), 0)
+    ImageDraw.Draw(inner_mask).rounded_rectangle(
+        (-r_in * 2, bw, inner_right, inner_bottom),
+        radius=r_in,
+        fill=255,
+    )
+    combined_mask = ImageChops.multiply(layer.getchannel("A"), ImageChops.multiply(grad, inner_mask))
+    layer.putalpha(combined_mask)
+    canvas.alpha_composite(layer)
+
+    # Re-stroke exact crisp right-side border arc on top for subpixel anti-aliased perfection
+    border_ring = Image.new("L", (cw, ch), 0)
+    ImageDraw.Draw(border_ring).rounded_rectangle(
+        (-r_out * 2, 0, cw - 1, ch - 1),
+        radius=r_out,
+        fill=255,
+    )
+    ImageDraw.Draw(border_ring).rounded_rectangle(
+        (-r_in * 2, bw, inner_right, inner_bottom),
+        radius=r_in,
+        fill=0,
+    )
+    border_layer = Image.new("RGBA", (cw, ch), hex_to_rgba(border_hex, 255))
+    canvas.paste(border_layer, (0, 0), border_ring)
+
+    img_2x = canvas.resize((width * 2, height * 2), Image.Resampling.LANCZOS)
+    return ctk.CTkImage(light_image=img_2x, dark_image=img_2x, size=(width, height))

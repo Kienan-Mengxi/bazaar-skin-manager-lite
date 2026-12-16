@@ -1290,13 +1290,29 @@ class LiteSkinServiceTests(unittest.TestCase):
                 self.assertIn(info1.pack_id, window._skin_tile_widgets)
                 self.assertIsNone(window._hero_card_ui["mak-default"]["pack_id"])
 
-                # Drag/drop skin 1 onto Mak hero slot -> moves from right pool to left slot
-                window._assign_pack_to_hero(info1.pack_id, "mak-default")
+                # Drag/drop skin 1 onto Mak hero slot -> binds on left AND stays visible in right library!
+                window._assign_pack_to_hero(info1.pack_id, "mak-default", skip_replace_prompt=True)
                 window.update_idletasks()
-                self.assertNotIn(info1.pack_id, window._skin_tile_widgets)
+                self.assertIn(info1.pack_id, window._skin_tile_widgets)
                 self.assertEqual(window._hero_card_ui["mak-default"]["pack_id"], info1.pack_id)
                 self.assertEqual(window.hero_summary_label.cget("text"), "1 / 8")
                 self.assertIn("1", window.btn_deploy.cget("text"))
+
+                # Reuse skin 1 onto Vanessa default AND add custom native skin sub-slot on Mak!
+                window._assign_pack_to_hero(info1.pack_id, "vanessa-default", skip_replace_prompt=True)
+                window.service.add_custom_skin_slot("mak-skin_mak_02a")
+                window._render_all_hero_slots()
+                window.update_idletasks()
+                self.assertEqual(window._hero_card_ui["mak-default"]["pack_id"], info1.pack_id)
+                self.assertEqual(window._hero_card_ui["vanessa-default"]["pack_id"], info1.pack_id)
+                # Sub-slots start collapsed by default (0 lazy sub-slot widgets until expanded)
+                self.assertNotIn("mak-skin_mak_02a", window._hero_card_ui)
+                self.assertTrue(bool(window._hero_card_ui["mak-default"]["sub_toggle_btn"].winfo_manager()))
+                window._toggle_hero_sub_slots("mak-default")
+                window.update_idletasks()
+                self.assertIn("mak-skin_mak_02a", window._hero_card_ui)
+                self.assertTrue(window._hero_card_ui["mak-skin_mak_02a"]["is_sub_slot"])
+                self.assertIn("2", window.btn_deploy.cget("text"))
 
                 # Verify context menu entries (equipped pack includes unassign, settings, export, delete)
                 p1_cur = window._pack_by_id(info1.pack_id)
@@ -1310,27 +1326,48 @@ class LiteSkinServiceTests(unittest.TestCase):
                 menu.destroy()
                 self.assertTrue(any("设置" in lb for lb in labels))
                 self.assertTrue(any("导出" in lb for lb in labels))
-                self.assertTrue(any("取消角色绑定" in lb for lb in labels))
+                self.assertTrue(any("取消" in lb and "绑定" in lb for lb in labels))
                 self.assertTrue(any("删除" in lb for lb in labels))
 
-                # Dropping skin 2 onto occupied Mak slot auto-replaces skin 1 and returns skin 1 to right pool
+                # Bind skin 2 onto Mak custom sub-slot, then clean up extra slots
                 if info2 is not None:
-                    window._assign_pack_to_hero(info2.pack_id, "mak-default")
+                    window._assign_pack_to_hero(info2.pack_id, "mak-skin_mak_02a", skip_replace_prompt=True)
                     window.update_idletasks()
-                    self.assertEqual(window._hero_card_ui["mak-default"]["pack_id"], info2.pack_id)
+                    self.assertEqual(window._hero_card_ui["mak-skin_mak_02a"]["pack_id"], info2.pack_id)
                     self.assertIn(info1.pack_id, window._skin_tile_widgets)
-                    self.assertNotIn(info2.pack_id, window._skin_tile_widgets)
-
-                    # Drag skin 2 back to right pool -> unassigns and restores to right grid
-                    window._unassign_pack(info2.pack_id)
-                    window.update_idletasks()
-                    self.assertIsNone(window._hero_card_ui["mak-default"]["pack_id"])
                     self.assertIn(info2.pack_id, window._skin_tile_widgets)
-                    self.assertEqual(window.hero_summary_label.cget("text"), "0 / 8")
+                    self.assertIn("3", window.btn_deploy.cget("text"))
 
-                    # Re-assign skin 1 to Mak for SkinSettingsDialog smoke test below
-                    window._assign_pack_to_hero(info1.pack_id, "mak-default")
+                    window._remove_custom_skin_slot("mak-skin_mak_02a")
+                    window._unassign_slot("vanessa-default")
                     window.update_idletasks()
+                    self.assertNotIn("mak-skin_mak_02a", window._hero_card_ui)
+                    self.assertIsNone(window._hero_card_ui["vanessa-default"]["pack_id"])
+                    self.assertEqual(window._hero_card_ui["mak-default"]["pack_id"], info1.pack_id)
+
+                # Smoke test NativeSkinPickerDialog continuous multi-add mode
+                from ui.native_skin_picker import NativeSkinPickerDialog
+                added_in_picker = []
+                picker = NativeSkinPickerDialog(
+                    window,
+                    window.service,
+                    hero="Vanessa",
+                    hero_display="Vanessa-瓦内莎（海盗）",
+                    multi_add=True,
+                    on_add=lambda entry: (added_in_picker.append(entry.adapter_id) or True),
+                )
+                picker.update_idletasks()
+                self.assertGreater(len(picker.scroll.winfo_children()), 0)
+                if len(picker._entries) >= 2:
+                    first_e, second_e = picker._entries[0], picker._entries[1]
+                    picker._pick(first_e)
+                    self.assertFalse(picker._closed)
+                    self.assertTrue(picker.winfo_exists())
+                    picker._pick(second_e)
+                    self.assertFalse(picker._closed)
+                    self.assertEqual(added_in_picker, [first_e.adapter_id, second_e.adapter_id])
+                    self.assertEqual(picker.close_btn.cget("text"), "完成（2）")
+                picker._on_close()
 
                 # Smoke test unified SkinSettingsDialog (立绘调整 + 语音调整 + 微调 + 数值输入 + 防误关)
                 saved_flag = []
@@ -1726,17 +1763,48 @@ class LiteSkinServiceTests(unittest.TestCase):
         out_bundle = Path(self._tmp.name) / "reused.bundle"
         self.assertIsNone(_try_load_cached_spine_bundle(key1, out_bundle, orig_dir))
 
-        # Once _orig_spine exists -> instant cache hit with identical bytes & metadata
-        skel_file = orig_dir / "Skin_VAN_01a" / "Skin_VAN_01a.skel"
-        skel_file.parent.mkdir(parents=True, exist_ok=True)
-        skel_file.write_bytes(b"skel")
-        hit = _try_load_cached_spine_bundle(key1, out_bundle, orig_dir)
+        # Once real _orig_spine export files exist -> store with orig_export_dir
+        orig_sub = orig_dir / "Skin_VAN_01a"
+        orig_sub.mkdir(parents=True, exist_ok=True)
+        (orig_sub / "orig.skel").write_bytes(b"skel")
+        (orig_sub / "orig.atlas").write_text("atlas", encoding="utf-8")
+        (orig_sub / "orig.png").write_bytes(b"png")
+        (orig_sub / "meta.json").write_text('{"prefix":"Skin_VAN_01a","scale":0.01}\n', encoding="utf-8")
+
+        _store_cached_spine_bundle(
+            key1,
+            "Skin_VAN_01a",
+            sample_bundle,
+            {
+                "source_crc32": 0x11223344,
+                "output_crc32": 0x55667788,
+                "output_sha256": expected_sha,
+                "automatic_scale": 0.85,
+                "final_scale": 0.85,
+            },
+            source_sha256="1" * 64,
+            orig_export_dir=orig_dir,
+        )
+
+        # Simulate uninstall() wiping mods/_orig_spine before reinstall:
+        # cache hit MUST still succeed by restoring orig.* from persistent orig cache!
+        import shutil
+        shutil.rmtree(orig_dir)
+        self.assertFalse(orig_dir.exists())
+
+        hit = _try_load_cached_spine_bundle(
+            key1,
+            out_bundle,
+            orig_dir,
+            source_sha256="1" * 64,
+        )
         self.assertIsNotNone(hit)
         prefix, res = hit
         self.assertEqual(prefix, "Skin_VAN_01a")
         self.assertTrue(res["cache_hit"])
         self.assertEqual(res["output_crc32"], 0x55667788)
         self.assertEqual(out_bundle.read_bytes(), sample_bytes)
+        self.assertTrue((orig_dir / "Skin_VAN_01a" / "orig.skel").is_file())
 
     def test_export_diagnostics_zip(self) -> None:
         from unittest.mock import patch
@@ -2426,6 +2494,1104 @@ class LiteSkinServiceTests(unittest.TestCase):
         mak_mod = json.loads((bsm.mods_root() / "local.test.mak" / "mod.json").read_text(encoding="utf-8"))
         self.assertFalse(jules_mod["animation"]["runtime_ready"])
         self.assertTrue(mak_mod["animation"]["runtime_ready"])
+
+    def test_multi_skin_per_hero_reusable_pack_and_owned_sorting(self) -> None:
+        from unittest.mock import patch
+        from core.adapter_registry import AdapterRegistry
+        from core.native_skins import discover_hero_native_skins
+        from core.spine_manager_core import target_for_adapter_id
+
+        # 1. Dynamic adapter synthesis works for both find_by_id and find(hero, skin) + SpineTarget
+        reg = AdapterRegistry.load()
+        dyn = reg.find_by_id("vanessa-skin_van_02a")
+        self.assertIsNotNone(dyn)
+        self.assertEqual(dyn.hero, "Vanessa")
+        self.assertEqual(dyn.skin, "Skin_VAN_02/A")
+        self.assertEqual(dyn.skin_name_contains, "VAN_02a")
+        self.assertEqual(reg.find("Vanessa", "Skin_VAN_02/A").adapter_id, "vanessa-skin_van_02a")
+        st = target_for_adapter_id("vanessa-skin_van_02a", reg)
+        self.assertIsNotNone(st)
+        self.assertEqual(st.prefix, "Skin_VAN_02a")
+        self.assertTrue(st.bundle_relative.endswith("skin_van_02_assets_all.bundle"))
+        # Dragons (Hero8 / hyphenated slug the-dragons) also synthesizes cleanly!
+        dra_dyn = reg.find_by_id("the-dragons-skin_dra_02a")
+        self.assertIsNotNone(dra_dyn)
+        self.assertEqual(dra_dyn.hero, "Hero8")
+        self.assertEqual(dra_dyn.skin, "Skin_DRA_02/A")
+        self.assertEqual(target_for_adapter_id("the-dragons-skin_dra_02a", reg).prefix, "Skin_DRA_02a")
+
+        # 2. Owned-skin snapshot pins equipped & owned skins above unowned skins
+        snap = Path(self._tmp.name) / "owned-hero-skins.json"
+        snap.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "owned_item_ids": [],
+                    "hero_skins": [
+                        {"hero": "Vanessa", "collection_item_id": "", "internal_name": "Skin_VAN_08a", "name": "Sea Scourge", "is_default": False, "equipped": False},
+                        {"hero": "Vanessa", "collection_item_id": "", "internal_name": "Skin_VAN_03b", "name": "Owned Equipped", "is_default": False, "equipped": True},
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        fake_scanned = [
+            {"internal_name": "Skin_VAN_01a", "bundle_name": "skin_van_01_assets_all.bundle", "bundle_display_en": "VAN 01a"},
+            {"internal_name": "Skin_VAN_02a", "bundle_name": "skin_van_02_assets_all.bundle", "bundle_display_en": "Pillager Vanessa"},
+            {"internal_name": "Skin_VAN_03b", "bundle_name": "skin_van_03_assets_all.bundle", "bundle_display_en": "Skin 03b"},
+            {"internal_name": "Skin_VAN_08a", "bundle_name": "skin_van_08_assets_all.bundle", "bundle_display_en": "Sea Scourge"},
+        ]
+        with patch("core.native_skins._scan_hero_bundles", return_value=fake_scanned):
+            entries, synced = discover_hero_native_skins(
+                "Vanessa",
+                None,
+                extract_thumbs=False,
+                owned_snapshot_path=snap,
+            )
+        self.assertTrue(synced)
+        self.assertEqual(
+            [e.internal_name for e in entries],
+            ["Skin_VAN_01a", "Skin_VAN_03b", "Skin_VAN_08a", "Skin_VAN_02a"],
+        )
+        self.assertTrue(entries[0].owned and entries[0].is_default)
+        self.assertTrue(entries[1].owned and entries[1].equipped)
+        self.assertTrue(entries[2].owned and not entries[2].equipped)
+        self.assertFalse(entries[3].owned)
+
+        # 3. Same pack assigned to multiple heroes + multiple native skins of the SAME hero
+        z1 = _find_sample_spine_zip("ines")
+        z2 = _find_sample_spine_zip("mlynar")
+        if z1 is None or z2 is None:
+            self.skipTest("Sample Spine ZIPs not present")
+        p1, _ = self.service.import_zip(z1)
+        p2, _ = self.service.import_zip(z2)
+
+        self.service.add_custom_skin_slot("vanessa-skin_van_02a")
+        self.service.assign_pack_to_slot(p1.pack_id, "vanessa-default")
+        self.service.assign_pack_to_slot(p2.pack_id, "vanessa-skin_van_02a")
+        # Reuse p1 on Mak simultaneously!
+        self.service.assign_pack_to_slot(p1.pack_id, "mak-default")
+
+        # Reload settings from disk to confirm persistence of dynamic slots & duplicate pack bindings
+        self.service.load_settings()
+        packs = {p.pack_id: p for p in self.service.list_packs()}
+        self.assertEqual(set(packs[p1.pack_id].assigned_adapter_ids), {"vanessa-default", "mak-default"})
+        self.assertEqual(packs[p2.pack_id].assigned_adapter_ids, ("vanessa-skin_van_02a",))
+        van_slots = self.service.list_hero_skin_slots("vanessa-default")
+        self.assertEqual([s.adapter_id for s in van_slots], ["vanessa-default", "vanessa-skin_van_02a"])
+
+        # Deploy captures all 3 distinct (hero, skin) assignments including reused p1!
+        captured = {}
+
+        def _fake_deploy(assignments, game_dir=None, **_kw):
+            captured["targets"] = [
+                (ws.state["pack"]["id"], tgt["hero"], tgt["skin"], tgt["skin_name_contains"])
+                for ws, tgt in assignments
+            ]
+            return {"packs": [], "bepinex": {}, "deployment_warnings": []}
+
+        fake_game = type("G", (), {"complete": True, "game_dir": Path(self._tmp.name)})()
+        with patch.object(self.service, "resolve_game", return_value=fake_game), \
+             patch("core.lite_service.is_game_running", return_value=False), \
+             patch("core.lite_service.StudioWorkspace.deploy_assignments", side_effect=_fake_deploy):
+            self.service.deploy_enabled()
+
+        self.assertEqual(
+            set(captured["targets"]),
+            {
+                (p1.pack_id, "Vanessa", "Skin_VAN_01/A", "VAN_01a"),
+                (p2.pack_id, "Vanessa", "Skin_VAN_02/A", "VAN_02a"),
+                (p1.pack_id, "Mak", "Skin_MAK_01/A", "MAK_01a"),
+            },
+        )
+
+        # Unassigning a single slot leaves p1's other binding intact!
+        self.service.unassign_slot("mak-default")
+        packs_after = {p.pack_id: p for p in self.service.list_packs()}
+        self.assertEqual(packs_after[p1.pack_id].assigned_adapter_ids, ("vanessa-default",))
+
+        # Removing custom sub-slot unbinds and removes it from left hero slots
+        self.service.remove_custom_skin_slot("vanessa-skin_van_02a")
+        self.assertEqual([s.adapter_id for s in self.service.list_hero_skin_slots("vanessa-default")], ["vanessa-default"])
+
+        # 4. Verify deployed_adapter_ids accurately matches multi-hero install (no false "需重装"!)
+        import app as lite_app
+        self.service.assign_pack_to_slot(p1.pack_id, "vanessa-default")
+        self.service.assign_pack_to_slot(p1.pack_id, "mak-default")
+        self.service.assign_pack_to_slot(p1.pack_id, "dooley-default")
+        fake_record = {
+            "packs": [
+                {"id": f"{p1.pack_id}.for.vanessa", "source_pack": {"id": p1.pack_id, "name": p1.name}, "target": {"hero": "Vanessa", "skin": "Skin_VAN_01/A"}},
+                {"id": f"{p1.pack_id}.for.mak", "source_pack": {"id": p1.pack_id, "name": p1.name}, "target": {"hero": "Mak", "skin": "Skin_MAK_01/A"}},
+                {"id": f"{p1.pack_id}.for.dooley", "source_pack": {"id": p1.pack_id, "name": p1.name}, "target": {"hero": "Dooley", "skin": "Skin_DOO_01/A"}},
+            ]
+        }
+        with patch("core.lite_service.existing_install_record", return_value=fake_record):
+            p1_deployed = next(p for p in self.service.list_packs() if p.pack_id == p1.pack_id)
+        self.assertEqual(
+            set(p1_deployed.deployed_adapter_ids),
+            {"vanessa-default", "mak-default", "dooley-default"},
+        )
+        self.assertIsNone(lite_app._reinstall_badge_text(p1_deployed))
+        self.assertEqual(lite_app._slot_status_badge("vanessa-default", p1_deployed)[0], "已安装")
+        self.assertEqual(lite_app._slot_status_badge("mak-default", p1_deployed)[0], "已安装")
+        self.assertEqual(lite_app._slot_status_badge("dooley-default", p1_deployed)[0], "已安装")
+        self.assertEqual(lite_app._slot_status_badge("jules-default", p1_deployed)[0], "待安装")
+        self.assertEqual(lite_app._tile_status_badge(p1_deployed)[0], "已装·3槽")
+
+    def test_p0_non_default_and_karnok_validate_pack_and_slot_isolation(self) -> None:
+        """P0-1 & P0-2 regression: non-default synthesized adapters + karnok-default pass validate_pack,
+        non-default adapters omit hero-global hero_select/hero_icon_small, and native patch errors
+        are isolated per bundle."""
+        from PIL import Image
+        from core.adapter_registry import AdapterRegistry
+        from core.bazaar_skin_manager import GameInstall, prepare_native_patches_many
+        from core.mod_studio_core import StudioWorkspace
+        from core.paths import adapters_dir
+
+        reg = AdapterRegistry.load(adapters_dir())
+        van_02a = reg.find_by_id("vanessa-skin_van_02a")
+        self.assertIsNotNone(van_02a)
+        slot_names = {r["slot"] for r in van_02a.payload["visual_replacements"]}
+        self.assertNotIn("hero_select", slot_names)
+        self.assertNotIn("hero_icon_small", slot_names)
+        self.assertIn("store_image", slot_names)
+
+        # Build & validate real packs with store_image for vanessa-skin_van_02a and karnok-default
+        store_img = Path(self._tmp.name) / "store_2048.png"
+        Image.new("RGBA", (2048, 2048), (120, 40, 60, 255)).save(store_img, format="PNG")
+        hero_btn_img = Path(self._tmp.name) / "hero_512.png"
+        Image.new("RGBA", (512, 512), (40, 120, 60, 255)).save(hero_btn_img, format="PNG")
+
+        built_dirs: list[Path] = []
+        for adapter_id, pack_slug in (("vanessa-skin_van_02a", "p_van02a"), ("karnok-default", "p_kar01a")):
+            rec = reg.find_by_id(adapter_id)
+            self.assertIsNotNone(rec)
+            ws_dir = Path(self._tmp.name) / pack_slug
+            tgt = rec.payload["target"]
+            ws = StudioWorkspace.create(
+                pack_id=f"test.{pack_slug}",
+                root=ws_dir,
+                name=pack_slug,
+                version="1.0.0",
+                hero=tgt["hero"],
+                skin=tgt["skin"],
+                skin_name_contains=tgt["skin_name_contains"],
+            )
+            ws.import_visual("store_image", store_img)
+            if adapter_id == "karnok-default":
+                ws.import_visual("hero_select", hero_btn_img)
+            ws.build_pack()
+            errors = validate_pack(ws.directory)
+            self.assertEqual(errors, [], f"validate_pack failed for {adapter_id}: {errors}")
+            built_dirs.append(ws.directory)
+
+        # Verify per-bundle isolation in prepare_native_patches_many when warnings list is passed
+        fake_game = GameInstall(
+            game_dir=Path(self._tmp.name) / "missing_bundles_game",
+            manifest=None,
+            build_id="26592248",
+            complete=True,
+        )
+        fake_game.game_dir.mkdir(parents=True, exist_ok=True)
+        warnings: list[str] = []
+        prepared = prepare_native_patches_many(
+            built_dirs,
+            fake_game,
+            Path(self._tmp.name) / "staging_iso",
+            warnings=warnings,
+        )
+        self.assertEqual(prepared, [])
+        self.assertGreaterEqual(len(warnings), 2)
+
+        # Verify vanessa-skin_van_01a normalizes cleanly to vanessa-default without duplicate custom slot
+        slot = self.service.add_custom_skin_slot("vanessa-skin_van_01a")
+        self.assertEqual(slot.adapter_id, "vanessa-default")
+        self.assertEqual(self.service._settings.get("custom_skin_slots") or [], [])
+
+    def test_p0_shared_bundle_staging_isolation_and_rollback(self) -> None:
+        """P0-3 regression: two skins sharing skin_van_01_assets_all.bundle (01a + 01b) never
+        overwrite source == output, and failure on 01b leaves 01a's staged bundle intact."""
+        from unittest.mock import patch
+        from core import spine_manager_core as smc
+        from core.bazaar_skin_manager import GameInstall, sha256_file
+
+        fake_game_dir = Path(self._tmp.name) / "shared_bundle_game"
+        bundle_rel = "TheBazaar_Data/StreamingAssets/aa/StandaloneWindows64/skin_van_01_assets_all.bundle"
+        bundle_path = fake_game_dir / Path(bundle_rel)
+        bundle_path.parent.mkdir(parents=True, exist_ok=True)
+        bundle_path.write_bytes(b"ORIG_SHARED_BUNDLE_CONTENT")
+        fake_game = GameInstall(game_dir=fake_game_dir, manifest=None, build_id="26592248", complete=True)
+
+        from PIL import Image
+        pkg_root = Path(self._tmp.name) / "dummy_pkg"
+        pkg_root.mkdir(parents=True, exist_ok=True)
+        (pkg_root / "char.json").write_text('{"skeleton":{"height":1000},"bones":[{"name":"root"}],"animations":{"idle":{}}}', encoding="utf-8")
+        (pkg_root / "char.atlas").write_text("char.png\nsize: 64,64\n", encoding="utf-8")
+        Image.new("RGBA", (64, 64), (255, 0, 0, 255)).save(pkg_root / "char.png", format="PNG")
+        pkg_dict = {
+            "root": str(pkg_root),
+            "json_path": str(pkg_root / "char.json"),
+            "atlas_path": str(pkg_root / "char.atlas"),
+            "texture_path": str(pkg_root / "char.png"),
+            "spine_version": "4.2.43",
+            "animations": ["idle"],
+            "atlas_scale": 1.0,
+            "json_sha256": sha256_file(pkg_root / "char.json"),
+            "atlas_sha256": sha256_file(pkg_root / "char.atlas"),
+            "texture_sha256": sha256_file(pkg_root / "char.png"),
+        }
+
+        def _make_req(adapter_id: str, prefix: str, skin: str) -> dict:
+            return {
+                "schema_version": 1,
+                "adapter_id": adapter_id,
+                "package": dict(pkg_dict),
+                "target": {
+                    "adapter_id": adapter_id,
+                    "hero": "Vanessa",
+                    "skin": skin,
+                    "prefix": prefix,
+                    "bundle_relative": bundle_rel,
+                    "unity_version": "6000.3.11f1",
+                    "supported_original_sha256": [],
+                    "additional_bundles": [],
+                },
+                "placement": {"animation": "idle", "root_x_offset": 0.0, "root_y_offset": 0.0, "scale_multiplier": 1.0},
+            }
+
+        req_01a = _make_req("vanessa-default", "Skin_VAN_01a", "Skin_VAN_01/A")
+        req_01b = _make_req("vanessa-skin_van_01b", "Skin_VAN_01b", "Skin_VAN_01/B")
+        staging = Path(self._tmp.name) / "shared_staging"
+        staging.mkdir(parents=True, exist_ok=True)
+        calls: list[tuple[Path, Path]] = []
+
+        def _fake_patch_bundle(source, output, package, bundle_target, placement, orig_export_dir=None):
+            calls.append((Path(source), Path(output)))
+            self.assertNotEqual(Path(source).resolve(), Path(output).resolve())
+            if bundle_target.adapter_id == "vanessa-default":
+                data = b"PATCHED_01A_VALID_BYTES"
+                Path(output).write_bytes(data)
+                return {
+                    "source_crc32": 0x11111111,
+                    "output_crc32": 0x22222222,
+                    "output_sha256": sha256_file(Path(output)),
+                    "automatic_scale": 1.0,
+                    "final_scale": 1.0,
+                    "resolved_prefix": "Skin_VAN_01a",
+                }
+            # Simulate second skin failing after partially writing its own output
+            Path(output).write_bytes(b"CORRUPTED_01B")
+            raise RuntimeError("simulated 01b verification failure")
+
+        with patch.object(smc, "_resolve_contract_prefix", side_effect=lambda src, c: c.prefix), \
+             patch.object(smc, "patch_bundle", side_effect=_fake_patch_bundle):
+            prepared, _ = smc.prepare_spine_native_patches([req_01a], fake_game, staging, [])
+            staged_01a = Path(prepared[0]["staged"])
+            expected_sha_01a = prepared[0]["patched_sha256"]
+            self.assertEqual(sha256_file(staged_01a), expected_sha_01a)
+
+            with self.assertRaises(RuntimeError):
+                smc.prepare_spine_native_patches([req_01b], fake_game, staging, prepared)
+
+            # 01a's staged file MUST still be completely untouched on disk!
+            self.assertEqual(sha256_file(staged_01a), expected_sha_01a)
+            self.assertEqual(staged_01a.read_bytes(), b"PATCHED_01A_VALID_BYTES")
+
+    def test_p0_prefix_alias_trigger_cfg_and_live_hot_reload(self) -> None:
+        """P0-5 regression: resolved prefix alias (Skin_DOO_4a for dooley-skin_doo_04a) propagates to
+        normalized.target.prefix, sync_spine_trigger_plugin(), and sync_live_trigger_config()."""
+        from unittest.mock import patch
+        from core import spine_manager_core as smc
+        from core.bazaar_skin_manager import GameInstall, sha256_file, sync_spine_trigger_plugin
+
+        fake_game_dir = Path(self._tmp.name) / "alias_game"
+        bundle_rel = "TheBazaar_Data/StreamingAssets/aa/StandaloneWindows64/skin_doo_04_assets_all.bundle"
+        bundle_path = fake_game_dir / Path(bundle_rel)
+        bundle_path.parent.mkdir(parents=True, exist_ok=True)
+        bundle_path.write_bytes(b"ORIG_DOO_04")
+        fake_game = GameInstall(game_dir=fake_game_dir, manifest=None, build_id="26592248", complete=True)
+
+        from PIL import Image
+        pkg_root = Path(self._tmp.name) / "alias_pkg"
+        pkg_root.mkdir(parents=True, exist_ok=True)
+        (pkg_root / "c.json").write_text('{"skeleton":{"height":1000},"bones":[{"name":"root"}],"animations":{"idle":{}}}', encoding="utf-8")
+        (pkg_root / "c.atlas").write_text("c.png\nsize: 64,64\n", encoding="utf-8")
+        Image.new("RGBA", (64, 64), (0, 255, 0, 255)).save(pkg_root / "c.png", format="PNG")
+        req = {
+            "schema_version": 1,
+            "adapter_id": "dooley-skin_doo_04a",
+            "pvp_animation": "attack",
+            "scene_placements": {"PvpScreen": {"offset_x": 12.0, "offset_y": -5.0, "scale": 1.1}},
+            "package": {
+                "root": str(pkg_root),
+                "json_path": str(pkg_root / "c.json"),
+                "atlas_path": str(pkg_root / "c.atlas"),
+                "texture_path": str(pkg_root / "c.png"),
+                "spine_version": "4.2.43",
+                "animations": ["idle", "attack"],
+                "atlas_scale": 1.0,
+                "json_sha256": sha256_file(pkg_root / "c.json"),
+                "atlas_sha256": sha256_file(pkg_root / "c.atlas"),
+                "texture_sha256": sha256_file(pkg_root / "c.png"),
+            },
+            "target": {
+                "adapter_id": "dooley-skin_doo_04a",
+                "hero": "Dooley",
+                "skin": "Skin_DOO_04/A",
+                "prefix": "Skin_DOO_04a",
+                "bundle_relative": bundle_rel,
+                "unity_version": "6000.3.11f1",
+                "supported_original_sha256": [],
+                "additional_bundles": [],
+            },
+            "placement": {"animation": "idle", "root_x_offset": 0.0, "root_y_offset": 0.0, "scale_multiplier": 1.0},
+        }
+
+        def _fake_patch_alias(source, output, package, bundle_target, placement, orig_export_dir=None):
+            Path(output).parent.mkdir(parents=True, exist_ok=True)
+            Path(output).write_bytes(b"PATCHED_DOO_4A")
+            return {
+                "source_crc32": 0x10101010,
+                "output_crc32": 0x20202020,
+                "output_sha256": sha256_file(Path(output)),
+                "automatic_scale": 1.0,
+                "final_scale": 1.0,
+                "resolved_prefix": "Skin_DOO_4a",
+            }
+
+        with patch.object(smc, "_resolve_contract_prefix", return_value="Skin_DOO_04a"), \
+             patch.object(smc, "patch_bundle", side_effect=_fake_patch_alias):
+            _prep, norms = smc.prepare_spine_native_patches([req], fake_game, Path(self._tmp.name) / "alias_stg", [])
+
+        self.assertEqual(norms[0]["target"]["prefix"], "Skin_DOO_4a")
+        self.assertEqual(norms[0]["deployed_bundles"][0]["prefix"], "Skin_DOO_4a")
+
+        sync_spine_trigger_plugin(fake_game, norms, pvp_player_only=True, scene_auto_normalize=True)
+        cfg_path = fake_game_dir / "BepInEx" / "config" / "bazaar-spine-triggers.cfg"
+        cfg_text = cfg_path.read_text(encoding="utf-8")
+        self.assertIn("@active_prefixes=Skin_DOO_4a", cfg_text)
+        self.assertIn("Skin_DOO_4a=attack", cfg_text)
+        self.assertIn("@scene.Skin_DOO_4a.PvpScreen=", cfg_text)
+        self.assertNotIn("Skin_DOO_04a", cfg_text)
+
+        # Verify sync_live_trigger_config also resolves top-level adapter_id + deployed_bundles -> Skin_DOO_4a
+        fake_record = {
+            "game": {"game_dir": str(fake_game_dir)},
+            "packs": [],
+            "spine_replacements": norms,
+        }
+        with patch("core.lite_service.existing_install_record", return_value=fake_record):
+            self.assertTrue(self.service.sync_live_trigger_config())
+        cfg_live = cfg_path.read_text(encoding="utf-8")
+        self.assertIn("@active_prefixes=Skin_DOO_4a", cfg_live)
+        self.assertIn("Skin_DOO_4a=attack", cfg_live)
+        self.assertIn("@scene.Skin_DOO_4a.PvpScreen=", cfg_live)
+
+    def test_lightweight_diagnostics_and_get_game_status_avoids_deep_hashing(self) -> None:
+        """Startup/refresh get_game_status() must use deep_verify=False, skip validate_pack &
+        bundle/catalog SHA-256, avoid duplicate bepinex_status/detect_installs/fingerprint calls,
+        while still detecting game updates accurately."""
+        from unittest.mock import patch
+        import bazaar_skin_manager as bsm
+        from core import lite_service as ls_mod
+
+        fake_game_dir = Path(self._tmp.name) / "fast_status_game"
+        (fake_game_dir / "TheBazaar_Data" / "Managed").mkdir(parents=True, exist_ok=True)
+        (fake_game_dir / "TheBazaar_Data" / "StreamingAssets" / "aa").mkdir(parents=True, exist_ok=True)
+        (fake_game_dir / "BepInEx" / "core").mkdir(parents=True, exist_ok=True)
+        (fake_game_dir / "BepInEx" / "plugins" / "BazaarSkinManagerRuntime").mkdir(parents=True, exist_ok=True)
+
+        exe_file = fake_game_dir / "TheBazaar.exe"
+        exe_file.write_bytes(b"EXE_V1")
+        (fake_game_dir / "TheBazaar_Data" / "Managed" / "TheBazaarRuntime.dll").write_bytes(b"DLL_V1")
+        (fake_game_dir / "TheBazaar_Data" / "StreamingAssets" / "aa" / "catalog.hash").write_bytes(b"HASH_V1")
+        plugin_file = fake_game_dir / "BepInEx" / "plugins" / "BazaarSkinManagerRuntime" / "BazaarSkinManager.Runtime.dll"
+        plugin_file.write_bytes(b"RUNTIME_DLL")
+        bundle_file = fake_game_dir / "TheBazaar_Data" / "StreamingAssets" / "aa" / "skin_van_01_assets_all.bundle"
+        bundle_file.write_bytes(b"PATCHED_BUNDLE")
+        backup_bundle = bsm.manager_root() / "native-backups" / "orig_bundle.bundle"
+        backup_bundle.parent.mkdir(parents=True, exist_ok=True)
+        backup_bundle.write_bytes(b"ORIG_BUNDLE")
+        catalog_file = fake_game_dir / "TheBazaar_Data" / "StreamingAssets" / "aa" / "catalog.bin"
+        catalog_file.write_bytes(b"PATCHED_CATALOG")
+        backup_catalog = bsm.manager_root() / "native-backups" / "orig_catalog.bin"
+        backup_catalog.write_bytes(b"ORIG_CATALOG")
+
+        # Minimal BepInEx loader files so bepinex_status returns ready=True
+        for rel in bsm.BEPINEX_REQUIRED_PATHS:
+            p = fake_game_dir / Path(rel)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if p.name == "doorstop_config.ini":
+                p.write_text("enabled=true\ntarget_assembly=BepInEx\\core\\BepInEx.Preloader.dll\n", encoding="utf-8")
+            else:
+                p.write_bytes(b"BEP")
+
+        pack_dir = bsm.mods_root() / "test.fast.pack"
+        pack_dir.mkdir(parents=True, exist_ok=True)
+        (pack_dir / "mod.json").write_text('{"id":"test.fast.pack"}\n', encoding="utf-8")
+
+        fake_game = bsm.GameInstall(
+            game_dir=fake_game_dir,
+            manifest=None,
+            build_id="26592248",
+            complete=True,
+        )
+        fp = bsm.fingerprint(fake_game)
+        compat_payload = bsm.runtime_compatibility_payload(fake_game)
+        compat_path = bsm.runtime_compatibility_path()
+        compat_path.parent.mkdir(parents=True, exist_ok=True)
+        compat_path.write_text(bsm.serialized_json(compat_payload), encoding="utf-8")
+
+        record = {
+            "schema_version": 4,
+            "game": {"game_dir": str(fake_game_dir), "manifest": None, "build_id": "26592248", "complete": True},
+            "game_fingerprint": fp,
+            "plugin": {"path": str(plugin_file), "sha256": bsm.sha256_file(plugin_file)},
+            "packs": [{"path": str(pack_dir), "id": "test.fast.pack", "version": "1.0.0"}],
+            "runtime_compatibility": {"path": str(compat_path), "sha256": bsm.sha256_file(compat_path)},
+            "native_patches": [
+                {
+                    "target": str(bundle_file),
+                    "backup": str(backup_bundle),
+                    "original_sha256": "0" * 64,  # intentionally mismatched to prove deep_verify=False skips hashing
+                    "patched_sha256": "f" * 64,
+                }
+            ],
+            "native_catalog_patch": {
+                "target": str(catalog_file),
+                "backup": str(backup_catalog),
+                "original_sha256": "1" * 64,
+                "patched_sha256": "e" * 64,
+            },
+        }
+        (bsm.manager_root() / "install-manifest.json").write_text(
+            bsm.serialized_json(record), encoding="utf-8"
+        )
+
+        hashed_paths: list[str] = []
+        orig_sha256 = bsm.sha256_file
+
+        def _track_sha(p: Path) -> str:
+            hashed_paths.append(str(Path(p).name))
+            return orig_sha256(p)
+
+        with (
+            patch.object(self.service, "resolve_game", return_value=fake_game),
+            patch.object(bsm, "recorded_install", side_effect=AssertionError("should reuse passed game")),
+            patch.object(bsm, "validate_pack", side_effect=AssertionError("should not validate_pack in lightweight mode")),
+            patch.object(bsm, "sha256_file", side_effect=_track_sha),
+            patch.object(bsm, "bepinex_status", wraps=bsm.bepinex_status) as mock_bep,
+            patch.object(ls_mod, "bepinex_status", wraps=ls_mod.bepinex_status) as mock_ls_bep,
+            patch.object(bsm, "fingerprint", wraps=bsm.fingerprint) as mock_fp,
+        ):
+            status = self.service.get_game_status()
+
+        self.assertTrue(status.found)
+        self.assertTrue(status.deployed)
+        self.assertTrue(status.bepinex_ready)
+        self.assertFalse(status.game_update_detected)
+        self.assertEqual(mock_bep.call_count, 1)
+        self.assertEqual(mock_ls_bep.call_count, 0)
+        self.assertEqual(mock_fp.call_count, 1)
+        self.assertNotIn(bundle_file.name, hashed_paths)
+        self.assertNotIn(backup_bundle.name, hashed_paths)
+        self.assertNotIn(catalog_file.name, hashed_paths)
+        self.assertNotIn(backup_catalog.name, hashed_paths)
+
+        # Updating TheBazaar.exe must still trigger game_update_detected in lightweight mode!
+        exe_file.write_bytes(b"EXE_V2_UPDATED")
+        with patch.object(self.service, "resolve_game", return_value=fake_game):
+            status_updated = self.service.get_game_status()
+        self.assertTrue(status_updated.game_update_detected)
+
+        # deep_verify=True still catches the intentionally mismatched bundle/catalog hashes!
+        deep = bsm.installation_diagnostics(deep_verify=True, game=fake_game)
+        self.assertTrue(deep["deep_verified"])
+        self.assertFalse(deep["checks"]["native_patch_targets_patched"])
+        self.assertFalse(deep["checks"]["addressables_catalog_patched"])
+
+    def test_skin_store_thumb_sha256_cache_busting(self) -> None:
+        """download_thumbnail must invalidate stale local thumbs and bypass stale CDN bytes
+        when thumb_sha256 is supplied in catalog.json."""
+        import hashlib
+        from unittest.mock import patch
+        from core import skin_store as ss
+
+        stale_bytes = b"STALE_JPEG_DATA" * 120
+        fresh_bytes = b"FRESH_ARCHED_3D_JPEG" * 120
+        fresh_sha = hashlib.sha256(fresh_bytes).hexdigest().lower()
+
+        payload = {
+            "catalog_name": "测试皮肤库",
+            "repo": "Kienan-Mengxi/bazaar-skin-packs",
+            "release_tag": "skins-v2",
+            "updated_at_utc": "2026-12-16T08:00:00Z",
+            "packs": [
+                {
+                    "pack_id": "test.vvana",
+                    "slug": "vvana_epoque59",
+                    "name": "薇薇安娜",
+                    "download_url": "https://example.com/vvana.zip",
+                    "sha256": "a" * 64,
+                    "size": 1024,
+                    "thumb_url": "https://cdn.example.com/thumbs/vvana_epoque59.jpg",
+                    "thumb_fallback_url": "https://raw.example.com/thumbs/vvana_epoque59.jpg",
+                    "thumb_sha256": fresh_sha,
+                }
+            ],
+        }
+        cat = ss.parse_catalog_payload(payload)
+        item = cat.items[0]
+        self.assertEqual(item.thumb_sha256, fresh_sha)
+
+        # Pre-seed stale cached thumbnail on disk
+        cached_path = ss.store_thumbs_dir() / "vvana_epoque59.jpg"
+        cached_path.write_bytes(stale_bytes)
+
+        requested_urls: list[str] = []
+
+        class _FakeResp:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def _fake_urlopen(req, timeout=8.0):
+            url = req.full_url
+            requested_urls.append(url)
+            if "cdn.example.com" in url:
+                return _FakeResp(stale_bytes)
+            return _FakeResp(fresh_bytes)
+
+        with patch("core.skin_store.urllib.request.urlopen", side_effect=_fake_urlopen):
+            out = ss.download_thumbnail(item, use_mirror=False)
+
+        self.assertEqual(out, cached_path)
+        self.assertEqual(cached_path.read_bytes(), fresh_bytes)
+        self.assertEqual(len(requested_urls), 2)
+
+        # Subsequent call with matching hash must hit disk cache with zero network requests!
+        with patch("core.skin_store.urllib.request.urlopen", side_effect=AssertionError("should use cache")):
+            out2 = ss.download_thumbnail(item, use_mirror=False)
+        self.assertEqual(out2, cached_path)
+
+    def test_skin_store_dialog_multi_select_and_cancel(self) -> None:
+        """SkinStoreDialog supports entering multi-select, selecting/deselecting downloadable cards,
+        canceling multi-select, and batch-enqueuing selected packs."""
+        from unittest.mock import patch
+        import customtkinter as ctk
+        from core.skin_store import StoreCatalog, StoreSkinItem
+        from ui.skin_store_dialog import SkinStoreDialog
+
+        item_installed = StoreSkinItem(
+            pack_id="pack.installed",
+            slug="vanessa_ines",
+            name="伊内丝",
+            operator="伊内丝",
+            skin_subtitle="燃烧天穹下",
+            display_name="伊内丝 · 燃烧天穹下",
+            series="测试",
+            version="1.0.0",
+            asset_name="ines.zip",
+            download_url="https://example.com/ines.zip",
+            sha256="1" * 64,
+            size=10 * 1024 * 1024,
+            thumb_url="",
+            thumb_fallback_url="",
+        )
+        item_avail = StoreSkinItem(
+            pack_id="pack.avail",
+            slug="vvana_epoque59",
+            name="薇薇安娜",
+            operator="薇薇安娜",
+            skin_subtitle="还愿礼",
+            display_name="薇薇安娜 · 还愿礼",
+            series="测试",
+            version="1.0.0",
+            asset_name="vvana.zip",
+            download_url="https://example.com/vvana.zip",
+            sha256="2" * 64,
+            size=20 * 1024 * 1024,
+            thumb_url="",
+            thumb_fallback_url="",
+        )
+        item_update = StoreSkinItem(
+            pack_id="pack.update",
+            slug="talulah_e2",
+            name="塔露拉",
+            operator="塔露拉",
+            skin_subtitle="精二动态",
+            display_name="塔露拉 · 精二动态",
+            series="测试",
+            version="1.0.0",
+            asset_name="talulah.zip",
+            download_url="https://example.com/talulah.zip",
+            sha256="3" * 64,
+            size=30 * 1024 * 1024,
+            thumb_url="",
+            thumb_fallback_url="",
+        )
+        catalog = StoreCatalog(
+            catalog_name="测试库",
+            repo="Kienan-Mengxi/bazaar-skin-packs",
+            release_tag="skins-v2",
+            updated_at_utc="2026-12-16T08:00:00Z",
+            items=(item_installed, item_avail, item_update),
+        )
+
+        root = ctk.CTk()
+        root.withdraw()
+        enqueued: list[str] = []
+        try:
+            with (
+                patch.object(SkinStoreDialog, "_refresh_catalog_async", lambda self: None),
+                patch.object(SkinStoreDialog, "_start_thumb_loader", lambda self, _items: None),
+                patch.object(
+                    self.service,
+                    "get_local_pack_hashes",
+                    return_value={"pack.installed": "1" * 64, "pack.update": "9" * 64},
+                ),
+            ):
+                dlg = SkinStoreDialog(root, self.service)
+                dlg.withdraw()
+                dlg._on_catalog_loaded(catalog)
+
+                # 1. Enter multi-select mode
+                self.assertFalse(dlg._multi_select_mode)
+                dlg._toggle_multi_select_mode()
+                self.assertTrue(dlg._multi_select_mode)
+                self.assertEqual(dlg.btn_multi_select.cget("text"), "取消多选")
+                self.assertEqual(dlg.btn_download_selected.cget("state"), "disabled")
+
+                # 2. Clicking installed card does not select it; clicking available & update toggles selection
+                dlg._on_card_action(item_installed)
+                self.assertNotIn("pack.installed", dlg._selected_ids)
+                dlg._on_card_action(item_avail)
+                self.assertIn("pack.avail", dlg._selected_ids)
+                self.assertEqual(dlg.btn_download_selected.cget("text"), "↓ 下载所选（1）")
+                self.assertEqual(dlg.btn_download_selected.cget("state"), "normal")
+
+                # 3. Select all downloadable picks both available + update, never installed
+                dlg._select_all_downloadable()
+                self.assertEqual(dlg._selected_ids, {"pack.avail", "pack.update"})
+                self.assertEqual(dlg.btn_download_selected.cget("text"), "↓ 下载所选（2）")
+
+                # 4. Cancel multi-select clears selection and exits cleanly
+                dlg._exit_multi_select()
+                self.assertFalse(dlg._multi_select_mode)
+                self.assertEqual(dlg._selected_ids, set())
+                self.assertEqual(dlg.btn_multi_select.cget("text"), "多选下载")
+                self.assertEqual(dlg._cards_by_id["pack.avail"]["btn"].cget("text"), "↓ 下载并导入")
+
+                # 5. Re-enter, select both, and trigger batch download
+                dlg._enter_multi_select()
+                dlg._on_card_surface_click(item_update)
+                dlg._on_card_surface_click(item_avail)
+                with patch.object(dlg, "_enqueue_download", side_effect=lambda it: enqueued.append(it.pack_id)):
+                    dlg._download_selected()
+
+                self.assertFalse(dlg._multi_select_mode)
+                self.assertEqual(dlg._selected_ids, set())
+                self.assertEqual(enqueued, ["pack.avail", "pack.update"])
+                dlg.destroy()
+        finally:
+            root.destroy()
+
+    def test_skin_store_background_download_close_prompt_and_reopen(self) -> None:
+        """Closing SkinStoreDialog mid-download prompts stay/background/cancel; choosing
+        background closes the dialog while downloads continue and can be reattached on reopen."""
+        import threading
+        import time
+        from unittest.mock import patch
+        import customtkinter as ctk
+        from core.skin_store import (
+            DownloadCancelledError,
+            StoreCatalog,
+            StoreDownloadManager,
+            StoreSkinItem,
+        )
+        from ui.skin_store_dialog import SkinStoreDialog
+
+        item1 = StoreSkinItem(
+            pack_id="pack.bg.1",
+            slug="vvana_epoque59",
+            name="薇薇安娜 · 还愿礼",
+            operator="薇薇安娜",
+            skin_subtitle="还愿礼",
+            display_name="薇薇安娜 · 还愿礼",
+            series="测试",
+            version="1.0.0",
+            asset_name="vvana.zip",
+            download_url="https://example.com/vvana.zip",
+            sha256="a" * 64,
+            size=20 * 1024 * 1024,
+            thumb_url="",
+            thumb_fallback_url="",
+        )
+        item2 = StoreSkinItem(
+            pack_id="pack.bg.2",
+            slug="talulah_e2",
+            name="塔露拉 · 精二动态",
+            operator="塔露拉",
+            skin_subtitle="精二动态",
+            display_name="塔露拉 · 精二动态",
+            series="测试",
+            version="1.0.0",
+            asset_name="talulah.zip",
+            download_url="https://example.com/talulah.zip",
+            sha256="b" * 64,
+            size=30 * 1024 * 1024,
+            thumb_url="",
+            thumb_fallback_url="",
+        )
+        catalog = StoreCatalog(
+            catalog_name="测试库",
+            repo="Kienan-Mengxi/bazaar-skin-packs",
+            release_tag="skins-v2",
+            updated_at_utc="2026-12-16T08:00:00Z",
+            items=(item1, item2),
+        )
+
+        started_ev = threading.Event()
+        release_ev = threading.Event()
+        finished_statuses: list[tuple[str, str]] = []
+
+        def _fake_download(item, *, use_mirror=True, progress_cb=None, cancel_event=None):
+            if progress_cb is not None:
+                progress_cb(10 * 1024 * 1024, item.size, 5 * 1024 * 1024.0, "测试节点")
+            started_ev.set()
+            while not release_ev.is_set():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCancelledError("cancelled")
+                release_ev.wait(0.02)
+
+        dm = StoreDownloadManager(_fake_download, use_mirror_fn=lambda: True)
+        dm.subscribe(
+            lambda ev: finished_statuses.append((ev[1].pack_id, ev[2]))
+            if ev[0] == "dl_done"
+            else None
+        )
+
+        root = ctk.CTk()
+        root.withdraw()
+        bg_called = []
+        try:
+            with (
+                patch.object(SkinStoreDialog, "_refresh_catalog_async", lambda self: None),
+                patch.object(SkinStoreDialog, "_start_thumb_loader", lambda self, _items: None),
+                patch.object(self.service, "get_local_pack_hashes", return_value={}),
+            ):
+                dlg = SkinStoreDialog(
+                    root,
+                    self.service,
+                    download_manager=dm,
+                    on_background_download=lambda: bg_called.append(True),
+                )
+                dlg.withdraw()
+                dlg._on_catalog_loaded(catalog)
+
+                dlg._enqueue_download(item1)
+                dlg._enqueue_download(item2)
+                self.assertTrue(started_ev.wait(timeout=3.0))
+
+                # 1. Choosing "stay" keeps dialog open and download running
+                with patch.object(dlg, "_ask_close_while_downloading", return_value="stay"):
+                    dlg._on_close_requested()
+                self.assertTrue(dlg.winfo_exists())
+                self.assertTrue(dm.is_running)
+
+                # 2. Choosing "background" closes dialog while keeping download alive!
+                with patch.object(dlg, "_ask_close_while_downloading", return_value="background"):
+                    dlg._on_close_requested()
+                self.assertFalse(dlg.winfo_exists())
+                self.assertEqual(len(bg_called), 1)
+                self.assertTrue(dm.is_running)
+                self.assertEqual(dm.pending_count, 2)
+
+                # 3. Reopening a fresh dialog immediately restores live downloading + queued state!
+                dlg2 = SkinStoreDialog(root, self.service, download_manager=dm)
+                dlg2.withdraw()
+                dlg2._on_catalog_loaded(catalog)
+                self.assertEqual(dlg2._item_status(item1), "downloading")
+                self.assertEqual(dlg2._item_status(item2), "queued")
+                self.assertEqual(dlg2._cards_by_id[item1.pack_id]["btn"].cget("text"), "✕ 取消下载")
+                self.assertIn("50%", dlg2._cards_by_id[item1.pack_id]["plbl"].cget("text"))
+
+                # 4. Choosing "cancel" cancels active + queued downloads and closes dialog
+                with patch.object(dlg2, "_ask_close_while_downloading", return_value="cancel"):
+                    dlg2._on_close_requested()
+                self.assertFalse(dlg2.winfo_exists())
+
+                deadline = time.time() + 3.0
+                while dm.is_running and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertFalse(dm.is_running)
+                self.assertEqual(finished_statuses, [("pack.bg.1", "cancelled")])
+        finally:
+            release_ev.set()
+            dm.cancel_all()
+            root.destroy()
+
+    def test_owned_skin_sync_bootstrap_without_installing_skin(self) -> None:
+        """Users can enable owned-skin reading with zero custom skins installed and zero
+        game bundle/catalog modifications, and NativeSkinPickerDialog transitions cleanly."""
+        from unittest.mock import patch
+        import customtkinter as ctk
+        import bazaar_skin_manager as bsm
+        from core.native_skins import NativeSkinEntry, owned_skins_snapshot_path
+        from ui.native_skin_picker import NativeSkinPickerDialog
+
+        fake_game_dir = Path(self._tmp.name) / "zero_skin_sync_game"
+        (fake_game_dir / "TheBazaar_Data" / "Managed").mkdir(parents=True, exist_ok=True)
+        (fake_game_dir / "TheBazaar_Data" / "StreamingAssets" / "aa").mkdir(parents=True, exist_ok=True)
+        (fake_game_dir / "TheBazaar.exe").write_bytes(b"EXE")
+        (fake_game_dir / "TheBazaar_Data" / "Managed" / "TheBazaarRuntime.dll").write_bytes(b"DLL")
+        (fake_game_dir / "TheBazaar_Data" / "StreamingAssets" / "aa" / "catalog.hash").write_bytes(b"HASH")
+        for rel in bsm.BEPINEX_REQUIRED_PATHS:
+            p = fake_game_dir / Path(rel)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if p.name == "doorstop_config.ini":
+                p.write_text("enabled=true\ntarget_assembly=BepInEx\\core\\BepInEx.Preloader.dll\n", encoding="utf-8")
+            else:
+                p.write_bytes(b"BEP")
+
+        fake_game = bsm.GameInstall(
+            game_dir=fake_game_dir,
+            manifest=None,
+            build_id="26592248",
+            complete=True,
+        )
+
+        # 1. Initially runtime_ready=False, snapshot_synced=False
+        with patch.object(self.service, "resolve_game", return_value=fake_game), \
+             patch("core.lite_service.is_game_running", return_value=False):
+            st0 = self.service.owned_skin_sync_status()
+            self.assertTrue(st0["game_found"])
+            self.assertFalse(st0["runtime_ready"])
+            self.assertFalse(st0["snapshot_synced"])
+
+        # 2. If game is running before bootstrap, raise friendly guidance
+        with patch.object(self.service, "resolve_game", return_value=fake_game), \
+             patch("core.lite_service.is_game_running", return_value=True):
+            with self.assertRaises(RuntimeError) as ctx:
+                self.service.enable_owned_skin_sync()
+            self.assertIn("请先关闭游戏", str(ctx.exception))
+
+        # 3. Bootstrap with zero skins installed deploys ONLY runtime DLL + config + compat (no install-manifest!)
+        with patch.object(self.service, "resolve_game", return_value=fake_game), \
+             patch("core.lite_service.is_game_running", return_value=False), \
+             patch.object(bsm, "ensure_bepinex", return_value={"version": "5.4.23.5", "source": "existing", "installed_by_manager": False}):
+            res = self.service.enable_owned_skin_sync()
+            self.assertFalse(res["already_ready"])
+            self.assertTrue(Path(res["plugin"]).is_file())
+            self.assertTrue(Path(res["runtime_config"]).is_file())
+            self.assertFalse((bsm.manager_root() / "install-manifest.json").exists())
+
+            st1 = self.service.owned_skin_sync_status()
+            self.assertTrue(st1["runtime_ready"])
+            self.assertFalse(st1["snapshot_synced"])
+            # Game status must still show deployed=False (no custom skin installed)
+            gs = self.service.get_game_status()
+            self.assertFalse(gs.deployed)
+
+            # Second call is idempotent even if game is now running!
+            with patch("core.lite_service.is_game_running", return_value=True):
+                res2 = self.service.enable_owned_skin_sync()
+                self.assertTrue(res2["already_ready"])
+                self.assertTrue(res2["game_running"])
+
+        # 4. NativeSkinPickerDialog UI state transitions: not-ready -> ready -> synced via snapshot watcher
+        sample_entry = NativeSkinEntry(
+            adapter_id="vanessa-skin_van_02a",
+            base_adapter_id="vanessa-default",
+            hero="Vanessa",
+            hero_code="VAN",
+            internal_name="Skin_VAN_02a",
+            skin_key="Skin_VAN_02/A",
+            skin_name_contains="VAN_02a",
+            bundle_name="skin_van_02_assets_all.bundle",
+            display_name_zh="劫掠者瓦内莎",
+            display_name_en="Pillager Vanessa",
+            owned=None,
+        )
+        root = ctk.CTk()
+        root.withdraw()
+        try:
+            with patch.object(NativeSkinPickerDialog, "_start_thumb_worker", lambda self, extract_thumbs=True: None):
+                dlg = NativeSkinPickerDialog(
+                    root,
+                    self.service,
+                    hero="Vanessa",
+                    hero_display="Vanessa",
+                    multi_add=True,
+                )
+                dlg.withdraw()
+                dlg._apply_loaded_entries(
+                    [sample_entry],
+                    False,
+                    {"runtime_ready": False, "snapshot_mtime_ns": 0},
+                )
+                self.assertEqual(dlg.btn_sync_primary.cget("text"), "一键启用读取")
+
+                dlg._apply_loaded_entries(
+                    [sample_entry],
+                    False,
+                    {"runtime_ready": True, "snapshot_mtime_ns": 0},
+                )
+                self.assertEqual(dlg.btn_sync_primary.winfo_manager(), "")
+                self.assertEqual(dlg.btn_sync_refresh.cget("text"), "刷新")
+                self.assertIn("保持本软件运行时启动游戏本体", dlg.sync_status_lbl.cget("text"))
+
+                # Simulate game writing owned-hero-skins.json -> watcher triggers reload!
+                snap_path = owned_skins_snapshot_path()
+                snap_path.parent.mkdir(parents=True, exist_ok=True)
+                snap_path.write_text('{"schema_version":1,"owned_item_ids":[],"hero_skins":[]}\n', encoding="utf-8")
+                reloaded: list[bool] = []
+                with patch.object(dlg, "_reload_owned_snapshot_async", side_effect=lambda: reloaded.append(True)):
+                    dlg._poll_snapshot_watch()
+                self.assertEqual(reloaded, [True])
+                dlg._on_close()
+        finally:
+            root.destroy()
+
+    def test_external_manager_restore_and_own_sync_no_false_conflict(self) -> None:
+        """1) Own read-only owned-skin sync runtime must NOT trigger external_manager_conflict.
+        2) External manager conflict restores verified native bundle + catalog backups, removes
+           external skin plugins/configs while preserving BepInEx core & unrelated plugins."""
+        from unittest.mock import patch
+        import bazaar_skin_manager as bsm
+
+        fake_game_dir = Path(self._tmp.name) / "ext_restore_game"
+        aa_dir = fake_game_dir / "TheBazaar_Data" / "StreamingAssets" / "aa"
+        bundles_dir = aa_dir / "StandaloneWindows64"
+        (fake_game_dir / "TheBazaar_Data" / "Managed").mkdir(parents=True, exist_ok=True)
+        bundles_dir.mkdir(parents=True, exist_ok=True)
+        (fake_game_dir / "TheBazaar.exe").write_bytes(b"EXE")
+        (fake_game_dir / "TheBazaar_Data" / "Managed" / "TheBazaarRuntime.dll").write_bytes(b"DLL")
+        (aa_dir / "catalog.hash").write_bytes(b"HASH")
+        for rel in bsm.BEPINEX_REQUIRED_PATHS:
+            p = fake_game_dir / Path(rel)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if p.name == "doorstop_config.ini":
+                p.write_text("enabled=true\ntarget_assembly=BepInEx\\core\\BepInEx.Preloader.dll\n", encoding="utf-8")
+            else:
+                p.write_bytes(b"BEP")
+
+        # Unrelated user mod (e.g. BazaarPlusPlus) must NEVER be touched!
+        other_mod = fake_game_dir / "BepInEx" / "plugins" / "BazaarPlusPlus" / "BazaarPlusPlus.dll"
+        other_mod.parent.mkdir(parents=True, exist_ok=True)
+        other_mod.write_bytes(b"OTHER_MOD")
+
+        fake_game = bsm.GameInstall(
+            game_dir=fake_game_dir,
+            manifest=None,
+            build_id="26592248",
+            complete=True,
+        )
+
+        # Part A: Our own zero-skin owned-skin sync must NOT raise external_manager_conflict!
+        with patch.object(self.service, "resolve_game", return_value=fake_game), \
+             patch("core.lite_service.is_game_running", return_value=False), \
+             patch.object(bsm, "ensure_bepinex", return_value={"version": "5.4.23.5", "source": "existing", "installed_by_manager": False}):
+            self.service.enable_owned_skin_sync()
+            gs_own = self.service.get_game_status()
+            self.assertFalse(gs_own.deployed)
+            self.assertFalse(gs_own.external_manager_conflict)
+
+        # Part B: Simulate an external manager installed in another directory with backups!
+        ext_root = Path(self._tmp.name) / "other_skin_manager_data"
+        ext_mods = ext_root / "mods"
+        ext_mgr = ext_root / "manager"
+        ext_backups = ext_mgr / "native-backups"
+        ext_pack = ext_mods / "ext.pack.1"
+        ext_pack.mkdir(parents=True, exist_ok=True)
+        ext_backups.mkdir(parents=True, exist_ok=True)
+        (ext_pack / "mod.json").write_text('{"id":"ext.pack.1"}\n', encoding="utf-8")
+
+        bundle_target = bundles_dir / "skin_van_01_assets_all.bundle"
+        catalog_target = aa_dir / "catalog.bin"
+        bundle_backup = ext_backups / "skin_van_01_orig.bundle"
+        catalog_backup = ext_backups / "catalog_orig.bin"
+        orig_bundle_bytes = b"ORIGINAL_VAN_BUNDLE_BYTES"
+        patched_bundle_bytes = b"MODDED_BY_EXTERNAL_MANAGER"
+        orig_cat_bytes = b"ORIGINAL_CATALOG_BYTES"
+        patched_cat_bytes = b"PATCHED_CATALOG_BYTES"
+        bundle_backup.write_bytes(orig_bundle_bytes)
+        bundle_target.write_bytes(patched_bundle_bytes)
+        catalog_backup.write_bytes(orig_cat_bytes)
+        catalog_target.write_bytes(patched_cat_bytes)
+
+        # External manager plugins & config pointing ModsRoot to ext_mods
+        rt_plugin = fake_game_dir / "BepInEx" / "plugins" / "BazaarSkinManagerRuntime" / "BazaarSkinManager.Runtime.dll"
+        rt_plugin.parent.mkdir(parents=True, exist_ok=True)
+        rt_plugin.write_bytes(b"EXT_RUNTIME_DLL")
+        trig_plugin = fake_game_dir / "BepInEx" / "plugins" / "BazaarSpineTrigger" / "BazaarSpineTrigger.dll"
+        trig_plugin.parent.mkdir(parents=True, exist_ok=True)
+        trig_plugin.write_bytes(b"EXT_TRIGGER_DLL")
+        cfg_dir = fake_game_dir / "BepInEx" / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / bsm.RUNTIME_CONFIG_FILENAME).write_text(
+            f"[General]\nEnabled = true\nModsRoot = {ext_mods}\n",
+            encoding="utf-8",
+        )
+        (cfg_dir / bsm.SPINE_TRIGGER_CONFIG_FILENAME).write_text("@active_prefixes=Skin_VAN_01a\n", encoding="utf-8")
+
+        ext_manifest = {
+            "schema_version": 4,
+            "game": {"game_dir": str(fake_game_dir)},
+            "plugin": {"path": str(rt_plugin)},
+            "packs": [{"id": "ext.pack.1", "path": str(ext_pack)}],
+            "native_patches": [
+                {
+                    "target": str(bundle_target),
+                    "backup": str(bundle_backup),
+                    "original_sha256": bsm.sha256_file(bundle_backup),
+                    "patched_sha256": bsm.sha256_file(bundle_target),
+                }
+            ],
+            "native_catalog_patch": {
+                "target": str(catalog_target),
+                "backup": str(catalog_backup),
+                "original_sha256": bsm.sha256_file(catalog_backup),
+                "patched_sha256": bsm.sha256_file(catalog_target),
+            },
+        }
+        (ext_mgr / "install-manifest.json").write_text(json.dumps(ext_manifest), encoding="utf-8")
+
+        with patch.object(self.service, "resolve_game", return_value=fake_game), \
+             patch("core.lite_service.is_game_running", return_value=False):
+            gs_ext = self.service.get_game_status()
+            self.assertTrue(gs_ext.external_manager_conflict)
+
+            info = self.service.inspect_external_manager_conflict()
+            self.assertTrue(info["has_manifest"])
+            self.assertEqual(info["restorable_bundles"], 1)
+            self.assertTrue(info["has_catalog_backup"])
+
+            report = self.service.restore_external_manager_skins()
+            self.assertFalse(report["needs_steam_verify"])
+            self.assertEqual(report["restored_bundles"], ["skin_van_01_assets_all.bundle"])
+            self.assertTrue(report["restored_catalog"])
+            self.assertEqual(bundle_target.read_bytes(), orig_bundle_bytes)
+            self.assertEqual(catalog_target.read_bytes(), orig_cat_bytes)
+            self.assertFalse(rt_plugin.exists())
+            self.assertFalse(trig_plugin.exists())
+            self.assertFalse(ext_pack.exists())
+            self.assertFalse((ext_mgr / "install-manifest.json").exists())
+            # Unrelated mod & BepInEx core MUST remain completely untouched!
+            self.assertTrue(other_mod.is_file())
+            self.assertTrue(bsm.bepinex_status(fake_game_dir)["ready"])
+
+            gs_clean = self.service.get_game_status()
+            self.assertFalse(gs_clean.external_manager_conflict)
 
 
 if __name__ == "__main__":

@@ -11,9 +11,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from app_logging import get_logger
 from paths import data_root
@@ -30,7 +31,7 @@ CHINA_MIRROR_PREFIXES: tuple[str, ...] = (
     "https://hk.gh-proxy.com/",
 )
 
-_USER_AGENT = "BazaarSkinManagerLite-Store/2.6.0"
+_USER_AGENT = "BazaarSkinManagerLite-Store/3.0.0"
 _PREFERRED_MIRROR_LOCK = threading.Lock()
 _PREFERRED_MIRROR: str | None = None
 
@@ -53,6 +54,7 @@ class StoreSkinItem:
     size: int
     thumb_url: str
     thumb_fallback_url: str
+    thumb_sha256: str = ""
     tags: tuple[str, ...] = ()
     voice_count: int = 0
     has_pvp_anim: bool = False
@@ -175,6 +177,7 @@ def parse_catalog_payload(payload: dict) -> StoreCatalog:
                 size=max(0, int(rec.get("size") or 0)),
                 thumb_url=str(rec.get("thumb_url") or "").strip(),
                 thumb_fallback_url=str(rec.get("thumb_fallback_url") or "").strip(),
+                thumb_sha256=str(rec.get("thumb_sha256") or "").strip().lower(),
                 tags=tuple(str(t).strip() for t in (rec.get("tags") or []) if str(t).strip()),
                 voice_count=max(0, int(rec.get("voice_count") or 0)),
                 has_pvp_anim=bool(rec.get("has_pvp_anim", False)),
@@ -249,32 +252,75 @@ def download_thumbnail(
     *,
     use_mirror: bool = True,
     timeout: float = 8.0,
+    force_refresh: bool = False,
 ) -> Path | None:
-    """Fetch and disk-cache a skin thumbnail JPEG, returning cached Path or None on failure."""
+    """Fetch and disk-cache a skin thumbnail JPEG, returning cached Path or None on failure.
+
+    When ``item.thumb_sha256`` is provided, stale local cache files and stale CDN edge nodes
+    (e.g. unpurged jsDelivr ``@main`` responses) are automatically bypassed until a matching
+    thumbnail is fetched.
+    """
     safe_slug = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in item.slug)
     dest = store_thumbs_dir() / f"{safe_slug}.jpg"
-    if dest.is_file() and dest.stat().st_size > 1024:
-        return dest
+    expected_sha = item.thumb_sha256.strip().lower()
 
-    candidates: list[str] = []
+    if not force_refresh and dest.is_file() and dest.stat().st_size > 1024:
+        if not expected_sha:
+            return dest
+        try:
+            cached_sha = hashlib.sha256(dest.read_bytes()).hexdigest().lower()
+            if cached_sha == expected_sha:
+                return dest
+        except OSError:
+            pass
+
+    raw_candidates: list[str] = []
     if item.thumb_url:
-        candidates.extend(build_candidate_download_urls(item.thumb_url, use_mirror=use_mirror))
+        raw_candidates.extend(build_candidate_download_urls(item.thumb_url, use_mirror=use_mirror))
     if item.thumb_fallback_url:
-        candidates.extend(build_candidate_download_urls(item.thumb_fallback_url, use_mirror=use_mirror))
+        raw_candidates.extend(build_candidate_download_urls(item.thumb_fallback_url, use_mirror=use_mirror))
+    seen_urls: set[str] = set()
+    candidates: list[str] = []
+    for u in raw_candidates:
+        if u not in seen_urls:
+            seen_urls.add(u)
+            candidates.append(u)
 
+    fallback_data: bytes | None = None
     for url in candidates:
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+            headers = {"User-Agent": _USER_AGENT}
+            if force_refresh or expected_sha:
+                headers["Cache-Control"] = "no-cache"
+            req = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = resp.read()
             if len(data) < 512:
                 continue
+            if expected_sha:
+                actual_sha = hashlib.sha256(data).hexdigest().lower()
+                if actual_sha != expected_sha:
+                    if fallback_data is None:
+                        fallback_data = data
+                    continue
             tmp = dest.with_name(f".{dest.name}.tmp")
             tmp.write_bytes(data)
             os.replace(tmp, dest)
             return dest
         except Exception:
             continue
+
+    if fallback_data is not None:
+        try:
+            tmp = dest.with_name(f".{dest.name}.tmp")
+            tmp.write_bytes(fallback_data)
+            os.replace(tmp, dest)
+            return dest
+        except OSError:
+            pass
+
+    if dest.is_file() and dest.stat().st_size > 1024:
+        return dest
     return None
 
 
@@ -365,3 +411,171 @@ def download_skin_zip(
                     pass
 
     raise RuntimeError(f"下载「{item.name}」失败，所有节点均不可用。（最后错误：{last_error}）")
+
+
+class StoreDownloadManager:
+    """Thread-safe persistent download queue that outlives SkinStoreDialog for background downloads."""
+
+    def __init__(
+        self,
+        download_and_import_fn: Callable[..., Any],
+        *,
+        use_mirror_fn: Callable[[], bool] | None = None,
+    ) -> None:
+        self._download_and_import_fn = download_and_import_fn
+        self._use_mirror_fn = use_mirror_fn or (lambda: True)
+        self._lock = threading.Lock()
+        self._queue: deque[StoreSkinItem] = deque()
+        self._queued_ids: set[str] = set()
+        self._active_item: StoreSkinItem | None = None
+        self._active_cancel: threading.Event | None = None
+        self._active_progress: tuple[int, int, float, str] | None = None
+        self._running: bool = False
+        self._subscribers: list[Callable[[tuple], None]] = []
+
+    def subscribe(self, callback: Callable[[tuple], None]) -> None:
+        with self._lock:
+            if callback not in self._subscribers:
+                self._subscribers.append(callback)
+
+    def unsubscribe(self, callback: Callable[[tuple], None]) -> None:
+        with self._lock:
+            if callback in self._subscribers:
+                self._subscribers.remove(callback)
+
+    def _emit(self, event: tuple) -> None:
+        with self._lock:
+            subs = list(self._subscribers)
+        for cb in subs:
+            try:
+                cb(event)
+            except Exception:
+                pass
+
+    @property
+    def is_running(self) -> bool:
+        with self._lock:
+            return self._running or self._active_item is not None or bool(self._queue)
+
+    @property
+    def pending_count(self) -> int:
+        with self._lock:
+            return (1 if self._active_item is not None else 0) + len(self._queue)
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "running": self._running or self._active_item is not None or bool(self._queue),
+                "active_item": self._active_item,
+                "queued_ids": set(self._queued_ids),
+                "queue_len": len(self._queue),
+                "active_progress": self._active_progress,
+            }
+
+    def enqueue(self, item: StoreSkinItem) -> bool:
+        with self._lock:
+            if item.pack_id in self._queued_ids:
+                return False
+            if self._active_item is not None and self._active_item.pack_id == item.pack_id:
+                return False
+            self._queue.append(item)
+            self._queued_ids.add(item.pack_id)
+            should_start = not self._running
+            if should_start:
+                self._running = True
+        self._emit(("dl_queued", item.pack_id))
+        if should_start:
+            self._kick_next()
+        return True
+
+    def cancel_item(self, pack_id: str) -> bool:
+        cancel_ev: threading.Event | None = None
+        removed_queued = False
+        with self._lock:
+            if self._active_item is not None and self._active_item.pack_id == pack_id:
+                cancel_ev = self._active_cancel
+            elif pack_id in self._queued_ids:
+                self._queued_ids.discard(pack_id)
+                self._queue = deque(x for x in self._queue if x.pack_id != pack_id)
+                removed_queued = True
+        if cancel_ev is not None:
+            cancel_ev.set()
+            return True
+        if removed_queued:
+            self._emit(("dl_queued_cancelled", pack_id))
+            return True
+        return False
+
+    def cancel_all(self) -> None:
+        with self._lock:
+            removed_ids = list(self._queued_ids)
+            self._queue.clear()
+            self._queued_ids.clear()
+            cancel_ev = self._active_cancel
+        if cancel_ev is not None:
+            cancel_ev.set()
+        for pid in removed_ids:
+            self._emit(("dl_queued_cancelled", pid))
+
+    def _kick_next(self) -> None:
+        with self._lock:
+            if not self._queue:
+                self._running = False
+                self._active_item = None
+                self._active_cancel = None
+                self._active_progress = None
+                has_next = False
+                item = None
+                cancel_ev = None
+                remaining = 0
+            else:
+                item = self._queue.popleft()
+                self._queued_ids.discard(item.pack_id)
+                self._running = True
+                self._active_item = item
+                cancel_ev = threading.Event()
+                self._active_cancel = cancel_ev
+                self._active_progress = (0, item.size, 0.0, "")
+                remaining = len(self._queue)
+                has_next = True
+
+        if not has_next or item is None or cancel_ev is None:
+            self._emit(("dl_idle",))
+            return
+
+        self._emit(("dl_started", item, remaining))
+        use_mirror = bool(self._use_mirror_fn())
+
+        def _worker() -> None:
+            def _progress(done: int, total: int, bps: float, label: str) -> None:
+                with self._lock:
+                    if self._active_item is not None and self._active_item.pack_id == item.pack_id:
+                        self._active_progress = (done, total, bps, label)
+                self._emit(("dl_progress", item.pack_id, done, total, bps, label))
+
+            status = "ok"
+            err: str | None = None
+            try:
+                self._download_and_import_fn(
+                    item,
+                    use_mirror=use_mirror,
+                    progress_cb=_progress,
+                    cancel_event=cancel_ev,
+                )
+            except DownloadCancelledError:
+                status = "cancelled"
+            except Exception as exc:
+                get_logger().warning("Store download/import failed for %s: %s", item.slug, exc)
+                status = "error"
+                err = str(exc)
+
+            with self._lock:
+                self._active_item = None
+                self._active_cancel = None
+                self._active_progress = None
+                has_more = bool(self._queue)
+
+            self._emit(("dl_done", item, status, err, has_more))
+            self._kick_next()
+
+        threading.Thread(target=_worker, daemon=True).start()

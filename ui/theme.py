@@ -67,18 +67,127 @@ def pil_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     return font
 
 
+_WIN_HICON_CACHE: dict[tuple[str, int, int], int] = {}
+_APP_USER_MODEL_ID_SET = False
+
+
+def _ensure_app_user_model_id() -> None:
+    global _APP_USER_MODEL_ID_SET
+    if _APP_USER_MODEL_ID_SET or os.name != "nt":
+        return
+    _APP_USER_MODEL_ID_SET = True
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "KienanMengxi.BazaarSkinManagerLite"
+        )
+    except Exception:
+        pass
+
+
+def _load_win_hicon(ico_path: str, width: int, height: int) -> int:
+    key = (ico_path, width, height)
+    cached = _WIN_HICON_CACHE.get(key)
+    if cached:
+        return cached
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = wintypes.HANDLE
+        # IMAGE_ICON = 1, LR_LOADFROMFILE = 0x0010
+        hicon = int(user32.LoadImageW(None, ico_path, 1, width, height, 0x0010) or 0)
+        if hicon:
+            _WIN_HICON_CACHE[key] = hicon
+        return hicon
+    except Exception:
+        return 0
+
+
+def _apply_win32_hidpi_icons(window, ico_path: str) -> None:
+    """Bind exact DPI-matched ICON_SMALL (titlebar) and 256px ICON_BIG (taskbar/Alt-Tab)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+        user32.SendMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        user32.SendMessageW.restype = wintypes.LPARAM
+
+        raw_hwnd = int(window.winfo_id())
+        hwnd = int(user32.GetParent(raw_hwnd) or 0) or raw_hwnd
+        if not hwnd:
+            return
+
+        dpi = 96
+        try:
+            user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+            user32.GetDpiForWindow.restype = wintypes.UINT
+            dpi = int(user32.GetDpiForWindow(hwnd) or 96)
+        except Exception:
+            dpi = 96
+
+        # Exact small icon size for current monitor DPI (16@100%, 20@125%, 24@150%, 32@200%)
+        sm_w = max(16, int(round(16 * dpi / 96.0)))
+        sm_h = sm_w
+        try:
+            user32.GetSystemMetricsForDpi.argtypes = [ctypes.c_int, wintypes.UINT]
+            user32.GetSystemMetricsForDpi.restype = ctypes.c_int
+            # SM_CXSMICON = 49, SM_CYSMICON = 50
+            cand_w = int(user32.GetSystemMetricsForDpi(49, dpi) or 0)
+            cand_h = int(user32.GetSystemMetricsForDpi(50, dpi) or 0)
+            if cand_w >= 16 and cand_h >= 16:
+                sm_w, sm_h = cand_w, cand_h
+        except Exception:
+            pass
+
+        h_small = _load_win_hicon(ico_path, sm_w, sm_h)
+        # Use full 256x256 icon for ICON_BIG so taskbar & Alt-Tab always downsample cleanly
+        h_big = _load_win_hicon(ico_path, 256, 256)
+
+        WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
+        if h_small:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_SMALL, h_small)
+        if h_big:
+            user32.SendMessageW(hwnd, WM_SETICON, ICON_BIG, h_big)
+    except Exception:
+        pass
+
+
 def apply_window_icon(window) -> None:
-    """Apply bundled app.ico to a CTk / CTkToplevel window (including after CTk's 200ms override)."""
+    """Apply bundled app.ico to a CTk / CTkToplevel window with crisp Win32 HiDPI icons."""
     if os.name != "nt":
         return
+    _ensure_app_user_model_id()
     ico = app_icon_path()
     if not ico.is_file():
         return
+    ico_str = str(ico)
 
     def _set() -> None:
         try:
             if window.winfo_exists():
-                window.iconbitmap(str(ico))
+                window.iconbitmap(ico_str)
+                _apply_win32_hidpi_icons(window, ico_str)
         except Exception:
             pass
 

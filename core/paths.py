@@ -62,6 +62,14 @@ def app_icon_path() -> Path:
     return resources_root() / "app.ico"
 
 
+def hero_avatar_path(adapter_id: str) -> Path | None:
+    slug = str(adapter_id or "").strip().lower()
+    if not slug:
+        return None
+    candidate = resources_root() / "hero-avatars" / f"{slug}.png"
+    return candidate if candidate.is_file() else None
+
+
 def runtime_dll_path() -> Path:
     return resources_root() / "runtime" / "BazaarSkinManager.Runtime.dll"
 

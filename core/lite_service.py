@@ -27,13 +27,17 @@ from bazaar_skin_manager import (
     GameInstall,
     atomic_write_text,
     bepinex_status,
+    bootstrap_owned_skin_sync,
     build_spine_trigger_config_text,
     detect_installs,
     existing_install_record,
     explicit_install,
+    inspect_external_manager,
     installation_diagnostics,
     normalize_scene_placements,
+    owned_skin_sync_runtime_ready,
     preferred_game_install,
+    restore_external_manager,
     sha256_file,
     uninstall,
     validate_pack,
@@ -44,6 +48,16 @@ from mod_studio_core import (
     _retarget_audio_manifest_payload,
     _safe_extract,
     _single_pack_root,
+)
+from native_skins import (
+    NativeSkinEntry,
+    base_hero_adapter_id,
+    discover_hero_native_skins,
+    is_default_adapter_id,
+    native_skin_thumb_path,
+    owned_skins_snapshot_path,
+    parse_dynamic_adapter_id,
+    skin_label_for_adapter_id,
 )
 from paths import (
     adapters_dir,
@@ -107,6 +121,18 @@ class HeroOption:
 
 
 @dataclass(frozen=True)
+class HeroSkinSlot:
+    adapter_id: str
+    base_adapter_id: str
+    hero: str
+    skin: str
+    skin_label: str
+    is_default: bool
+    assigned_pack_id: str | None = None
+    thumbnail_path: Path | None = None
+
+
+@dataclass(frozen=True)
 class PackInfo:
     pack_id: str
     name: str
@@ -126,10 +152,13 @@ class PackInfo:
     deployed: bool = False
     deployed_hero_display: str | None = None
     settings_dirty: bool = False
+    assigned_adapter_ids: tuple[str, ...] = ()
+    assigned_slots_display: tuple[str, ...] = ()
+    deployed_adapter_ids: tuple[str, ...] = ()
 
     @property
     def enabled(self) -> bool:
-        return self.assigned_adapter_id is not None
+        return bool(self.assigned_adapter_ids) or self.assigned_adapter_id is not None
 
 
 @dataclass(frozen=True)
@@ -298,21 +327,30 @@ class LiteSkinService:
                 loaded = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict):
                     raw_enabled = dict(loaded.get("enabled_packs") or {})
-                    # Enforce uniqueness: valid adapter_id -> single pack_id, and one pack -> at most one adapter
+                    # Valid adapter_id -> single pack_id; same pack_id may bind to multiple slots!
                     clean_enabled: dict[str, str] = {}
-                    seen_packs: set[str] = set()
                     for adapter_id, pid in raw_enabled.items():
+                        aid = str(adapter_id or "").strip()
                         pid_str = str(pid or "").strip()
+                        if aid and pid_str and self._registry.find_by_id(aid) is not None:
+                            clean_enabled[aid] = pid_str
+                    raw_custom_slots = list(loaded.get("custom_skin_slots") or [])
+                    clean_custom_slots: list[str] = []
+                    seen_custom: set[str] = set()
+                    for aid in [*raw_custom_slots, *clean_enabled.keys()]:
+                        aid_s = str(aid or "").strip()
                         if (
-                            self._registry.find_by_id(str(adapter_id)) is not None
-                            and pid_str
-                            and pid_str not in seen_packs
+                            aid_s
+                            and not is_default_adapter_id(aid_s)
+                            and aid_s.casefold() not in seen_custom
+                            and self._registry.find_by_id(aid_s) is not None
                         ):
-                            clean_enabled[str(adapter_id)] = pid_str
-                            seen_packs.add(pid_str)
+                            clean_custom_slots.append(aid_s)
+                            seen_custom.add(aid_s.casefold())
                     self._settings = {
                         "game_dir": loaded.get("game_dir") or None,
                         "enabled_packs": clean_enabled,
+                        "custom_skin_slots": clean_custom_slots,
                         "pvp_player_only": bool(loaded.get("pvp_player_only", False)),
                         "scene_auto_normalize": bool(loaded.get("scene_auto_normalize", True)),
                         "store_use_mirror": bool(loaded.get("store_use_mirror", True)),
@@ -324,6 +362,7 @@ class LiteSkinService:
         self._settings = {
             "game_dir": None,
             "enabled_packs": {},
+            "custom_skin_slots": [],
             "pvp_player_only": False,
             "scene_auto_normalize": True,
             "store_use_mirror": True,
@@ -409,33 +448,54 @@ class LiteSkinService:
             installs = [item for item in detect_installs() if item.complete]
             return installs[0] if installs else None
 
-    def _deployed_pack_map(self) -> tuple[dict[str, str], list[str]]:
-        """Return (pack_id_lower -> deployed_hero_display, deployed_display_labels)."""
+    def _deployed_pack_map(
+        self,
+    ) -> tuple[dict[str, str], list[str], dict[str, tuple[str, ...]]]:
+        """Return (pack_id_lower -> deployed_hero_display, deployed_display_labels, pack_id_lower -> deployed_adapter_ids)."""
         record = existing_install_record()
         if not record:
-            return {}, []
+            return {}, [], {}
         deployed_by_id: dict[str, str] = {}
+        adapters_acc: dict[str, list[str]] = {}
         labels: list[str] = []
         for entry in record.get("packs") or []:
             src = entry.get("source_pack") or {}
             src_id = str(src.get("id") or "").strip()
             entry_id = str(entry.get("id") or "").strip()
-            target_hero = str((entry.get("target") or {}).get("hero") or "").strip()
+            tgt = entry.get("target") or {}
+            target_hero = str(tgt.get("hero") or "").strip()
+            target_skin = str(tgt.get("skin") or "").strip()
             hero_disp = self.hero_display_name(target_hero) if target_hero else ""
-            if src_id:
-                deployed_by_id[src_id.casefold()] = hero_disp
-            if entry_id:
-                deployed_by_id[entry_id.casefold()] = hero_disp
+            rec = (
+                self._registry.find(target_hero, target_skin)
+                if target_hero and target_skin
+                else None
+            )
+            aid = rec.adapter_id if rec is not None else ""
+            for key_id in (src_id, entry_id):
+                if not key_id:
+                    continue
+                kcf = key_id.casefold()
+                deployed_by_id.setdefault(kcf, hero_disp)
+                if aid:
+                    bucket = adapters_acc.setdefault(kcf, [])
+                    if all(x.casefold() != aid.casefold() for x in bucket):
+                        bucket.append(aid)
             pack_name = str(src.get("name") or src_id or entry_id).strip()
             if pack_name:
-                labels.append(f"{hero_disp}: {pack_name}" if hero_disp else pack_name)
-        return deployed_by_id, labels
+                slot_disp = self.slot_display_name(aid) if aid else hero_disp
+                labels.append(f"{slot_disp}: {pack_name}" if slot_disp else pack_name)
+        deployed_adapters = {k: tuple(v) for k, v in adapters_acc.items()}
+        return deployed_by_id, labels, deployed_adapters
 
-    def get_game_status(self) -> GameStatus:
+    def get_game_status(self, *, deep_verify: bool = False) -> GameStatus:
         game = self.resolve_game()
-        diagnostics = installation_diagnostics()
+        diagnostics = installation_diagnostics(
+            deep_verify=deep_verify,
+            game=game,
+        )
         deployed = bool(diagnostics.get("installed"))
-        deployed_map, deployed_names = self._deployed_pack_map()
+        deployed_map, deployed_names, _deployed_adapters = self._deployed_pack_map()
 
         if game is None:
             return GameStatus(
@@ -450,7 +510,16 @@ class LiteSkinService:
                 error="未自动检测到 Steam 版《The Bazaar》，请点击「更改目录」手动选择游戏文件夹。",
             )
 
-        loader = bepinex_status(game.game_dir)
+        diag_bep = (diagnostics.get("components") or {}).get("bepinex")
+        if (
+            isinstance(diag_bep, dict)
+            and "ready" in diag_bep
+            and str(diag_bep.get("game_dir") or "").casefold()
+            == str(game.game_dir.resolve()).casefold()
+        ):
+            loader = diag_bep
+        else:
+            loader = bepinex_status(game.game_dir)
         runtime_plugin = (
             game.game_dir
             / "BepInEx"
@@ -458,7 +527,24 @@ class LiteSkinService:
             / "BazaarSkinManagerRuntime"
             / "BazaarSkinManager.Runtime.dll"
         )
-        external_conflict = (not deployed) and runtime_plugin.is_file()
+        spine_trigger_plugin = (
+            game.game_dir
+            / "BepInEx"
+            / "plugins"
+            / "BazaarSpineTrigger"
+            / "BazaarSpineTrigger.dll"
+        )
+        own_sync_only = (
+            (not deployed)
+            and runtime_plugin.is_file()
+            and (not spine_trigger_plugin.is_file())
+            and owned_skin_sync_runtime_ready(game)
+        )
+        external_conflict = (
+            (not deployed)
+            and (runtime_plugin.is_file() or spine_trigger_plugin.is_file())
+            and (not own_sync_only)
+        )
         checks = diagnostics.get("checks") or {}
         game_update_detected = deployed and bool(
             diagnostics.get("update_required") or checks.get("game_update_detected")
@@ -479,17 +565,231 @@ class LiteSkinService:
 
     # ---- Pack Library & Assignment ---------------------------------------
 
-    def _assigned_adapter_for_pack(self, pack_id: str) -> AdapterRecord | None:
+    def _assigned_adapters_for_pack(self, pack_id: str) -> list[AdapterRecord]:
         enabled_map = self._settings.get("enabled_packs") or {}
+        found: list[AdapterRecord] = []
         for adapter_id, pid in enabled_map.items():
             if pid == pack_id:
-                return self._registry.find_by_id(adapter_id)
-        return None
+                rec = self._registry.find_by_id(adapter_id)
+                if rec is not None:
+                    found.append(rec)
+        return found
+
+    def _assigned_adapter_for_pack(self, pack_id: str) -> AdapterRecord | None:
+        adapters = self._assigned_adapters_for_pack(pack_id)
+        return adapters[0] if adapters else None
+
+    def slot_display_name(self, adapter_id: str) -> str:
+        rec = self._registry.find_by_id(adapter_id)
+        hero_disp = self.hero_display_name(rec.hero) if rec is not None else adapter_id
+        if is_default_adapter_id(adapter_id):
+            return f"{hero_disp} · 默认皮肤"
+        slabel = skin_label_for_adapter_id(adapter_id)
+        return f"{hero_disp} · {slabel}"
+
+    def list_native_skins(
+        self,
+        hero: str,
+        *,
+        extract_thumbs: bool = False,
+    ) -> tuple[list[NativeSkinEntry], bool]:
+        game = self.resolve_game()
+        game_dir = game.game_dir if game is not None else None
+        return discover_hero_native_skins(
+            hero,
+            game_dir,
+            extract_thumbs=extract_thumbs,
+        )
+
+    def owned_skin_sync_status(self) -> dict:
+        """Report whether the lightweight owned-skin reader is deployed and whether a snapshot exists."""
+        game = self.resolve_game()
+        game_found = bool(game is not None and game.complete)
+        runtime_ready = (
+            owned_skin_sync_runtime_ready(game) if game_found and game is not None else False
+        )
+        snap = owned_skins_snapshot_path()
+        snapshot_synced = False
+        snapshot_mtime_ns = 0
+        if snap.is_file():
+            try:
+                st = snap.stat()
+                snapshot_mtime_ns = int(st.st_mtime_ns)
+                snapshot_synced = st.st_size > 2
+            except OSError:
+                pass
+        return {
+            "game_found": game_found,
+            "game_running": is_game_running(),
+            "runtime_ready": runtime_ready,
+            "snapshot_synced": snapshot_synced,
+            "snapshot_mtime_ns": snapshot_mtime_ns,
+            "snapshot_path": str(snap),
+        }
+
+    def enable_owned_skin_sync(self) -> dict:
+        """Bootstrap ONLY BepInEx + BazaarSkinManager.Runtime.dll so the game exports
+        owned-hero-skins.json on launch without requiring any custom skin pack installation."""
+        game = self.resolve_game()
+        if game is None or not game.complete:
+            raise RuntimeError("未检测到完整的《The Bazaar》游戏目录，请先在主界面指定游戏目录。")
+        if owned_skin_sync_runtime_ready(game):
+            return {
+                "already_ready": True,
+                "game_running": is_game_running(),
+                "snapshot_path": str(owned_skins_snapshot_path()),
+            }
+        if is_game_running():
+            raise RuntimeError(
+                "检测到《The Bazaar》正在运行，请先关闭游戏后再点击「一键启用读取」，部署完成后重启游戏即可自动同步。"
+            )
+        res = bootstrap_owned_skin_sync(game)
+        res["already_ready"] = False
+        res["game_running"] = False
+        return res
+
+    def inspect_external_manager_conflict(self) -> dict:
+        """Inspect external skin-manager artifacts & backup availability in the game directory."""
+        game = self.resolve_game()
+        if game is None or not game.complete:
+            raise RuntimeError("未检测到完整的《The Bazaar》游戏目录，请先在主界面指定游戏目录。")
+        return inspect_external_manager(game)
+
+    def restore_external_manager_skins(self) -> dict:
+        """Restore game files backed up by an external manager and remove conflicting skin plugins."""
+        game = self.resolve_game()
+        if game is None or not game.complete:
+            raise RuntimeError("未检测到完整的《The Bazaar》游戏目录，请先在主界面指定游戏目录。")
+        if is_game_running():
+            raise RuntimeError(
+                "检测到《The Bazaar》正在运行，请先完全关闭游戏后再执行还原。"
+            )
+        return restore_external_manager(game)
+
+    def list_hero_skin_slots(self, base_adapter_id: str) -> list[HeroSkinSlot]:
+        """Return default skin slot + any added custom native skin slots for a hero."""
+        base_rec = self._registry.find_by_id(base_adapter_id)
+        if base_rec is None:
+            return []
+        enabled_map = self._settings.get("enabled_packs") or {}
+        custom_slots = list(self._settings.get("custom_skin_slots") or [])
+        slots: list[HeroSkinSlot] = [
+            HeroSkinSlot(
+                adapter_id=base_rec.adapter_id,
+                base_adapter_id=base_rec.adapter_id,
+                hero=base_rec.hero,
+                skin=base_rec.skin,
+                skin_label="默认皮肤",
+                is_default=True,
+                assigned_pack_id=enabled_map.get(base_rec.adapter_id) or None,
+                thumbnail_path=None,
+            )
+        ]
+        seen: set[str] = {base_rec.adapter_id.casefold()}
+        for aid in [*custom_slots, *enabled_map.keys()]:
+            aid_s = str(aid or "").strip()
+            if not aid_s or aid_s.casefold() in seen:
+                continue
+            if base_hero_adapter_id(aid_s).casefold() != base_rec.adapter_id.casefold():
+                continue
+            rec = self._registry.find_by_id(aid_s)
+            if rec is None:
+                continue
+            seen.add(aid_s.casefold())
+            parsed = parse_dynamic_adapter_id(aid_s)
+            thumb = None
+            if parsed is not None:
+                iname = f"Skin_{parsed[1]}_{parsed[2]}{parsed[3]}"
+                tpath = native_skin_thumb_path(iname)
+                if tpath.is_file():
+                    thumb = tpath
+            slots.append(
+                HeroSkinSlot(
+                    adapter_id=rec.adapter_id,
+                    base_adapter_id=base_rec.adapter_id,
+                    hero=rec.hero,
+                    skin=rec.skin,
+                    skin_label=skin_label_for_adapter_id(rec.adapter_id),
+                    is_default=False,
+                    assigned_pack_id=enabled_map.get(rec.adapter_id) or None,
+                    thumbnail_path=thumb,
+                )
+            )
+        return slots
+
+    def add_custom_skin_slot(self, adapter_id: str) -> HeroSkinSlot:
+        aid = str(adapter_id or "").strip()
+        rec = self._registry.find_by_id(aid)
+        if rec is None:
+            raise ValueError(f"不支持的目标皮肤槽位：{aid}")
+        aid = rec.adapter_id
+        if not is_default_adapter_id(aid):
+            custom_slots = list(self._settings.get("custom_skin_slots") or [])
+            if all(s.casefold() != aid.casefold() for s in custom_slots):
+                custom_slots.append(aid)
+                self._settings["custom_skin_slots"] = custom_slots
+                self.save_settings()
+        base_id = base_hero_adapter_id(aid)
+        for slot in self.list_hero_skin_slots(base_id):
+            if slot.adapter_id.casefold() == aid.casefold():
+                return slot
+        raise ValueError(f"无法创建皮肤槽位：{aid}")
+
+    def add_custom_skin_slots(self, adapter_ids: list[str]) -> list[str]:
+        """Batch-add multiple custom skin slots in a single settings write."""
+        custom_slots = list(self._settings.get("custom_skin_slots") or [])
+        existing_cf = {str(s).casefold() for s in custom_slots}
+        added: list[str] = []
+        changed = False
+        for raw_id in adapter_ids:
+            aid = str(raw_id or "").strip()
+            rec = self._registry.find_by_id(aid)
+            if rec is None:
+                continue
+            aid = rec.adapter_id
+            if is_default_adapter_id(aid):
+                continue
+            if aid.casefold() not in existing_cf:
+                custom_slots.append(aid)
+                existing_cf.add(aid.casefold())
+                added.append(aid)
+                changed = True
+        if changed:
+            self._settings["custom_skin_slots"] = custom_slots
+            self.save_settings()
+        return added
+
+    def remove_custom_skin_slot(self, adapter_id: str) -> None:
+        aid = str(adapter_id or "").strip()
+        if is_default_adapter_id(aid):
+            self.unassign_slot(aid)
+            return
+        enabled_map = self._settings.setdefault("enabled_packs", {})
+        for k in list(enabled_map.keys()):
+            if k.casefold() == aid.casefold():
+                del enabled_map[k]
+        custom_slots = [
+            s
+            for s in (self._settings.get("custom_skin_slots") or [])
+            if str(s).casefold() != aid.casefold()
+        ]
+        self._settings["custom_skin_slots"] = custom_slots
+        self.save_settings()
+
+    def enabled_slot_assignments(self) -> list[tuple[str, str]]:
+        """Return all active (adapter_id, pack_id) slot bindings."""
+        enabled_map = self._settings.get("enabled_packs") or {}
+        return [
+            (str(aid), str(pid))
+            for aid, pid in enabled_map.items()
+            if aid and pid and self._registry.find_by_id(str(aid)) is not None
+        ]
 
     def _build_pack_info(
         self,
         workspace: StudioWorkspace,
         deployed_map: dict[str, str],
+        deployed_adapters_map: dict[str, tuple[str, ...]] | None = None,
     ) -> PackInfo | None:
         state = workspace.state or {}
         pack = state.get("pack") or {}
@@ -524,8 +824,16 @@ class LiteSkinService:
         audio_count = sum(1 for r in (audio.get("routes") or []) if r.get("variants"))
         voice_file_count = count_pack_voices(workspace.directory, audio)
 
-        assigned = self._assigned_adapter_for_pack(pack_id)
+        assigned_list = self._assigned_adapters_for_pack(pack_id)
+        assigned = assigned_list[0] if assigned_list else None
+        assigned_ids = tuple(a.adapter_id for a in assigned_list)
+        assigned_slots_disp = tuple(
+            self.slot_display_name(a.adapter_id) for a in assigned_list
+        )
         deployed_hero = deployed_map.get(pack_id.casefold())
+        deployed_aids = (
+            (deployed_adapters_map or {}).get(pack_id.casefold(), ())
+        )
 
         return PackInfo(
             pack_id=pack_id,
@@ -548,6 +856,9 @@ class LiteSkinService:
             deployed=deployed_hero is not None,
             deployed_hero_display=deployed_hero or None,
             settings_dirty=bool(state.get("lite_settings_dirty", False)),
+            assigned_adapter_ids=assigned_ids,
+            assigned_slots_display=assigned_slots_disp,
+            deployed_adapter_ids=deployed_aids,
         )
 
     def _load_workspaces(self) -> dict[str, StudioWorkspace]:
@@ -568,10 +879,10 @@ class LiteSkinService:
         return loaded
 
     def list_packs(self) -> list[PackInfo]:
-        deployed_map, _ = self._deployed_pack_map()
+        deployed_map, _, deployed_adapters = self._deployed_pack_map()
         packs: list[PackInfo] = []
         for ws in self._load_workspaces().values():
-            info = self._build_pack_info(ws, deployed_map)
+            info = self._build_pack_info(ws, deployed_map, deployed_adapters)
             if info is not None:
                 packs.append(info)
         packs.sort(key=lambda p: (p.name.casefold(), p.pack_id.casefold()))
@@ -869,7 +1180,7 @@ class LiteSkinService:
                 self.save_settings()
 
         ws.state["source_zip_sha256"] = sha256_file(archive).lower()
-        deployed_map, _ = self._deployed_pack_map()
+        deployed_map, _, deployed_adapters = self._deployed_pack_map()
         if existing_ws is not None and (
             pack_id.casefold() in deployed_map
             or (existing_old_id and existing_old_id.casefold() in deployed_map)
@@ -883,7 +1194,7 @@ class LiteSkinService:
                 pack_id, assigned_adapter.adapter_id, allow_replace=True
             )
 
-        info = self._build_pack_info(ws, deployed_map)
+        info = self._build_pack_info(ws, deployed_map, deployed_adapters)
         if info is None:
             raise RuntimeError("导入后无法读取皮肤包信息。")
         get_logger().info("Imported skin pack %s (%s)", pack_id, name)
@@ -895,13 +1206,15 @@ class LiteSkinService:
         adapter_id: str | None,
         *,
         allow_replace: bool = False,
+        keep_existing_bindings: bool = False,
     ) -> str | None:
-        """Assign a skin pack to a hero's initial skin (or None to unassign).
+        """Assign a skin pack to a hero skin slot (or None to unassign from all slots).
 
-        Enforces strictly ONE mod skin per hero. When ``allow_replace`` is False
-        (default for UI selection), assigning a hero already occupied by another
-        skin raises ``ValueError("一名角色只能安装一个皮肤")`` without modifying
-        any existing assignment.
+        - Each individual native skin slot (``adapter_id``) holds at most 1 pack.
+        - When ``keep_existing_bindings=True``, the same ``pack_id`` may be bound to
+          multiple slots (multiple heroes or multiple skins of the same hero) at once.
+        - When ``keep_existing_bindings=False`` (move semantics), existing bindings of
+          ``pack_id`` are cleared before binding to ``adapter_id``.
         """
         workspaces = self._load_workspaces()
         if pack_id not in workspaces:
@@ -924,16 +1237,71 @@ class LiteSkinService:
                     else prev_pid
                 )
 
-        # Remove any existing assignment for this pack_id (a pack maps to at most one hero)
-        for existing_adapter, existing_pid in list(enabled_map.items()):
-            if existing_pid == pack_id:
-                del enabled_map[existing_adapter]
+        if adapter_id is None or not keep_existing_bindings:
+            for existing_adapter, existing_pid in list(enabled_map.items()):
+                if existing_pid == pack_id:
+                    del enabled_map[existing_adapter]
 
         if adapter_id is not None:
+            rec = self._registry.find_by_id(adapter_id)
+            if rec is not None:
+                adapter_id = rec.adapter_id
             enabled_map[adapter_id] = pack_id
+            if not is_default_adapter_id(adapter_id):
+                custom_slots = list(self._settings.get("custom_skin_slots") or [])
+                if all(s.casefold() != adapter_id.casefold() for s in custom_slots):
+                    custom_slots.append(adapter_id)
+                    self._settings["custom_skin_slots"] = custom_slots
 
         self.save_settings()
         return replaced_name
+
+    def assign_pack_to_slot(
+        self,
+        pack_id: str,
+        adapter_id: str,
+        *,
+        allow_replace: bool = True,
+    ) -> str | None:
+        """Bind *pack_id* onto *adapter_id* while keeping any other slots *pack_id* is bound to."""
+        return self.assign_pack(
+            pack_id,
+            adapter_id,
+            allow_replace=allow_replace,
+            keep_existing_bindings=True,
+        )
+
+    def unassign_slot(self, adapter_id: str) -> str | None:
+        """Unbind only the specified native skin slot, returning its previous pack_id."""
+        enabled_map = self._settings.setdefault("enabled_packs", {})
+        removed = enabled_map.pop(adapter_id, None)
+        if removed is not None:
+            self.save_settings()
+        return str(removed) if removed else None
+
+    def move_slot_binding(
+        self,
+        source_adapter_id: str,
+        target_adapter_id: str,
+        *,
+        allow_replace: bool = True,
+    ) -> str | None:
+        """Move a pack binding from *source_adapter_id* to *target_adapter_id*."""
+        if source_adapter_id == target_adapter_id:
+            return None
+        enabled_map = self._settings.setdefault("enabled_packs", {})
+        pack_id = enabled_map.get(source_adapter_id)
+        if not pack_id:
+            return None
+        replaced = self.assign_pack(
+            pack_id,
+            target_adapter_id,
+            allow_replace=allow_replace,
+            keep_existing_bindings=True,
+        )
+        enabled_map.pop(source_adapter_id, None)
+        self.save_settings()
+        return replaced
 
     def delete_pack(self, pack_id: str) -> None:
         self.delete_packs([pack_id])
@@ -961,8 +1329,9 @@ class LiteSkinService:
         """Unassign all skins from left-side hero slots, returning their pack_ids."""
         enabled_map = self._settings.get("enabled_packs") or {}
         removed_ids = [str(pid) for pid in enabled_map.values() if pid]
-        if enabled_map:
+        if enabled_map or self._settings.get("custom_skin_slots"):
             self._settings["enabled_packs"] = {}
+            self._settings["custom_skin_slots"] = []
             self.save_settings()
         return removed_ids
 
@@ -1142,16 +1511,12 @@ class LiteSkinService:
         active_prefixes: set[str] = set()
 
         # Map deployed adapter_id -> prefix from spine_replacements record
+        from bazaar_skin_manager import spine_record_adapter_id, spine_record_prefix
+
         adapter_to_prefix: dict[str, str] = {}
         for sr in record.get("spine_replacements") or []:
-            tgt = sr.get("target") or {}
-            aid = str(tgt.get("adapter_id") or "").strip()
-            pfx = str(tgt.get("prefix") or "").strip()
-            if not pfx:
-                for b in sr.get("bundles") or []:
-                    if b.get("prefix"):
-                        pfx = str(b["prefix"]).strip()
-                        break
+            aid = spine_record_adapter_id(sr)
+            pfx = spine_record_prefix(sr)
             if pfx:
                 active_prefixes.add(pfx)
                 if aid:
@@ -1361,7 +1726,7 @@ class LiteSkinService:
         ws.save()
         self._sync_workspace_manifest_placement(ws)
 
-        deployed_map, _ = self._deployed_pack_map()
+        deployed_map, _, _ = self._deployed_pack_map()
         is_deployed = pack_id.casefold() in deployed_map
         live_synced = self.sync_live_trigger_config() if (is_deployed and (runtime_changed or scene_placements is not None)) else False
 
@@ -1895,8 +2260,14 @@ class LiteSkinService:
 
     # ---- Deploy & Restore ------------------------------------------------
 
-    def deploy_packs(self, pack_ids: list[str]) -> DeployResult:
-        """Install a specific subset (1 or multiple) of assigned packs in one transaction."""
+    def deploy_slots(
+        self, slot_assignments: list[tuple[str, str]]
+    ) -> DeployResult:
+        """Deploy explicit (adapter_id, pack_id) slot bindings.
+
+        Supports both multiple native skins on the same hero AND the same skin pack
+        bound to multiple heroes or multiple skins simultaneously.
+        """
         if is_game_running():
             raise RuntimeError("检测到《The Bazaar》正在运行，请先完全关闭游戏后再安装。")
 
@@ -1904,46 +2275,31 @@ class LiteSkinService:
         if game is None or not game.complete:
             raise RuntimeError("未定位到有效的《The Bazaar》游戏目录，请先选择游戏文件夹。")
 
-        requested = [str(pid).strip() for pid in pack_ids if str(pid).strip()]
-        if not requested:
-            raise RuntimeError("请先勾选要安装的皮肤。")
-
         workspaces = self._load_workspaces()
-        enabled_map = self._settings.get("enabled_packs") or {}
-        pack_to_adapter = {
-            str(pid): str(adapter_id)
-            for adapter_id, pid in enabled_map.items()
-            if pid and adapter_id
-        }
-
         assignments: list[tuple[StudioWorkspace, dict]] = []
         seen_adapters: set[str] = set()
-        seen_packs: set[str] = set()
 
-        for pack_id in requested:
-            if pack_id in seen_packs:
+        for adapter_id, pack_id in slot_assignments:
+            aid = str(adapter_id or "").strip()
+            pid = str(pack_id or "").strip()
+            if not aid or not pid:
                 continue
-            seen_packs.add(pack_id)
-            ws = workspaces.get(pack_id)
+            ws = workspaces.get(pid)
             if ws is None:
-                raise RuntimeError(f"找不到皮肤包：{pack_id}")
-            pack_name = str((ws.state.get("pack") or {}).get("name") or pack_id)
-            adapter_id = pack_to_adapter.get(pack_id)
-            if not adapter_id:
-                raise RuntimeError(f"皮肤「{pack_name}」尚未选择替换角色，请先在列表中指定角色。")
-            adapter = self._registry.find_by_id(adapter_id)
+                raise RuntimeError(f"找不到皮肤包：{pid}")
+            adapter = self._registry.find_by_id(aid)
             if adapter is None:
-                raise RuntimeError(f"不支持的目标角色适配器：{adapter_id}")
-            if adapter_id in seen_adapters:
+                raise RuntimeError(f"不支持的目标角色适配器：{aid}")
+            if aid.casefold() in seen_adapters:
                 raise RuntimeError(
-                    f"同一角色「{self.hero_display_name(adapter.hero)}」仅允许同时安装 1 套皮肤。"
+                    f"同一皮肤槽位「{self.slot_display_name(aid)}」仅允许同时安装 1 套皮肤。"
                 )
-            seen_adapters.add(adapter_id)
+            seen_adapters.add(aid.casefold())
             target_payload = dict(adapter.payload.get("target") or {})
             assignments.append((ws, target_payload))
 
         if not assignments:
-            raise RuntimeError("请先勾选要安装且已指定替换角色的皮肤。")
+            raise RuntimeError("请先为至少一个角色皮肤槽位绑定皮肤。")
 
         result = StudioWorkspace.deploy_assignments(
             assignments,
@@ -1952,7 +2308,11 @@ class LiteSkinService:
             scene_auto_normalize=self.scene_auto_normalize,
         )
         # Clear pending-reinstall dirty markers for every installed workspace
+        cleaned_ws: set[int] = set()
         for ws, _target in assignments:
+            if id(ws) in cleaned_ws:
+                continue
+            cleaned_ws.add(id(ws))
             if ws.state.get("lite_settings_dirty"):
                 ws.state["lite_settings_dirty"] = False
                 ws.save()
@@ -1960,10 +2320,17 @@ class LiteSkinService:
         deployed_names = []
         for p in result.get("packs") or []:
             src = p.get("source_pack") or {}
-            hero = str((p.get("target") or {}).get("hero") or "")
-            hero_disp = self.hero_display_name(hero) if hero else ""
+            tgt = p.get("target") or {}
+            hero = str(tgt.get("hero") or "")
+            skin = str(tgt.get("skin") or "")
+            rec = self._registry.find(hero, skin) if hero and skin else None
+            slot_disp = (
+                self.slot_display_name(rec.adapter_id)
+                if rec is not None
+                else (self.hero_display_name(hero) if hero else "")
+            )
             pname = str(src.get("name") or p.get("id") or "")
-            deployed_names.append(f"{hero_disp} ← {pname}" if hero_disp else pname)
+            deployed_names.append(f"{slot_disp} ← {pname}" if slot_disp else pname)
         translated_warnings = [
             translate_runtime_warning(w)
             for w in (result.get("deployment_warnings") or [])
@@ -1982,17 +2349,35 @@ class LiteSkinService:
             bepinex_version=bep.get("version"),
         )
 
-    def deploy_enabled(self) -> DeployResult:
+    def deploy_packs(self, pack_ids: list[str]) -> DeployResult:
+        requested = [str(pid).strip() for pid in pack_ids if str(pid).strip()]
+        if not requested:
+            raise RuntimeError("请先勾选要安装的皮肤。")
+        requested_set = set(requested)
         enabled_map = self._settings.get("enabled_packs") or {}
-        pack_ids = [str(pid) for pid in enabled_map.values() if pid]
-        if not pack_ids:
+        slot_pairs: list[tuple[str, str]] = [
+            (str(aid), str(pid))
+            for aid, pid in enabled_map.items()
+            if aid and pid in requested_set
+        ]
+        if not slot_pairs:
+            workspaces = self._load_workspaces()
+            first = requested[0]
+            ws = workspaces.get(first)
+            pack_name = str((ws.state.get("pack") or {}).get("name") or first) if ws else first
+            raise RuntimeError(f"皮肤「{pack_name}」尚未选择替换角色，请先在列表中指定角色。")
+        return self.deploy_slots(slot_pairs)
+
+    def deploy_enabled(self) -> DeployResult:
+        slot_pairs = self.enabled_slot_assignments()
+        if not slot_pairs:
             raise RuntimeError("当前没有为任何角色分配皮肤，请先导入皮肤并选择要替换的角色。")
-        return self.deploy_packs(pack_ids)
+        return self.deploy_slots(slot_pairs)
 
     def undeploy_all(self) -> list[str]:
         if is_game_running():
             raise RuntimeError("检测到《The Bazaar》正在运行，请先完全关闭游戏后再还原。")
-        diagnostics = installation_diagnostics()
+        diagnostics = installation_diagnostics(deep_verify=False)
         removed = uninstall() if diagnostics.get("installed") else []
         # Unequip all left-side hero slots back to the right-side skin library
         self.unassign_all_packs()
