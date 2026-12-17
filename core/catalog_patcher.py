@@ -71,14 +71,17 @@ def prepare_native_catalog_patch(
     catalog: Path,
     staging: Path,
     backups_root: Path,
+    *,
+    source_catalog: Path | None = None,
 ) -> dict | None:
     """Prepare a staged catalog.bin patch updating CRC32 or zero-CRC bundle sizes."""
     if not prepared_patches:
         return None
-    if not catalog.is_file():
-        raise RuntimeError(f"Addressables catalog is missing: {catalog}")
+    read_catalog = Path(source_catalog) if source_catalog is not None else catalog
+    if not read_catalog.is_file():
+        raise RuntimeError(f"Addressables catalog is missing: {read_catalog}")
 
-    original = catalog.read_bytes()
+    original = read_catalog.read_bytes()
     patched = bytearray(original)
     entries: list[dict] = []
     for item in prepared_patches:
@@ -128,11 +131,19 @@ def prepare_native_catalog_patch(
             # and update m_BundleSize to match the patched bundle on disk.
             original_size = int(
                 item.get("original_size")
-                or Path(item["target"]).stat().st_size
+                or (
+                    Path(item["backup"]).stat().st_size
+                    if item.get("backup") and Path(item["backup"]).is_file()
+                    else Path(item["target"]).stat().st_size
+                )
             )
             patched_size = int(
                 item.get("patched_size")
-                or Path(item["staged"]).stat().st_size
+                or (
+                    Path(item["staged"]).stat().st_size
+                    if item.get("staged") and Path(item["staged"]).is_file()
+                    else Path(item["target"]).stat().st_size
+                )
             )
             size_offset: int | None = None
             if search_start + 4 <= len(original):

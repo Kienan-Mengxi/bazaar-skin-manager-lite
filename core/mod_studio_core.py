@@ -14,6 +14,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -148,6 +149,125 @@ def _safe_pack_id(value: str) -> str:
     return value
 
 
+def _base_spine_placement_fields(placement: dict | None) -> dict:
+    """Return only bundle-affecting Spine placement fields (excluding cfg-only pvp_animation)."""
+    if not isinstance(placement, dict):
+        return {}
+    return {
+        "animation": str(placement.get("animation") or "idle").strip() or "idle",
+        "root_x_offset": round(float(placement.get("root_x_offset", 0.0)), 1),
+        "root_y_offset": round(float(placement.get("root_y_offset", 300.0)), 1),
+        "scale_multiplier": round(float(placement.get("scale_multiplier", 1.0)), 3),
+    }
+
+
+def compute_slot_input_sha256(
+    workspace: "StudioWorkspace",
+    adapter: AdapterRecord,
+) -> str:
+    """Compute a deterministic digest of all bundle/pack-affecting inputs for one slot.
+
+    Covers pack metadata, source ZIP hash, visual assets, transforms, animated
+    portrait sheet, audio manifest, and base Spine placement (excluding
+    cfg-only ``pvp_animation`` and ``scene_placements`` which sync live without
+    rebuilding Unity bundles).
+    """
+    ws_dir = workspace.directory
+    state = workspace.state or {}
+    idx_files: dict[str, dict] = {}
+    idx_path = ws_dir / "asset-index.json"
+    if idx_path.is_file():
+        try:
+            idx_data = json.loads(idx_path.read_text(encoding="utf-8-sig"))
+            if isinstance(idx_data, dict) and isinstance(idx_data.get("files"), dict):
+                idx_files = idx_data["files"]
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    def _file_digest(rel: str) -> str:
+        rel_norm = str(rel or "").replace("\\", "/").strip()
+        if not rel_norm:
+            return ""
+        fp = (ws_dir / rel_norm).resolve()
+        try:
+            fp.relative_to(ws_dir.resolve())
+        except ValueError:
+            return "escape"
+        if not fp.is_file():
+            return "missing"
+        # Fast path: trust asset-index.json sha256 only when size matches exact disk size,
+        # otherwise hash directly (files here are small PNG/JSONs).
+        # Still hash directly if not present in asset-index.
+        entry = idx_files.get(rel_norm)
+        if isinstance(entry, dict):
+            rec_sha = str(entry.get("sha256") or "").strip().lower()
+            rec_sz = entry.get("bytes", entry.get("size"))
+            try:
+                if rec_sha and rec_sz is not None and int(rec_sz) == fp.stat().st_size:
+                    return rec_sha
+            except (OSError, TypeError, ValueError):
+                pass
+        try:
+            return sha256_file(fp).lower()
+        except OSError:
+            return "unreadable"
+
+    visual_slots = state.get("visual_slots") or {}
+    visuals_sig = [
+        [str(slot), str(rel), _file_digest(str(rel))]
+        for slot, rel in sorted(visual_slots.items())
+        if slot and rel
+    ]
+
+    pa = state.get("portrait_animation")
+    pa_sig = None
+    if isinstance(pa, dict) and pa.get("file"):
+        pa_sig = {
+            "file": str(pa.get("file") or ""),
+            "cols": int(pa.get("cols", 1)),
+            "rows": int(pa.get("rows", 1)),
+            "frames": int(pa.get("frames", 1)),
+            "fps": round(float(pa.get("fps", 12.0)), 3),
+            "sha256": _file_digest(str(pa.get("file") or "")),
+        }
+
+    audio_rel = str(state.get("audio_manifest") or "").strip()
+    audio_sig = (
+        [audio_rel, _file_digest(audio_rel)] if audio_rel else None
+    )
+
+    anim = state.get("animation") or {}
+    hero_placements = anim.get("hero_placements") or {}
+    hero_p = hero_placements.get(adapter.adapter_id)
+    anim_sig = {
+        "mode": str(anim.get("mode") or "none"),
+        "files": sorted(str(f) for f in (anim.get("files") or []) if f),
+        "placement": _base_spine_placement_fields(
+            hero_p if isinstance(hero_p, dict) else anim.get("placement")
+        ),
+    }
+
+    pack_meta = state.get("pack") or {}
+    payload = {
+        "v": 1,
+        "adapter_id": adapter.adapter_id,
+        "adapter_version": adapter.adapter_version,
+        "pack": {
+            "id": str(pack_meta.get("id") or ""),
+            "name": str(pack_meta.get("name") or ""),
+            "version": str(pack_meta.get("version") or ""),
+        },
+        "source_zip_sha256": str(state.get("source_zip_sha256") or "").strip().lower(),
+        "visuals": visuals_sig,
+        "lite_transforms": state.get("lite_transforms") or {},
+        "portrait_animation": pa_sig,
+        "audio_manifest": audio_sig,
+        "animation": anim_sig,
+    }
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def materialized_pack_id(source_pack_id: str, target: dict) -> str:
     """Return a stable runtime id while preserving the target suffix.
 
@@ -166,13 +286,20 @@ def materialized_pack_id(source_pack_id: str, target: dict) -> str:
 
 
 def _safe_extract(archive: Path, destination: Path) -> None:
-    """Extract a ZIP without traversal, absolute paths, or oversized payloads."""
-    total = 0
+    """Stream-extract a ZIP without traversal, symlinks, absolute paths, or spoofed-size bombs."""
+    max_bytes = 2 * 1024 * 1024 * 1024
+    written_total = 0
     destination = destination.resolve()
+    destination.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive) as source:
+        entries: list[tuple[zipfile.ZipInfo, Path]] = []
+        declared_total = 0
         for item in source.infolist():
-            total += item.file_size
-            if total > 2 * 1024 * 1024 * 1024:
+            mode = (item.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode):
+                raise ValueError(f"Archive contains a symlink entry: {item.filename}")
+            declared_total += max(0, int(item.file_size))
+            if declared_total > max_bytes:
                 raise ValueError("Archive expands beyond the 2 GiB safety limit.")
             normalized = item.filename.replace("\\", "/")
             if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
@@ -184,7 +311,22 @@ def _safe_extract(archive: Path, destination: Path) -> None:
                 raise ValueError(
                     f"Archive contains a path traversal: {item.filename}"
                 ) from error
-        source.extractall(destination)
+            entries.append((item, target))
+
+        for item, target in entries:
+            if item.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with source.open(item, "r") as src_f, target.open("wb") as dst_f:
+                while True:
+                    chunk = src_f.read(65536)
+                    if not chunk:
+                        break
+                    written_total += len(chunk)
+                    if written_total > max_bytes:
+                        raise ValueError("Archive expands beyond the 2 GiB safety limit.")
+                    dst_f.write(chunk)
 
 
 def _single_pack_root(extracted: Path) -> Path | None:
@@ -1584,9 +1726,10 @@ class StudioWorkspace:
         *,
         pvp_player_only: bool = False,
         scene_auto_normalize: bool = True,
+        incremental_state: dict | None = None,
     ) -> dict:
         """Materialize reusable packs for target-specific verified adapters."""
-        if not assignments:
+        if not assignments and incremental_state is None:
             raise ValueError("Select at least one deployment assignment.")
         def _copy_or_link_readonly(src: str, dst: str) -> str:
             if src.lower().endswith(".wav"):
@@ -1600,7 +1743,7 @@ class StudioWorkspace:
         with tempfile.TemporaryDirectory() as temp:
             materialized: list[StudioWorkspace] = []
             for index, (source, target) in enumerate(assignments):
-                _adapter_for_target(target)
+                adapter_for_slot = _adapter_for_target(target)
                 destination = Path(temp) / f"assignment-{index:02d}"
                 shutil.copytree(
                     source.directory,
@@ -1610,6 +1753,13 @@ class StudioWorkspace:
                 workspace = StudioWorkspace.load(destination)
                 workspace._durable_source_dir = source.directory
                 source_pack = deepcopy(source.state.get("pack") or {})
+                if source.state.get("source_zip_sha256"):
+                    source_pack["source_zip_sha256"] = str(
+                        source.state["source_zip_sha256"]
+                    )
+                source_pack["slot_input_sha256"] = compute_slot_input_sha256(
+                    source, adapter_for_slot
+                )
                 source_target = source.state.get("target") or {}
                 workspace.state["pack"] = {
                     "id": materialized_pack_id(
@@ -1699,11 +1849,16 @@ class StudioWorkspace:
                         scale=float(s_cfg.get("scale", 1.0)),
                     )
                 materialized.append(workspace)
+            deploy_kwargs: dict = {
+                "pvp_player_only": pvp_player_only,
+                "scene_auto_normalize": scene_auto_normalize,
+            }
+            if incremental_state is not None:
+                deploy_kwargs["incremental_state"] = incremental_state
             return StudioWorkspace.deploy_many(
                 materialized,
                 game_dir,
-                pvp_player_only=pvp_player_only,
-                scene_auto_normalize=scene_auto_normalize,
+                **deploy_kwargs,
             )
 
     @staticmethod
@@ -1713,8 +1868,9 @@ class StudioWorkspace:
         *,
         pvp_player_only: bool = False,
         scene_auto_normalize: bool = True,
+        incremental_state: dict | None = None,
     ) -> dict:
-        if not workspaces:
+        if not workspaces and incremental_state is None:
             raise ValueError("Select at least one workspace to deploy.")
         for workspace in workspaces:
             workspace.build_pack()
@@ -1783,13 +1939,18 @@ class StudioWorkspace:
                 if spine_request is not None:
                     spine_requests.append(spine_request)
                 staged_packs.append(staged)
+            install_kwargs: dict = {
+                "spine_requests": spine_requests,
+                "pvp_player_only": pvp_player_only,
+                "scene_auto_normalize": scene_auto_normalize,
+            }
+            if incremental_state is not None:
+                install_kwargs["incremental_state"] = incremental_state
             return install_many(
                 DEFAULT_RUNTIME,
                 staged_packs,
                 game,
-                spine_requests=spine_requests,
-                pvp_player_only=pvp_player_only,
-                scene_auto_normalize=scene_auto_normalize,
+                **install_kwargs,
             )
 
     def undeploy(self) -> list[str]:

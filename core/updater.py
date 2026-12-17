@@ -21,7 +21,7 @@ from typing import Callable
 from app_logging import get_logger
 from paths import app_dir, data_root
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.0.1"
 GITHUB_REPO = "Kienan-Mengxi/bazaar-skin-manager-lite"
 GITHUB_WEB_BASE = "https://github.com"
 GITHUB_RELEASES_PAGE = f"{GITHUB_WEB_BASE}/{GITHUB_REPO}/releases"
@@ -323,6 +323,25 @@ def _parse_human_size(text: str) -> int:
     return int(round(val * mult))
 
 
+_ALLOWED_RELEASE_HOSTS = frozenset(
+    {
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+    }
+)
+
+
+def _validate_release_url(url: str) -> str:
+    """Validate that a release download URL uses HTTPS on an official GitHub host."""
+    text = str(url or "").strip()
+    parsed = urllib.parse.urlparse(text)
+    host = (parsed.hostname or "").casefold()
+    if parsed.scheme.lower() != "https" or host not in _ALLOWED_RELEASE_HOSTS:
+        raise RuntimeError(f"不受信任的更新下载地址（仅允许官方 GitHub HTTPS 源）：{text}")
+    return text
+
+
 def parse_expanded_assets_html(assets_html: str) -> tuple[str | None, str | None, int]:
     """Parse GitHub's /releases/expanded_assets/<tag> HTML for the EXE download link & size."""
     matches = re.findall(
@@ -342,6 +361,10 @@ def parse_expanded_assets_html(assets_html: str) -> tuple[str | None, str | None
         download_url = f"{GITHUB_WEB_BASE}{chosen_href}"
     else:
         download_url = chosen_href
+    try:
+        download_url = _validate_release_url(download_url)
+    except RuntimeError:
+        return None, None, 0
     asset_name = urllib.parse.unquote(download_url.rsplit("/", 1)[-1])
 
     # Try to pick approximate size near the matched href in the same <li>
@@ -453,6 +476,23 @@ def _check_latest_via_web(
     except Exception as exc:
         get_logger().info("读取 Release 网页日志失败: %s", exc)
 
+    expected_sha = extract_sha256_from_notes(body)
+    if not expected_sha:
+        # Fallback to GitHub REST API so a transient HTML fetch failure never
+        # silently drops the release SHA-256 verification checksum.
+        try:
+            api_info = _check_latest_via_api(
+                current_version=current_version,
+                timeout=timeout,
+            )
+            if api_info.tag_name == tag:
+                if api_info.expected_sha256:
+                    expected_sha = api_info.expected_sha256
+                if not body and api_info.body:
+                    body = api_info.body
+        except Exception as exc:
+            get_logger().info("回退 GitHub API 获取 Release SHA-256 失败: %s", exc)
+
     return ReleaseUpdateInfo(
         tag_name=tag,
         version=version,
@@ -462,7 +502,7 @@ def _check_latest_via_web(
         asset_name=asset_name,
         download_url=download_url,
         asset_size=asset_size,
-        expected_sha256=extract_sha256_from_notes(body),
+        expected_sha256=expected_sha,
         is_newer=True,
     )
 
@@ -623,8 +663,13 @@ def download_release_exe(
     final_path = dest_dir / exe_filename
     part_path = dest_dir / f"{exe_filename}.part"
 
+    safe_download_url = _validate_release_url(info.download_url)
+    if not info.expected_sha256:
+        raise RuntimeError(
+            "当前更新版本缺少 SHA-256 校验值，为保证安全已中止自动更新，请前往 GitHub 页面手动下载。"
+        )
     req = urllib.request.Request(
-        info.download_url,
+        safe_download_url,
         headers={"User-Agent": _USER_AGENT},
         method="GET",
     )
@@ -762,7 +807,7 @@ def launch_self_replace_updater(
     pids_literal = ", ".join(str(p) for p in wait_pids)
 
     relaunch_block = (
-        'Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)\r\n'
+        '    Start-Process -FilePath $dst -WorkingDirectory (Split-Path -Parent $dst)\r\n'
         if relaunch
         else ""
     )
@@ -815,10 +860,10 @@ def launch_self_replace_updater(
         "    }\r\n"
         "    Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n"
         "    Get-ChildItem -LiteralPath (Split-Path -Parent $src) -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.exe', '.part') } | Remove-Item -Force -ErrorAction SilentlyContinue\r\n"
+        f"{relaunch_block}"
         "} else {\r\n"
         "    Write-UpdLog 'Failed to replace EXE after retries.'\r\n"
         "}\r\n"
-        f"{relaunch_block}"
         "Remove-Item -LiteralPath $self -Force -ErrorAction SilentlyContinue\r\n"
     )
     script_path.write_text(script, encoding="utf-8-sig")

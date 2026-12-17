@@ -25,6 +25,7 @@ from bazaar_skin_manager import (
     SCENE_PLACEMENT_KEYS,
     SPINE_TRIGGER_CONFIG_FILENAME,
     GameInstall,
+    IncrementalFallbackError,
     atomic_write_text,
     bepinex_status,
     bootstrap_owned_skin_sync,
@@ -32,12 +33,16 @@ from bazaar_skin_manager import (
     detect_installs,
     existing_install_record,
     explicit_install,
+    fingerprint,
     inspect_external_manager,
     installation_diagnostics,
+    native_patch_specs,
+    native_patch_target,
     normalize_scene_placements,
     owned_skin_sync_runtime_ready,
     preferred_game_install,
     restore_external_manager,
+    serialized_json,
     sha256_file,
     uninstall,
     validate_pack,
@@ -48,6 +53,7 @@ from mod_studio_core import (
     _retarget_audio_manifest_payload,
     _safe_extract,
     _single_pack_root,
+    compute_slot_input_sha256,
 )
 from native_skins import (
     NativeSkinEntry,
@@ -171,9 +177,22 @@ class GameStatus:
     deployed: bool
     deployed_pack_ids: tuple[str, ...] = ()
     deployed_pack_names: tuple[str, ...] = ()
+    deployed_adapter_ids: tuple[str, ...] = ()
+    deployed_game_dir_changed: bool = False
     external_manager_conflict: bool = False
     game_update_detected: bool = False
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class DeployPlan:
+    total_slots: int
+    incremental: bool
+    to_install: tuple[tuple[str, str], ...] = ()
+    to_skip: tuple[tuple[str, str], ...] = ()
+    removed_adapter_ids: tuple[str, ...] = ()
+    co_resident_adapter_ids: tuple[str, ...] = ()
+    full_reinstall_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -182,6 +201,10 @@ class DeployResult:
     warnings: list[str] = field(default_factory=list)
     bepinex_installed_now: bool = False
     bepinex_version: str | None = None
+    updated_packs: list[str] = field(default_factory=list)
+    skipped_packs: list[str] = field(default_factory=list)
+    removed_count: int = 0
+    incremental: bool = False
 
 
 def is_game_running() -> bool:
@@ -193,11 +216,12 @@ def is_game_running() -> bool:
             ["tasklist", "/FI", "IMAGENAME eq TheBazaar.exe", "/NH"],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=5,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
         return "thebazaar.exe" in (proc.stdout or "").lower()
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         return False
 
 
@@ -495,7 +519,16 @@ class LiteSkinService:
             game=game,
         )
         deployed = bool(diagnostics.get("installed"))
-        deployed_map, deployed_names, _deployed_adapters = self._deployed_pack_map()
+        deployed_map, deployed_names, deployed_adapters = self._deployed_pack_map()
+        all_deployed_aids_seen: set[str] = set()
+        all_deployed_aids: list[str] = []
+        for aid_tuple in deployed_adapters.values():
+            for aid_val in aid_tuple:
+                if aid_val and aid_val.casefold() not in all_deployed_aids_seen:
+                    all_deployed_aids_seen.add(aid_val.casefold())
+                    all_deployed_aids.append(aid_val)
+        prev_rec = existing_install_record() if deployed else None
+        prev_rec_dir = str(((prev_rec or {}).get("game") or {}).get("game_dir") or "").strip()
 
         if game is None:
             return GameStatus(
@@ -507,6 +540,7 @@ class LiteSkinService:
                 deployed=deployed,
                 deployed_pack_ids=tuple(sorted(deployed_map.keys())),
                 deployed_pack_names=tuple(deployed_names),
+                deployed_adapter_ids=tuple(all_deployed_aids),
                 error="未自动检测到 Steam 版《The Bazaar》，请点击「更改目录」手动选择游戏文件夹。",
             )
 
@@ -550,6 +584,13 @@ class LiteSkinService:
             diagnostics.get("update_required") or checks.get("game_update_detected")
         )
 
+        game_dir_changed = bool(
+            deployed
+            and prev_rec_dir
+            and str(Path(prev_rec_dir).resolve()).casefold()
+            != str(game.game_dir.resolve()).casefold()
+        )
+
         return GameStatus(
             found=True,
             game_dir=game.game_dir,
@@ -559,6 +600,8 @@ class LiteSkinService:
             deployed=deployed,
             deployed_pack_ids=tuple(sorted(deployed_map.keys())),
             deployed_pack_names=tuple(deployed_names),
+            deployed_adapter_ids=tuple(all_deployed_aids),
+            deployed_game_dir_changed=game_dir_changed,
             external_manager_conflict=external_conflict,
             game_update_detected=game_update_detected,
         )
@@ -1181,7 +1224,7 @@ class LiteSkinService:
 
         ws.state["source_zip_sha256"] = sha256_file(archive).lower()
         deployed_map, _, deployed_adapters = self._deployed_pack_map()
-        if existing_ws is not None and (
+        if (
             pack_id.casefold() in deployed_map
             or (existing_old_id and existing_old_id.casefold() in deployed_map)
         ):
@@ -1608,6 +1651,44 @@ class LiteSkinService:
         except OSError as exc:
             get_logger().warning("Could not live-sync bazaar-spine-triggers.cfg: %s", exc)
             return False
+
+        # Persist live-synced pvp_animation & scene_placements back into
+        # install-manifest.json so subsequent incremental deploys keep them.
+        try:
+            manifest_path = manager_root() / "install-manifest.json"
+            if manifest_path.is_file() and isinstance(record.get("spine_replacements"), list):
+                manifest_dirty = False
+                for sr in record["spine_replacements"]:
+                    sr_pfx = spine_record_prefix(sr)
+                    if not sr_pfx:
+                        continue
+                    new_pvp = rules.get(sr_pfx, "")
+                    if str(sr.get("pvp_animation") or "") != new_pvp:
+                        if new_pvp:
+                            sr["pvp_animation"] = new_pvp
+                        else:
+                            sr.pop("pvp_animation", None)
+                        manifest_dirty = True
+                    new_scenes = {
+                        sk: scfg
+                        for (rpfx, sk), scfg in scene_rules.items()
+                        if rpfx.casefold() == sr_pfx.casefold()
+                    }
+                    old_scenes = normalize_scene_placements(sr.get("scene_placements"))
+                    if old_scenes != new_scenes:
+                        if new_scenes:
+                            sr["scene_placements"] = new_scenes
+                        else:
+                            sr.pop("scene_placements", None)
+                        manifest_dirty = True
+                if manifest_dirty:
+                    atomic_write_text(manifest_path, serialized_json(record))
+        except Exception as exc:
+            get_logger().warning(
+                "Could not persist live-synced spine rules to install-manifest.json: %s",
+                exc,
+            )
+
         get_logger().info(
             "Live-synced bazaar-spine-triggers.cfg (prefixes=%d, scene_rules=%d, plugin_current=%s)",
             len(active_prefixes),
@@ -1767,49 +1848,13 @@ class LiteSkinService:
         cropped.save(dest, format="PNG")
 
         ws = StudioWorkspace.load(ws_dir)
-        sources = dict(ws.state.get("sources") or {})
-        sources["portrait_background"] = "assets/portrait_background.png"
-        ws.state["sources"] = sources
+        visual_slots = dict(ws.state.get("visual_slots") or {})
+        visual_slots["portrait_background"] = "assets/portrait_background.png"
+        ws.state["visual_slots"] = visual_slots
+        ws.state.pop("sources", None)
         ws.state["lite_settings_dirty"] = True
         ws.save()
-
-        # Sync mod.json & asset-index.json
-        mod_path = ws_dir / "mod.json"
-        if mod_path.is_file():
-            mod = json.loads(mod_path.read_text(encoding="utf-8-sig"))
-            vrs = list(mod.get("visual_replacements") or [])
-            if not any(isinstance(v, dict) and v.get("slot") == "portrait_background" for v in vrs):
-                bg_entry = {
-                    "slot": "portrait_background",
-                    "direct_only": True,
-                    "match_mode": "exact",
-                    "match_names": [],
-                    "file": "assets/portrait_background.png",
-                }
-                pg_idx = next(
-                    (i for i, v in enumerate(vrs) if isinstance(v, dict) and v.get("slot") == "portrait_gameplay"),
-                    -1,
-                )
-                if pg_idx >= 0:
-                    vrs.insert(pg_idx + 1, bg_entry)
-                else:
-                    vrs.append(bg_entry)
-                mod["visual_replacements"] = vrs
-                mod_path.write_text(json.dumps(mod, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-        idx_path = ws_dir / "asset-index.json"
-        if idx_path.is_file():
-            idx = json.loads(idx_path.read_text(encoding="utf-8-sig"))
-            files_map = idx.get("files") if isinstance(idx, dict) else None
-            if isinstance(files_map, dict):
-                raw_bytes = dest.read_bytes()
-                files_map["assets/portrait_background.png"] = {
-                    "sha256": sha256_file(dest),
-                    "size": len(raw_bytes),
-                }
-                idx["files"] = dict(sorted(files_map.items()))
-                idx_path.write_text(json.dumps(idx, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
+        ws.build_pack()
         return dest
 
     def generate_3d_animated_portrait(
@@ -1853,11 +1898,12 @@ class LiteSkinService:
                 progress_callback=progress_callback,
             )
 
-        # Update workspace state (studio.json)
-        sources = dict(ws.state.get("sources") or {})
-        sources["portrait_gameplay"] = "assets/portrait_gameplay.png"
-        sources["portrait_background"] = "assets/portrait_background.png"
-        ws.state["sources"] = sources
+        # Update workspace state (studio.json) & rebuild mod.json / asset-index.json cleanly
+        visual_slots = dict(ws.state.get("visual_slots") or {})
+        visual_slots["portrait_gameplay"] = "assets/portrait_gameplay.png"
+        visual_slots["portrait_background"] = "assets/portrait_background.png"
+        ws.state["visual_slots"] = visual_slots
+        ws.state.pop("sources", None)
         ws.state["portrait_animation"] = {
             "file": "assets/portrait_gameplay_anim.png",
             "cols": int(meta["cols"]),
@@ -1875,61 +1921,7 @@ class LiteSkinService:
         ws.state["lite_transforms"] = transforms
         ws.state["lite_settings_dirty"] = True
         ws.save()
-
-        # Sync mod.json
-        mod_path = ws_dir / "mod.json"
-        if mod_path.is_file():
-            mod = json.loads(mod_path.read_text(encoding="utf-8-sig"))
-            vrs = list(mod.get("visual_replacements") or [])
-            if not any(isinstance(v, dict) and v.get("slot") == "portrait_gameplay" for v in vrs):
-                vrs.insert(
-                    0,
-                    {
-                        "slot": "portrait_gameplay",
-                        "direct_only": True,
-                        "match_mode": "exact",
-                        "match_names": [],
-                        "file": "assets/portrait_gameplay.png",
-                    },
-                )
-            if not any(isinstance(v, dict) and v.get("slot") == "portrait_background" for v in vrs):
-                bg_entry = {
-                    "slot": "portrait_background",
-                    "direct_only": True,
-                    "match_mode": "exact",
-                    "match_names": [],
-                    "file": "assets/portrait_background.png",
-                }
-                pg_idx = next(
-                    (i for i, v in enumerate(vrs) if isinstance(v, dict) and v.get("slot") == "portrait_gameplay"),
-                    -1,
-                )
-                if pg_idx >= 0:
-                    vrs.insert(pg_idx + 1, bg_entry)
-                else:
-                    vrs.append(bg_entry)
-            mod["visual_replacements"] = vrs
-            mod["portrait_animation"] = dict(ws.state["portrait_animation"])
-            mod_path.write_text(json.dumps(mod, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-
-        # Sync asset-index.json
-        idx_path = ws_dir / "asset-index.json"
-        if idx_path.is_file():
-            idx = json.loads(idx_path.read_text(encoding="utf-8-sig"))
-            files_map = idx.get("files") if isinstance(idx, dict) else None
-            if isinstance(files_map, dict):
-                for rel, fp in (
-                    ("assets/portrait_gameplay.png", out_portrait),
-                    ("assets/portrait_background.png", out_bg),
-                    ("assets/portrait_gameplay_anim.png", out_anim),
-                ):
-                    if fp.is_file():
-                        files_map[rel] = {
-                            "sha256": sha256_file(fp),
-                            "size": fp.stat().st_size,
-                        }
-                idx["files"] = dict(sorted(files_map.items()))
-                idx_path.write_text(json.dumps(idx, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        ws.build_pack()
 
         get_logger().info(
             "Generated 3D animated portrait for %s (%dx%d=%d frames @ %.2ffps, scenic_bg=%s)",
@@ -2260,13 +2252,455 @@ class LiteSkinService:
 
     # ---- Deploy & Restore ------------------------------------------------
 
+    def _adapter_id_from_pack_record(self, entry: dict) -> str:
+        tgt = entry.get("target") or {}
+        hero = str(tgt.get("hero") or "").strip()
+        skin = str(tgt.get("skin") or "").strip()
+        if hero and skin:
+            rec = self._registry.find(hero, skin)
+            if rec is not None:
+                return rec.adapter_id
+        pack_dir = Path(str(entry.get("path") or ""))
+        mpath = pack_dir / "mod.json"
+        if mpath.is_file():
+            try:
+                manifest = json.loads(mpath.read_text(encoding="utf-8-sig"))
+                aid = str((manifest.get("adapter") or {}).get("id") or "").strip()
+                if aid:
+                    return aid
+            except (OSError, json.JSONDecodeError):
+                pass
+        return ""
+
+    def _bundles_for_slot(
+        self,
+        adapter_id: str,
+        adapter: AdapterRecord | None,
+        ws: StudioWorkspace | None,
+        installed_pack_dir: Path | None,
+        prev_spine: dict | None,
+        game: GameInstall,
+    ) -> set[str]:
+        """Return casefolded resolved paths of all Unity bundles touched by this slot."""
+        import spine_manager_core as smc
+
+        bundles: set[str] = set()
+        if prev_spine:
+            for item in prev_spine.get("deployed_bundles") or []:
+                t = str(item.get("target") or "").strip()
+                if t:
+                    bundles.add(str(Path(t).resolve()).casefold())
+
+        ws_has_spine = False
+        if ws is not None:
+            anim = ws.state.get("animation") or {}
+            ws_has_spine = (
+                anim.get("mode") == "spine"
+                and bool(anim.get("files"))
+                and smc.target_for_adapter_id(adapter_id) is not None
+            )
+
+        spine_target = smc.target_for_adapter_id(adapter_id) if (ws_has_spine or prev_spine) else None
+        suppressed_slots: set[str] = set()
+        if prev_spine:
+            suppressed_slots.update(
+                str(s) for s in (prev_spine.get("suppress_visual_slots") or ()) if s
+            )
+        if spine_target is not None:
+            for contract in smc._bundle_contracts(spine_target):
+                try:
+                    bpath = smc._bundle_path(game, contract)
+                    bundles.add(str(bpath.resolve()).casefold())
+                except Exception:
+                    pass
+            suppressed_slots.update(
+                str(s) for s in (getattr(spine_target, "suppress_visual_slots", ()) or ()) if s
+            )
+        if installed_pack_dir is not None and (installed_pack_dir / "mod.json").is_file():
+            try:
+                im = json.loads((installed_pack_dir / "mod.json").read_text(encoding="utf-8-sig"))
+                suppressed_slots.update(
+                    str(s) for s in ((im.get("animation") or {}).get("suppress_visual_slots") or ()) if s
+                )
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        if installed_pack_dir is not None and (installed_pack_dir / "mod.json").is_file():
+            try:
+                for spec in native_patch_specs(installed_pack_dir):
+                    if str(spec.get("slot") or "") in suppressed_slots:
+                        continue
+                    tpath = native_patch_target(game, spec["deployment"])
+                    bundles.add(str(tpath.resolve()).casefold())
+            except Exception:
+                pass
+
+        if adapter is not None and (ws is not None or installed_pack_dir is None):
+            ws_visuals = (ws.state.get("visual_slots") or {}) if ws is not None else None
+            for vr in (adapter.payload.get("visual_replacements") or []):
+                slot = str(vr.get("slot") or "")
+                if not slot or slot in suppressed_slots:
+                    continue
+                # If ws is None and installed_pack_dir is None (removed slot whose
+                # installed dir is missing), conservatively include every bundle
+                # declared by the adapter so shared bundles are never left dirty.
+                if ws_visuals is not None and slot not in ws_visuals:
+                    continue
+                dep_candidates = []
+                dep = vr.get("deployment")
+                if isinstance(dep, dict) and dep.get("target"):
+                    dep_candidates.append(dep)
+                for extra_dep in (vr.get("additional_deployments") or ()):
+                    if isinstance(extra_dep, dict) and extra_dep.get("target"):
+                        dep_candidates.append(extra_dep)
+                for d_item in dep_candidates:
+                    try:
+                        tpath = native_patch_target(game, d_item)
+                        bundles.add(str(tpath.resolve()).casefold())
+                    except Exception:
+                        pass
+        return bundles
+
+    def _compute_deploy_plan(
+        self,
+        slot_assignments: list[tuple[str, str]],
+        *,
+        game: GameInstall | None = None,
+        workspaces: dict[str, StudioWorkspace] | None = None,
+    ) -> tuple[DeployPlan, dict | None]:
+        """Compute incremental deploy plan and optional incremental_state for install_many.
+
+        Only unchanged, already-deployed slots whose installed files, backups, and
+        shared Unity bundles are clean will be skipped. Any slot sharing a Unity
+        bundle with a changed/added/removed slot is automatically promoted so
+        shared bundles are always patched consistently from their pristine backup.
+        """
+        import spine_manager_core as smc
+
+        if workspaces is None:
+            workspaces = self._load_workspaces()
+        if game is None:
+            game = self.resolve_game()
+
+        desired: list[tuple[str, str, StudioWorkspace | None, AdapterRecord | None]] = []
+        seen: set[str] = set()
+        for aid_raw, pid_raw in slot_assignments:
+            aid = str(aid_raw or "").strip()
+            pid = str(pid_raw or "").strip()
+            if not aid or not pid or aid.casefold() in seen:
+                continue
+            seen.add(aid.casefold())
+            desired.append((aid, pid, workspaces.get(pid), self._registry.find_by_id(aid)))
+
+        all_pairs = tuple((aid, pid) for aid, pid, _, _ in desired)
+        if not desired:
+            return DeployPlan(total_slots=0, incremental=False), None
+
+        def _full(reason: str) -> tuple[DeployPlan, None]:
+            return (
+                DeployPlan(
+                    total_slots=len(desired),
+                    incremental=False,
+                    to_install=all_pairs,
+                    to_skip=(),
+                    full_reinstall_reason=reason,
+                ),
+                None,
+            )
+
+        previous_record = existing_install_record()
+        if not previous_record:
+            return _full("首次安装")
+        if game is None or not game.complete:
+            return _full("游戏目录未就绪")
+        if previous_record.get("schema_version") != 4:
+            return _full("旧版安装记录需重建")
+        rec_dir = str((previous_record.get("game") or {}).get("game_dir") or "").strip()
+        if not rec_dir or str(Path(rec_dir).resolve()).casefold() != str(game.game_dir.resolve()).casefold():
+            return _full("游戏目录已变更")
+        prev_fp = previous_record.get("game_fingerprint") or {}
+        cur_fp = fingerprint(game)
+        if (
+            prev_fp.get("build_id") != cur_fp.get("build_id")
+            or (prev_fp.get("files") or {}) != (cur_fp.get("files") or {})
+        ):
+            return _full("检测到游戏版本已更新")
+        if not bepinex_status(game.game_dir).get("ready"):
+            return _full("需初始化 BepInEx")
+
+        prev_catalog = previous_record.get("native_catalog_patch")
+        if prev_catalog:
+            c_tgt = Path(str(prev_catalog.get("target") or ""))
+            c_bak = Path(str(prev_catalog.get("backup") or ""))
+            if not c_tgt.is_file() or not c_bak.is_file():
+                return _full("Addressables catalog 备份缺失")
+            # Fast detection if Steam Verify Integrity reset catalog.bin back to original
+            c_patched = str(prev_catalog.get("patched_sha256") or "").strip().lower()
+            if c_patched and sha256_file(c_tgt).lower() != c_patched:
+                return _full("检测到游戏 catalog.bin 已被外部重置（可能经过 Steam 校验）")
+
+        prev_packs_by_aid: dict[str, dict] = {}
+        for entry in previous_record.get("packs") or []:
+            aid = self._adapter_id_from_pack_record(entry)
+            if aid:
+                prev_packs_by_aid[aid.casefold()] = entry
+            else:
+                return _full("存在无法识别槽位的旧安装记录")
+
+        prev_spines_by_aid: dict[str, dict] = {}
+        for sp in previous_record.get("spine_replacements") or []:
+            aid = str(sp.get("adapter_id") or "").strip()
+            if aid:
+                prev_spines_by_aid[aid.casefold()] = sp
+
+        prev_np_by_target: dict[str, dict] = {}
+        for np_item in previous_record.get("native_patches") or []:
+            t = str(np_item.get("target") or "").strip()
+            if t:
+                # Ensure legacy manifests carry required catalog fields
+                if not all(
+                    np_item.get(k)
+                    for k in ("original_crc32", "patched_crc32", "original_sha256", "patched_sha256")
+                ):
+                    return _full("旧版安装记录缺少校验元数据，需重新安装")
+                prev_np_by_target[str(Path(t).resolve()).casefold()] = np_item
+
+        # Step 1: classify each desired slot as candidate-reusable vs dirty
+        reusable_aids: set[str] = set()
+        dirty_aids: set[str] = set()
+        desired_by_aid: dict[str, tuple[str, str, StudioWorkspace | None, AdapterRecord | None]] = {}
+        slot_bundles: dict[str, set[str]] = {}
+
+        for aid, pid, ws, adapter in desired:
+            aid_cf = aid.casefold()
+            desired_by_aid[aid_cf] = (aid, pid, ws, adapter)
+            prev_pack = prev_packs_by_aid.get(aid_cf)
+            prev_spine = prev_spines_by_aid.get(aid_cf)
+            prev_pack_dir = Path(str(prev_pack.get("path") or "")) if prev_pack else None
+
+            slot_bundles[aid_cf] = self._bundles_for_slot(
+                aid, adapter, ws, prev_pack_dir, prev_spine, game
+            )
+
+            if ws is None or adapter is None or prev_pack is None:
+                dirty_aids.add(aid_cf)
+                continue
+            if ws.state.get("lite_settings_dirty", False):
+                dirty_aids.add(aid_cf)
+                continue
+            src_pack = prev_pack.get("source_pack") or {}
+            prev_src_id = str(src_pack.get("id") or prev_pack.get("id") or "").strip()
+            if prev_src_id.casefold() != pid.casefold():
+                dirty_aids.add(aid_cf)
+                continue
+            prev_zip_sha = str(src_pack.get("source_zip_sha256") or "").strip().lower()
+            ws_zip_sha = str(ws.state.get("source_zip_sha256") or "").strip().lower()
+            if prev_zip_sha and ws_zip_sha and prev_zip_sha != ws_zip_sha:
+                dirty_aids.add(aid_cf)
+                continue
+            prev_slot_sha = str(src_pack.get("slot_input_sha256") or "").strip().lower()
+            if prev_slot_sha:
+                cur_slot_sha = compute_slot_input_sha256(ws, adapter).lower()
+                if prev_slot_sha != cur_slot_sha:
+                    dirty_aids.add(aid_cf)
+                    continue
+            if prev_pack_dir is None or not prev_pack_dir.is_dir() or not (prev_pack_dir / "mod.json").is_file():
+                dirty_aids.add(aid_cf)
+                continue
+
+            anim = ws.state.get("animation") or {}
+            ws_wants_spine = (
+                anim.get("mode") == "spine"
+                and bool(anim.get("files"))
+                and smc.target_for_adapter_id(aid) is not None
+            )
+            if ws_wants_spine and prev_spine is None:
+                dirty_aids.add(aid_cf)
+                continue
+            if not ws_wants_spine and prev_spine is not None:
+                dirty_aids.add(aid_cf)
+                continue
+
+            # Ensure every deployed Spine bundle & previously patched bundle for this slot is intact
+            required_bundles: set[str] = set()
+            if prev_spine:
+                for item in prev_spine.get("deployed_bundles") or []:
+                    t = str(item.get("target") or "").strip()
+                    if t:
+                        required_bundles.add(str(Path(t).resolve()).casefold())
+            for bkey in slot_bundles[aid_cf]:
+                if bkey in prev_np_by_target:
+                    required_bundles.add(bkey)
+
+            bundles_ok = True
+            for bkey in required_bundles:
+                np_item = prev_np_by_target.get(bkey)
+                if np_item is None:
+                    bundles_ok = False
+                    break
+                t_file = Path(str(np_item.get("target") or ""))
+                b_file = Path(str(np_item.get("backup") or ""))
+                if not t_file.is_file() or not b_file.is_file():
+                    bundles_ok = False
+                    break
+                rec_patched_sz = np_item.get("patched_size")
+                rec_orig_sz = np_item.get("original_size")
+                try:
+                    if rec_patched_sz is not None and t_file.stat().st_size != int(rec_patched_sz):
+                        bundles_ok = False
+                        break
+                    if rec_orig_sz is not None and b_file.stat().st_size != int(rec_orig_sz):
+                        bundles_ok = False
+                        break
+                except (OSError, TypeError, ValueError):
+                    bundles_ok = False
+                    break
+            if not bundles_ok:
+                dirty_aids.add(aid_cf)
+                continue
+
+            reusable_aids.add(aid_cf)
+
+        # Step 2: collect dirty bundles from removed slots, dirty slots, and unclaimed previous patches
+        removed_aids = [aid_cf for aid_cf in prev_packs_by_aid if aid_cf not in desired_by_aid]
+        dirty_bundles: set[str] = set()
+        for r_aid in removed_aids:
+            rp = prev_packs_by_aid[r_aid]
+            rp_dir = Path(str(rp.get("path") or ""))
+            dirty_bundles |= self._bundles_for_slot(
+                r_aid,
+                self._registry.find_by_id(r_aid),
+                None,
+                rp_dir if rp_dir.is_dir() else None,
+                prev_spines_by_aid.get(r_aid),
+                game,
+            )
+        for d_aid in dirty_aids:
+            dirty_bundles |= slot_bundles.get(d_aid, set())
+
+        # Fixed-point closure: any reusable slot sharing a bundle with dirty_bundles must also rebuild
+        co_resident_aids: list[str] = []
+        changed = True
+        while changed:
+            changed = False
+            for aid_cf in list(reusable_aids):
+                if slot_bundles.get(aid_cf, set()) & dirty_bundles:
+                    reusable_aids.remove(aid_cf)
+                    dirty_aids.add(aid_cf)
+                    co_resident_aids.append(desired_by_aid[aid_cf][0])
+                    dirty_bundles |= slot_bundles.get(aid_cf, set())
+                    changed = True
+
+        # Any previous native patch not owned by any reusable slot must be restored/reconciled
+        reusable_bundles: set[str] = set()
+        for aid_cf in reusable_aids:
+            reusable_bundles |= slot_bundles.get(aid_cf, set())
+        for bkey in prev_np_by_target:
+            if bkey not in reusable_bundles:
+                dirty_bundles.add(bkey)
+
+        if not reusable_aids:
+            return _full("所有绑定槽位均需重新安装")
+
+        to_install_pairs = tuple(
+            (aid, pid) for aid, pid, _, _ in desired if aid.casefold() in dirty_aids
+        )
+        to_skip_pairs = tuple(
+            (aid, pid) for aid, pid, _, _ in desired if aid.casefold() in reusable_aids
+        )
+        kept_pack_records = [
+            prev_packs_by_aid[aid.casefold()] for aid, _ in to_skip_pairs
+        ]
+        kept_spine_replacements: list[dict] = []
+        for aid, _ in to_skip_pairs:
+            aid_cf = aid.casefold()
+            if aid_cf not in prev_spines_by_aid:
+                continue
+            sp_copy = json.loads(json.dumps(prev_spines_by_aid[aid_cf]))
+            _, _, ws_cur, _ = desired_by_aid[aid_cf]
+            if ws_cur is not None:
+                anim_cur = ws_cur.state.get("animation") or {}
+                plc_cur = anim_cur.get("placement") or {}
+                pvp_cur = str(plc_cur.get("pvp_animation") or "").strip()
+                if pvp_cur and pvp_cur != "idle":
+                    sp_copy["pvp_animation"] = pvp_cur
+                else:
+                    sp_copy.pop("pvp_animation", None)
+                scenes_cur = normalize_scene_placements(anim_cur.get("scene_placements"))
+                if scenes_cur:
+                    sp_copy["scene_placements"] = scenes_cur
+                else:
+                    sp_copy.pop("scene_placements", None)
+            kept_spine_replacements.append(sp_copy)
+        kept_native_patches = [
+            np_item
+            for bkey, np_item in prev_np_by_target.items()
+            if bkey not in dirty_bundles
+        ]
+        dirty_native_patches = [
+            np_item
+            for bkey, np_item in prev_np_by_target.items()
+            if bkey in dirty_bundles
+        ]
+        removed_pack_paths = [
+            str(entry.get("path") or "")
+            for aid_cf, entry in prev_packs_by_aid.items()
+            if aid_cf not in reusable_aids and entry.get("path")
+        ]
+        removed_display_aids = tuple(
+            self._adapter_id_from_pack_record(prev_packs_by_aid[aid_cf]) or aid_cf
+            for aid_cf in removed_aids
+        )
+
+        plan = DeployPlan(
+            total_slots=len(desired),
+            incremental=True,
+            to_install=to_install_pairs,
+            to_skip=to_skip_pairs,
+            removed_adapter_ids=removed_display_aids,
+            co_resident_adapter_ids=tuple(co_resident_aids),
+        )
+        incremental_state = {
+            "kept_pack_records": kept_pack_records,
+            "kept_spine_replacements": kept_spine_replacements,
+            "kept_native_patches": kept_native_patches,
+            "dirty_native_patches": dirty_native_patches,
+            "removed_pack_paths": removed_pack_paths,
+            "previous_catalog_patch": prev_catalog,
+        }
+        return plan, incremental_state
+
+    def plan_deploy_slots(
+        self, slot_assignments: list[tuple[str, str]]
+    ) -> DeployPlan:
+        """Preview which slots will be installed/reinstalled vs skipped as already installed."""
+        plan, _ = self._compute_deploy_plan(slot_assignments)
+        return plan
+
+    def _format_pack_record_label(self, entry: dict) -> str:
+        src = entry.get("source_pack") or {}
+        tgt = entry.get("target") or {}
+        hero = str(tgt.get("hero") or "")
+        skin = str(tgt.get("skin") or "")
+        rec = self._registry.find(hero, skin) if hero and skin else None
+        slot_disp = (
+            self.slot_display_name(rec.adapter_id)
+            if rec is not None
+            else (self.hero_display_name(hero) if hero else "")
+        )
+        pname = str(src.get("name") or entry.get("id") or "")
+        return f"{slot_disp} ← {pname}" if slot_disp else pname
+
     def deploy_slots(
         self, slot_assignments: list[tuple[str, str]]
     ) -> DeployResult:
         """Deploy explicit (adapter_id, pack_id) slot bindings.
 
         Supports both multiple native skins on the same hero AND the same skin pack
-        bound to multiple heroes or multiple skins simultaneously.
+        bound to multiple heroes or multiple skins simultaneously. When an existing
+        healthy deployment is present, already-installed clean slots are skipped and
+        only slots needing install/reinstall (plus co-resident shared-bundle slots)
+        are deployed.
         """
         if is_game_running():
             raise RuntimeError("检测到《The Bazaar》正在运行，请先完全关闭游戏后再安装。")
@@ -2276,7 +2710,8 @@ class LiteSkinService:
             raise RuntimeError("未定位到有效的《The Bazaar》游戏目录，请先选择游戏文件夹。")
 
         workspaces = self._load_workspaces()
-        assignments: list[tuple[StudioWorkspace, dict]] = []
+        assignments_by_aid: dict[str, tuple[StudioWorkspace, dict]] = {}
+        all_assignments: list[tuple[StudioWorkspace, dict]] = []
         seen_adapters: set[str] = set()
 
         for adapter_id, pack_id in slot_assignments:
@@ -2296,50 +2731,119 @@ class LiteSkinService:
                 )
             seen_adapters.add(aid.casefold())
             target_payload = dict(adapter.payload.get("target") or {})
-            assignments.append((ws, target_payload))
+            pair = (ws, target_payload)
+            assignments_by_aid[aid.casefold()] = pair
+            all_assignments.append(pair)
 
-        if not assignments:
+        if not all_assignments:
             raise RuntimeError("请先为至少一个角色皮肤槽位绑定皮肤。")
 
-        result = StudioWorkspace.deploy_assignments(
-            assignments,
-            game_dir=game.game_dir,
-            pvp_player_only=self.pvp_player_only,
-            scene_auto_normalize=self.scene_auto_normalize,
+        plan, incremental_state = self._compute_deploy_plan(
+            slot_assignments, game=game, workspaces=workspaces
         )
-        # Clear pending-reinstall dirty markers for every installed workspace
+        used_incremental = False
+        if plan.incremental and incremental_state is not None:
+            dirty_assignments = [
+                assignments_by_aid[aid.casefold()]
+                for aid, _pid in plan.to_install
+                if aid.casefold() in assignments_by_aid
+            ]
+            try:
+                result = StudioWorkspace.deploy_assignments(
+                    dirty_assignments,
+                    game_dir=game.game_dir,
+                    pvp_player_only=self.pvp_player_only,
+                    scene_auto_normalize=self.scene_auto_normalize,
+                    incremental_state=incremental_state,
+                )
+                used_incremental = True
+            except IncrementalFallbackError as exc:
+                get_logger().warning(
+                    "Incremental deploy precondition failed (%s); falling back to full install.",
+                    exc,
+                )
+                result = StudioWorkspace.deploy_assignments(
+                    all_assignments,
+                    game_dir=game.game_dir,
+                    pvp_player_only=self.pvp_player_only,
+                    scene_auto_normalize=self.scene_auto_normalize,
+                )
+        else:
+            result = StudioWorkspace.deploy_assignments(
+                all_assignments,
+                game_dir=game.game_dir,
+                pvp_player_only=self.pvp_player_only,
+                scene_auto_normalize=self.scene_auto_normalize,
+            )
+
+        # Clear pending-reinstall dirty markers only for workspaces whose slots
+        # actually succeeded without native/Spine deployment failure warnings.
+        raw_warnings = [str(w or "") for w in (result.get("deployment_warnings") or [])]
+        failed_hints_lower = [
+            w.lower()
+            for w in raw_warnings
+            if any(
+                k in w
+                for k in (
+                    "kept their current visuals",
+                    "kept their originals",
+                    "Prepared native slots were skipped",
+                    "Previous native transaction was kept",
+                )
+            )
+        ]
         cleaned_ws: set[int] = set()
-        for ws, _target in assignments:
+        for ws, target_payload in all_assignments:
             if id(ws) in cleaned_ws:
                 continue
             cleaned_ws.add(id(ws))
-            if ws.state.get("lite_settings_dirty"):
+            if not ws.state.get("lite_settings_dirty"):
+                continue
+            hero_tok = str(target_payload.get("hero") or "").strip().lower()
+            skin_tok = str(target_payload.get("skin_name_contains") or "").strip().lower()
+            had_failure = any(
+                "prepared native slots were skipped" in w
+                or "previous native transaction was kept" in w
+                or (hero_tok and f"({hero_tok})" in w)
+                or (skin_tok and skin_tok in w)
+                for w in failed_hints_lower
+            )
+            if not had_failure:
                 ws.state["lite_settings_dirty"] = False
                 ws.save()
         bep = result.get("bepinex") or {}
-        deployed_names = []
-        for p in result.get("packs") or []:
-            src = p.get("source_pack") or {}
-            tgt = p.get("target") or {}
-            hero = str(tgt.get("hero") or "")
-            skin = str(tgt.get("skin") or "")
-            rec = self._registry.find(hero, skin) if hero and skin else None
-            slot_disp = (
-                self.slot_display_name(rec.adapter_id)
-                if rec is not None
-                else (self.hero_display_name(hero) if hero else "")
-            )
-            pname = str(src.get("name") or p.get("id") or "")
-            deployed_names.append(f"{slot_disp} ← {pname}" if slot_disp else pname)
+        deployed_names = [
+            self._format_pack_record_label(p) for p in (result.get("packs") or [])
+        ]
+        if used_incremental:
+            skipped_aids = {aid.casefold() for aid, _ in plan.to_skip}
+            updated_names: list[str] = []
+            skipped_names: list[str] = []
+            for p, lbl in zip(result.get("packs") or [], deployed_names):
+                aid_cf = self._adapter_id_from_pack_record(p).casefold()
+                if aid_cf in skipped_aids:
+                    skipped_names.append(lbl)
+                else:
+                    updated_names.append(lbl)
+            removed_count = len(plan.removed_adapter_ids)
+        else:
+            updated_names = list(deployed_names)
+            skipped_names = []
+            removed_count = 0
+
         translated_warnings = [
             translate_runtime_warning(w)
             for w in (result.get("deployment_warnings") or [])
             if str(w or "").strip()
         ]
         get_logger().info(
-            "Installed %d skin pack(s): %s (warnings=%d)",
+            "Installed %d skin pack(s) [incremental=%s updated=%d skipped=%d removed=%d]: %s (warnings=%d)",
             len(deployed_names),
-            ", ".join(deployed_names),
+            used_incremental,
+            len(updated_names),
+            len(skipped_names),
+            removed_count,
+            ", ".join(updated_names if used_incremental else deployed_names),
             len(translated_warnings),
         )
         return DeployResult(
@@ -2347,6 +2851,10 @@ class LiteSkinService:
             warnings=translated_warnings,
             bepinex_installed_now=bool(bep.get("installed_by_manager")),
             bepinex_version=bep.get("version"),
+            updated_packs=updated_names,
+            skipped_packs=skipped_names,
+            removed_count=removed_count,
+            incremental=used_incremental,
         )
 
     def deploy_packs(self, pack_ids: list[str]) -> DeployResult:
@@ -2378,7 +2886,19 @@ class LiteSkinService:
         if is_game_running():
             raise RuntimeError("检测到《The Bazaar》正在运行，请先完全关闭游戏后再还原。")
         diagnostics = installation_diagnostics(deep_verify=False)
+        self.last_undeploy_warnings: list[str] = []
         removed = uninstall() if diagnostics.get("installed") else []
+        warn_file = manager_root() / "last-uninstall-warnings.json"
+        if warn_file.is_file():
+            try:
+                raw = json.loads(warn_file.read_text(encoding="utf-8-sig"))
+                if isinstance(raw, list):
+                    self.last_undeploy_warnings = [str(x) for x in raw if str(x).strip()]
+                elif isinstance(raw, dict):
+                    items = raw.get("warnings") or []
+                    self.last_undeploy_warnings = [str(x) for x in items if str(x).strip()]
+            except (OSError, json.JSONDecodeError):
+                pass
         # Unequip all left-side hero slots back to the right-side skin library
         self.unassign_all_packs()
         return removed

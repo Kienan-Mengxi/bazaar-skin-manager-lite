@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -169,17 +170,40 @@ def _single(items: list, description: str):
 def _safe_extract(archive: Path, destination: Path) -> None:
     if archive.stat().st_size > MAX_ARCHIVE_BYTES:
         raise ValueError("Spine archive exceeds the compressed size limit.")
-    extracted = 0
+    declared = 0
+    written_total = 0
     destination = destination.resolve()
+    destination.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive) as source:
+        entries: list[tuple[zipfile.ZipInfo, Path]] = []
         for info in source.infolist():
-            extracted += int(info.file_size)
-            if extracted > MAX_EXTRACTED_BYTES:
+            mode = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode):
+                raise ValueError(f"Archive contains a symlink entry: {info.filename}")
+            declared += max(0, int(info.file_size))
+            if declared > MAX_EXTRACTED_BYTES:
                 raise ValueError("Spine archive exceeds the extraction size limit.")
-            target = (destination / info.filename).resolve()
+            normalized = info.filename.replace("\\", "/")
+            if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+                raise ValueError(f"Unsafe archive path: {info.filename}")
+            target = (destination / normalized).resolve()
             if target != destination and destination not in target.parents:
                 raise ValueError(f"Unsafe archive path: {info.filename}")
-        source.extractall(destination)
+            entries.append((info, target))
+        for info, target in entries:
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with source.open(info, "r") as src_f, target.open("wb") as dst_f:
+                while True:
+                    chunk = src_f.read(65536)
+                    if not chunk:
+                        break
+                    written_total += len(chunk)
+                    if written_total > MAX_EXTRACTED_BYTES:
+                        raise ValueError("Spine archive exceeds the extraction size limit.")
+                    dst_f.write(chunk)
 
 
 def atlas_scale(text: str) -> float:
@@ -574,6 +598,7 @@ _HERO_CN_NAMES: dict[str, str] = {
     "Stelle": "Stelle（斯黛拉）",
     "Jules": "Jules（朱尔斯）",
     "Karnok": "Karnok（卡洛克）",
+    "Hero8": "The Dragons（双龙）",
 }
 
 
@@ -1217,9 +1242,20 @@ def patch_bundle(
                 actual_prefix,
                 orig_export_dir / actual_prefix,
             )
-        _x, _y, original_width, original_height = _binary_bounds(
-            environment, actual_prefix, hero_label=target.hero or target.adapter_id
-        )
+        try:
+            _x, _y, original_width, original_height = _binary_bounds(
+                environment, actual_prefix, hero_label=target.hero or target.adapter_id
+            )
+        except StaleModdedBundleError:
+            raise
+        except Exception as bounds_err:
+            LOGGER.warning(
+                "Could not parse original .skel bounds for %s (%s); continuing with universal scale: %s",
+                actual_prefix,
+                target.adapter_id,
+                bounds_err,
+            )
+            original_width, original_height = 0.0, 0.0
         _original_atlas_item, original_atlas = _named(
             environment, "TextAsset", actual_prefix + ".atlas"
         )
@@ -1695,6 +1731,7 @@ def prune_spine_bundle_cache(
     )
     keep_floor = max(SPINE_BUNDLE_CACHE_MAX_ENTRIES, int(min_entries))
     total_bytes = 0
+    referenced_source_shas: set[str] = set()
     for idx, meta_path in enumerate(metas):
         bundle_path = meta_path.with_suffix(".bundle")
         entry_bytes = 0
@@ -1707,6 +1744,13 @@ def prune_spine_bundle_cache(
             pass
         if idx < keep_floor and (total_bytes + entry_bytes <= max_bytes or idx < min_entries):
             total_bytes += entry_bytes
+            try:
+                m_data = json.loads(meta_path.read_text(encoding="utf-8"))
+                src_sha = str(m_data.get("source_sha256") or "").strip().lower()
+                if src_sha:
+                    referenced_source_shas.add(src_sha)
+            except (OSError, json.JSONDecodeError):
+                pass
             continue
         for candidate in (meta_path, bundle_path):
             try:
@@ -1714,6 +1758,12 @@ def prune_spine_bundle_cache(
                     candidate.unlink()
             except OSError:
                 pass
+    # Also prune orphan orig/<source_sha256>/ subdirectories not referenced by surviving entries
+    orig_root = target_dir / "orig"
+    if orig_root.is_dir():
+        for child in orig_root.iterdir():
+            if child.is_dir() and child.name.lower() not in referenced_source_shas:
+                shutil.rmtree(child, ignore_errors=True)
 
 
 def _prune_spine_bundle_cache(cache_dir: Path) -> None:
@@ -1725,6 +1775,7 @@ def prepare_spine_native_patches(
     game: GameInstall,
     staging: Path,
     prepared: list[dict],
+    source_override_by_target: dict[str, Path] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     combined = list(prepared)
     by_target = {
@@ -1758,7 +1809,13 @@ def prepare_spine_native_patches(
                 original_crc32 = str(current["original_crc32"])
                 backup = Path(current["backup"])
             else:
-                source = target_path
+                override_source = (
+                    (source_override_by_target or {}).get(
+                        str(target_path.resolve()).casefold()
+                    )
+                    or (source_override_by_target or {}).get(key)
+                )
+                source = Path(override_source) if override_source is not None else target_path
                 original_sha256 = sha256_file(source)
                 # Mirror prepare_native_patches_many compatibility mode: when
                 # Steam updates the game to a newer build, bundle hashes change
@@ -1856,7 +1913,7 @@ def prepare_spine_native_patches(
                     "patched_sha256": result["output_sha256"],
                     "original_crc32": original_crc32,
                     "patched_crc32": patched_crc32,
-                    "original_size": target_path.stat().st_size,
+                    "original_size": source.stat().st_size,
                     "patched_size": output.stat().st_size,
                     "staged": str(output),
                     "asset_names": [prefix],

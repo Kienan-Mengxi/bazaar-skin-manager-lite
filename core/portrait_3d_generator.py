@@ -297,18 +297,23 @@ def generate_3d_portrait_assets(
     except Exception:
         gl_renderer = None
 
+    from spine_static_preview import _unpremultiply_rgba, render_pose_pil
+
+    pil_fallback_pages: list[Image.Image] | None = None
+
     def _render_frame_at(
         t: float,
         size: int,
         allowed: set[str] | None,
     ) -> Image.Image:
+        nonlocal pil_fallback_pages
         scale_ratio = size / 1024.0
         rx = rx_1024 * scale_ratio
         ry = ry_1024 * scale_ratio
         ppu = ppu_1024 * scale_ratio
         if gl_renderer is not None:
             evaluated = runtime.evaluate_frame(chosen_anim, t, loop=True, allowed_slots=allowed)
-            return gl_renderer.render_viewport(
+            raw_img = gl_renderer.render_viewport(
                 evaluated,
                 size,
                 size,
@@ -317,14 +322,26 @@ def generate_3d_portrait_assets(
                 pixels_per_spine_unit=ppu,
                 clear_rgba=(0.0, 0.0, 0.0, 0.0),
             )
+            # Transparent FBO blending (clear=(0,0,0,0), dst=(1-a)) always yields
+            # premultiplied RGB; convert back to straight alpha for PIL & Unity Sprites/Default.
+            return _unpremultiply_rgba(raw_img)
         # Software PIL fallback (works even headless / without GPU)
-        from spine_static_preview import render_pose_pil
+        if pil_fallback_pages is None:
+            pil_fallback_pages = []
+            for page in runtime.pages:
+                with Image.open(page.path) as loaded:
+                    pim = loaded.convert("RGBA")
+                if page.pma:
+                    pim = _unpremultiply_rgba(pim)
+                pil_fallback_pages.append(pim)
 
         pose = render_pose_pil(
             runtime,
             animation=chosen_anim,
             time=t,
             pixels_per_spine_unit=max(0.25, ppu),
+            allowed_slots=allowed,
+            preloaded_pages_pil=pil_fallback_pages,
         )
         canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         ratio = ppu / max(pose.pixels_per_spine_unit, 1e-6)

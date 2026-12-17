@@ -115,29 +115,9 @@ def calculate_preview_metrics(
 
 
 def _unpremultiply_rgba(image: Image.Image) -> Image.Image:
-    """Convert premultiplied-alpha RGBA page into straight-alpha RGBA for PIL compositing."""
-    r, g, b, a = image.split()
-    a_bytes = a.tobytes()
-    r_bytes = bytearray(r.tobytes())
-    g_bytes = bytearray(g.tobytes())
-    b_bytes = bytearray(b.tobytes())
-    for i, av in enumerate(a_bytes):
-        if 0 < av < 255:
-            rv = (r_bytes[i] * 255) // av
-            gv = (g_bytes[i] * 255) // av
-            bv = (b_bytes[i] * 255) // av
-            r_bytes[i] = 255 if rv > 255 else rv
-            g_bytes[i] = 255 if gv > 255 else gv
-            b_bytes[i] = 255 if bv > 255 else bv
-    return Image.merge(
-        "RGBA",
-        (
-            Image.frombytes("L", image.size, bytes(r_bytes)),
-            Image.frombytes("L", image.size, bytes(g_bytes)),
-            Image.frombytes("L", image.size, bytes(b_bytes)),
-            a,
-        ),
-    )
+    """Convert premultiplied-alpha RGBA image into straight-alpha RGBA (C-accelerated via Pillow RGBa)."""
+    rgba = image.convert("RGBA") if image.mode != "RGBA" else image
+    return Image.frombytes("RGBa", rgba.size, rgba.tobytes()).convert("RGBA")
 
 
 def _atlas_region_image(page: Image.Image, region: AtlasRegion) -> Image.Image:
@@ -242,21 +222,26 @@ def render_pose_pil(
     animation: str | None = None,
     time: float = 0.0,
     pixels_per_spine_unit: float = 1.0,
+    allowed_slots: set[str] | None = None,
+    preloaded_pages_pil: list[Image.Image] | None = None,
 ) -> RenderedPose:
     """Accurate pure-PIL fallback renderer using SpineSkeletonRuntime."""
     anim = animation if animation is not None else default_preview_animation(runtime.animation_names)
-    evaluated = runtime.evaluate_frame(anim, time, loop=True)
+    evaluated = runtime.evaluate_frame(anim, time, loop=True, allowed_slots=allowed_slots)
     if not evaluated.draw_items:
         raise RuntimeError("The Spine pose contains no renderable attachments.")
 
-    # Load and unpremultiply atlas pages once
-    pages_pil: list[Image.Image] = []
-    for page in runtime.pages:
-        with Image.open(page.path) as loaded:
-            im = loaded.convert("RGBA")
-        if page.pma:
-            im = _unpremultiply_rgba(im)
-        pages_pil.append(im)
+    # Load and unpremultiply atlas pages once (or reuse caller-cached pages)
+    if preloaded_pages_pil is not None:
+        pages_pil = preloaded_pages_pil
+    else:
+        pages_pil = []
+        for page in runtime.pages:
+            with Image.open(page.path) as loaded:
+                im = loaded.convert("RGBA")
+            if page.pma:
+                im = _unpremultiply_rgba(im)
+            pages_pil.append(im)
 
     min_x, min_y, max_x, max_y = (
         evaluated.min_x,

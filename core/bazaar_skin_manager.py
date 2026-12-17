@@ -597,7 +597,7 @@ def _scan_stale_modded_default_heroes(game: "GameInstall") -> list[str]:
         if not bundle_path.is_file():
             continue
         try:
-            env = UnityPy.load(str(bundle_path))
+            env = UnityPy.load(bundle_path.read_bytes())
             names = {
                 getattr(obj.read(), "m_Name", "")
                 for obj in env.objects
@@ -1417,7 +1417,7 @@ def atomic_write_text(path: Path, text: str) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def repair_inherited_acl(path: Path) -> None:
+def repair_inherited_acl(path: Path, *, recursive: bool = True) -> None:
     """Restore normal inherited Windows NTFS ACLs under *path* (best-effort).
 
     Python 3.12's ``tempfile.TemporaryDirectory`` creates directories with a
@@ -1430,8 +1430,12 @@ def repair_inherited_acl(path: Path) -> None:
         return
     try:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        cmd = ["icacls", str(path), "/reset"]
+        if recursive and path.is_dir():
+            cmd.append("/T")
+        cmd.extend(["/C", "/Q"])
         subprocess.run(
-            ["icacls", str(path), "/reset", "/T", "/C", "/Q"],
+            cmd,
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -1806,6 +1810,7 @@ def prepare_native_patches_many(
     staging: Path,
     excluded_slots_by_pack: dict[str, set[str]] | None = None,
     warnings: list[str] | None = None,
+    source_override_by_target: dict[str, Path] | None = None,
 ) -> list[dict]:
     patch_texture_bundle_many = _load_bundle_patcher()
     prepared: list[dict] = []
@@ -1835,12 +1840,20 @@ def prepare_native_patches_many(
                         f"{Path(deployment['target']).name}."
                     )
             target = native_patch_target(game, deployment)
-            if not target.is_file():
+            source_file = (
+                (source_override_by_target or {}).get(
+                    str(target.resolve()).casefold()
+                )
+                or (source_override_by_target or {}).get(str(target).casefold())
+                or target
+            )
+            source_file = Path(source_file)
+            if not source_file.is_file():
                 raise RuntimeError(
                     f"Native patch target is missing for {', '.join(slots)}: "
-                    f"{target}"
+                    f"{source_file}"
                 )
-            original_sha256 = sha256_file(target)
+            original_sha256 = sha256_file(source_file)
             # A hash outside the published evidence set enters compatibility mode.
             # The patcher below remains strict about the exact bundle path,
             # Texture2D name, type, dimensions, save round-trip and catalog CRC.
@@ -1864,7 +1877,7 @@ def prepare_native_patches_many(
                     }
                 )
             result = patch_texture_bundle_many(
-                target,
+                source_file,
                 output,
                 texture_replacements,
                 unity_version=deployment["unity_version"],
@@ -1897,7 +1910,7 @@ def prepare_native_patches_many(
                     "patched_sha256": result["output_sha256"],
                     "original_crc32": source_crc32,
                     "patched_crc32": output_crc32,
-                    "original_size": target.stat().st_size,
+                    "original_size": source_file.stat().st_size,
                     "patched_size": output.stat().st_size,
                     "staged": str(output),
                     "asset_names": [
@@ -1930,12 +1943,15 @@ def prepare_native_catalog_patch(
     prepared_patches: list[dict],
     game: GameInstall,
     staging: Path,
+    *,
+    source_catalog: Path | None = None,
 ) -> dict | None:
     return _prepare_native_catalog_patch_impl(
         prepared_patches,
         addressables_catalog_path(game),
         staging,
         manager_root() / "native-backups",
+        source_catalog=source_catalog,
     )
 
 
@@ -1986,6 +2002,10 @@ def _pack_identity(pack: Path) -> tuple[dict, tuple[str, str]]:
     return manifest, identity
 
 
+class IncrementalFallbackError(RuntimeError):
+    """Raised when an incremental deploy precondition fails before mutation and must fall back to full install."""
+
+
 def install_many(
     runtime: Path,
     packs: list[Path],
@@ -1994,6 +2014,7 @@ def install_many(
     *,
     pvp_player_only: bool = False,
     scene_auto_normalize: bool = True,
+    incremental_state: dict | None = None,
 ) -> dict:
     if not game.complete:
         raise RuntimeError(f"incomplete game installation: {game.game_dir}")
@@ -2002,16 +2023,67 @@ def install_many(
     previous_record = existing_install_record() or {}
     deployment_warnings: list[str] = []
     compatibility_notes: list[str] = []
+    is_incremental = incremental_state is not None
+    kept_pack_records: list[dict] = (
+        list(incremental_state.get("kept_pack_records") or [])
+        if is_incremental
+        else []
+    )
+    kept_spine_replacements: list[dict] = (
+        list(incremental_state.get("kept_spine_replacements") or [])
+        if is_incremental
+        else []
+    )
+    kept_native_patches: list[dict] = (
+        list(incremental_state.get("kept_native_patches") or [])
+        if is_incremental
+        else []
+    )
+    dirty_native_patches: list[dict] = (
+        list(incremental_state.get("dirty_native_patches") or [])
+        if is_incremental
+        else []
+    )
+    removed_pack_paths: list[str] = (
+        list(incremental_state.get("removed_pack_paths") or [])
+        if is_incremental
+        else []
+    )
+    prev_catalog_patch: dict | None = (
+        incremental_state.get("previous_catalog_patch")
+        if is_incremental
+        else None
+    )
     if spine_requests is None:
-        spine_requests = list(previous_record.get("spine_replacements") or [])
+        spine_requests = (
+            []
+            if is_incremental
+            else list(previous_record.get("spine_replacements") or [])
+        )
     else:
         spine_requests = list(spine_requests)
-    if not packs and not spine_requests:
+    if (
+        not packs
+        and not spine_requests
+        and not kept_pack_records
+        and not kept_spine_replacements
+    ):
         raise RuntimeError("at least one skin pack or Spine replacement is required")
     resolved_packs = [Path(pack).resolve() for pack in packs]
     manifests: list[dict] = []
-    pack_ids: set[str] = set()
-    targets: set[tuple[str, str]] = set()
+    pack_ids: set[str] = {
+        str(entry.get("id") or "").casefold()
+        for entry in kept_pack_records
+        if entry.get("id")
+    }
+    targets: set[tuple[str, str]] = {
+        (
+            str((entry.get("target") or {}).get("hero") or "").casefold(),
+            str((entry.get("target") or {}).get("skin_name_contains") or "").casefold(),
+        )
+        for entry in kept_pack_records
+        if isinstance(entry.get("target"), dict)
+    }
     for pack in resolved_packs:
         errors = validate_pack(pack)
         if errors:
@@ -2061,7 +2133,63 @@ def install_many(
     bepinex = ensure_bepinex(game.game_dir)
 
     preserved_transaction: dict | None = None
-    if (manager_root() / "install-manifest.json").is_file():
+    need_catalog_repatch = not is_incremental or bool(
+        dirty_native_patches or resolved_packs or spine_requests
+    )
+    dirty_backup_paths: list[Path] = []
+    source_override_by_target: dict[str, Path] = {}
+    if is_incremental:
+        # Strict pre-validation BEFORE mutating a single live game or mod file.
+        # If any live file or backup was reset/modified externally (e.g. Steam
+        # Verify Integrity), fall back cleanly to a full install.
+        if prev_catalog_patch:
+            c_target = Path(prev_catalog_patch["target"])
+            c_backup = Path(prev_catalog_patch["backup"])
+            c_orig = prev_catalog_patch.get("original_sha256")
+            c_patched = prev_catalog_patch.get("patched_sha256")
+            if not c_backup.is_file() or sha256_file(c_backup) != c_orig:
+                raise IncrementalFallbackError("Catalog backup verification failed")
+            c_cur = sha256_file(c_target) if c_target.is_file() else None
+            if not c_patched or c_cur != c_patched:
+                raise IncrementalFallbackError(
+                    "Catalog file changed or was reset outside Skin Manager"
+                )
+        for item in dirty_native_patches:
+            t_path = Path(item["target"])
+            b_path = Path(item["backup"])
+            orig_h = item.get("original_sha256")
+            patched_h = item.get("patched_sha256")
+            if not b_path.is_file() or sha256_file(b_path) != orig_h:
+                raise IncrementalFallbackError(
+                    f"Dirty bundle backup verification failed: {t_path.name}"
+                )
+            cur_h = sha256_file(t_path) if t_path.is_file() else None
+            if not patched_h or cur_h != patched_h:
+                raise IncrementalFallbackError(
+                    f"Dirty bundle changed or was reset outside Skin Manager: {t_path.name}"
+                )
+            dirty_backup_paths.append(b_path)
+            source_override_by_target[str(t_path.resolve()).casefold()] = b_path
+        for item in kept_native_patches:
+            t_path = Path(item["target"])
+            b_path = Path(item["backup"])
+            orig_h = item.get("original_sha256")
+            patched_h = item.get("patched_sha256")
+            if not b_path.is_file() or sha256_file(b_path) != orig_h:
+                raise IncrementalFallbackError(
+                    f"Kept bundle backup verification failed: {t_path.name}"
+                )
+            if not t_path.is_file() or not patched_h or sha256_file(t_path) != patched_h:
+                raise IncrementalFallbackError(
+                    f"Kept bundle changed or was reset outside Skin Manager: {t_path.name}"
+                )
+        for entry in kept_pack_records:
+            kp_dir = Path(str(entry.get("path") or ""))
+            if not kp_dir.is_dir() or not (kp_dir / "mod.json").is_file():
+                raise IncrementalFallbackError(
+                    f"Kept installed pack missing: {entry.get('id')}"
+                )
+    elif (manager_root() / "install-manifest.json").is_file():
         try:
             reconcile_catalog_reset_bundles(game)
             retire_rebased_deployment(game, resolved_packs)
@@ -2083,58 +2211,30 @@ def install_many(
                 )
 
     compatibility_path = runtime_compatibility_path()
-    if compatibility_path.exists():
+    if not is_incremental and compatibility_path.exists():
         compatibility_path.unlink()
 
     plugin_dir = game.game_dir / "BepInEx" / "plugins" / "BazaarSkinManagerRuntime"
     plugin_dir.mkdir(parents=True, exist_ok=True)
     plugin_dest = plugin_dir / runtime.name
-    shutil.copy2(runtime, plugin_dest)
 
     pack_records: list[dict] = []
     pack_destinations: list[Path] = []
-    try:
-        for pack, manifest in zip(resolved_packs, manifests):
-            pack_dest = mods_root() / manifest["id"]
-            atomic_copy_tree(pack, pack_dest)
-            pack_destinations.append(pack_dest)
-            pack_records.append(
-                {
-                    "path": str(pack_dest),
-                    "id": manifest["id"],
-                    "version": manifest["version"],
-                    "target": manifest.get("target"),
-                    "source_pack": manifest.get("source_pack"),
-                    "manifest_sha256": sha256_file(pack / "mod.json"),
-                }
-            )
-        if preserved_transaction is not None:
-            active_destinations = {
-                str(path.resolve()).casefold() for path in pack_destinations
-            }
-            for old_entry in preserved_transaction.get("packs") or []:
-                old_path = Path(str(old_entry.get("path") or ""))
-                if (
-                    old_path.is_dir()
-                    and str(old_path.resolve()).casefold()
-                    not in active_destinations
-                ):
-                    shutil.rmtree(old_path)
-        repair_inherited_acl(mods_root())
-        runtime_config = configure_runtime_mods_root(game)
-    except Exception:
-        if plugin_dest.is_file():
-            plugin_dest.unlink()
-        for pack_dest in pack_destinations:
-            if pack_dest.is_dir():
-                shutil.rmtree(pack_dest)
-        raise
-
+    overwritten_pack_backups: list[tuple[Path, Path]] = []
+    live_bundle_snapshots: list[tuple[Path, Path]] = []
+    catalog_snapshot: tuple[Path, Path] | None = None
     applied_native_patches: list[dict] = []
+    newly_applied_native_patches: list[dict] = []
     applied_catalog_patch: dict | None = None
     normalized_spine_requests: list[dict] = []
     spine_trigger_record: dict | None = None
-    try:
+
+    with tempfile.TemporaryDirectory() as temp:
+        staging = Path(temp)
+        prepared: list[dict] = []
+        prepared_catalog: dict | None = None
+
+        # ---- Phase 1: Stage & validate all patches BEFORE mutating live files (incremental) ----
         if preserved_transaction is not None:
             applied_native_patches = list(
                 preserved_transaction.get("native_patches") or []
@@ -2146,15 +2246,19 @@ def install_many(
                 preserved_transaction.get("spine_replacements") or []
             )
         else:
-            with tempfile.TemporaryDirectory() as temp:
-                staging = Path(temp)
+            if resolved_packs:
                 try:
+                    native_kwargs: dict = {
+                        "excluded_slots_by_pack": excluded_slots_by_pack,
+                        "warnings": deployment_warnings,
+                    }
+                    if source_override_by_target:
+                        native_kwargs["source_override_by_target"] = source_override_by_target
                     prepared = prepare_native_patches_many(
                         resolved_packs,
                         game,
                         staging,
-                        excluded_slots_by_pack=excluded_slots_by_pack,
-                        warnings=deployment_warnings,
+                        **native_kwargs,
                     )
                 except Exception as error:
                     prepared = []
@@ -2163,240 +2267,494 @@ def install_many(
                         "current game structure could not be patched: "
                         + str(error)
                     )
-                if spine_requests:
-                    normalized_spine_requests = []
-                    failed_spine_adapters: set[str] = set()
-                    for single_req in spine_requests:
-                        snapshot = copy.deepcopy(prepared)
-                        try:
-                            prepared, single_norm = (
-                                _spine_module().prepare_spine_native_patches(
-                                    [single_req],
-                                    game,
-                                    staging,
-                                    prepared,
-                                )
-                            )
-                            normalized_spine_requests.extend(single_norm)
-                        except Exception as error:
-                            prepared = snapshot
-                            adapter_id = str(single_req.get("adapter_id") or "")
-                            if adapter_id:
-                                failed_spine_adapters.add(adapter_id)
-                            hero_name = str(
-                                (single_req.get("target") or {}).get("hero")
-                                or adapter_id
-                                or "未知英雄"
-                            )
-                            deployment_warnings.append(
-                                f"Spine slots kept their current visuals ({hero_name}); "
-                                "other skin features continue: " + str(error)
-                            )
+            if spine_requests:
+                normalized_spine_requests = []
+                failed_spine_adapters: set[str] = set()
+                for single_req in spine_requests:
+                    snapshot = copy.deepcopy(prepared)
                     try:
-                        _spine_module().prune_spine_bundle_cache(
-                            min_entries=max(32, len(spine_requests) + 16)
+                        spine_fn = _spine_module().prepare_spine_native_patches
+                        if source_override_by_target:
+                            prepared, single_norm = spine_fn(
+                                [single_req],
+                                game,
+                                staging,
+                                prepared,
+                                source_override_by_target=source_override_by_target,
+                            )
+                        else:
+                            prepared, single_norm = spine_fn(
+                                [single_req],
+                                game,
+                                staging,
+                                prepared,
+                            )
+                        normalized_spine_requests.extend(single_norm)
+                    except Exception as error:
+                        prepared = snapshot
+                        adapter_id = str(single_req.get("adapter_id") or "")
+                        if adapter_id:
+                            failed_spine_adapters.add(adapter_id)
+                        hero_name = str(
+                            (single_req.get("target") or {}).get("hero")
+                            or adapter_id
+                            or "未知英雄"
                         )
-                    except Exception:
-                        pass
-                    if failed_spine_adapters and excluded_slots_by_pack:
-                        failed_packs = [
-                            pack
-                            for pack, manifest in zip(resolved_packs, manifests)
-                            if str((manifest.get("adapter") or {}).get("id") or "")
-                            in failed_spine_adapters
-                        ]
-                        if failed_packs:
-                            try:
-                                fallback_staging = staging / "fallback"
-                                fallback_staging.mkdir(parents=True, exist_ok=True)
-                                fallback_prepared = prepare_native_patches_many(
-                                    failed_packs,
-                                    game,
-                                    fallback_staging,
-                                    warnings=deployment_warnings,
-                                )
-                                existing_targets = {
-                                    str(item["target"]).casefold()
-                                    for item in prepared
-                                }
-                                for fb in fallback_prepared:
-                                    if (
-                                        str(fb["target"]).casefold()
-                                        not in existing_targets
-                                    ):
-                                        prepared.append(fb)
-                            except Exception as fallback_error:
-                                deployment_warnings.append(
-                                    "Static visual fallback could not be "
-                                    "prepared; remaining compatible slots "
-                                    "continue: " + str(fallback_error)
-                                )
+                        deployment_warnings.append(
+                            f"Spine slots kept their current visuals ({hero_name}); "
+                            "other skin features continue: " + str(error)
+                        )
                 try:
-                    prepared_catalog = prepare_native_catalog_patch(
-                        prepared,
-                        game,
-                        staging,
+                    _spine_module().prune_spine_bundle_cache(
+                        min_entries=max(
+                            32,
+                            len(spine_requests) + len(kept_spine_replacements) + 16,
+                        )
                     )
-                except Exception as error:
-                    prepared = []
+                except Exception:
+                    pass
+                if failed_spine_adapters and excluded_slots_by_pack:
+                    failed_packs = [
+                        pack
+                        for pack, manifest in zip(resolved_packs, manifests)
+                        if str((manifest.get("adapter") or {}).get("id") or "")
+                        in failed_spine_adapters
+                    ]
+                    if failed_packs:
+                        try:
+                            fallback_staging = staging / "fallback"
+                            fallback_staging.mkdir(parents=True, exist_ok=True)
+                            fb_kwargs: dict = {"warnings": deployment_warnings}
+                            if source_override_by_target:
+                                fb_kwargs["source_override_by_target"] = source_override_by_target
+                            fallback_prepared = prepare_native_patches_many(
+                                failed_packs,
+                                game,
+                                fallback_staging,
+                                **fb_kwargs,
+                            )
+                            existing_targets = {
+                                str(item["target"]).casefold()
+                                for item in prepared
+                            }
+                            for fb in fallback_prepared:
+                                if (
+                                    str(fb["target"]).casefold()
+                                    not in existing_targets
+                                ):
+                                    prepared.append(fb)
+                        except Exception as fallback_error:
+                            deployment_warnings.append(
+                                "Static visual fallback could not be "
+                                "prepared; remaining compatible slots "
+                                "continue: " + str(fallback_error)
+                            )
+            if need_catalog_repatch:
+                catalog_patch_inputs = list(kept_native_patches) + list(prepared)
+                if catalog_patch_inputs:
+                    source_catalog = (
+                        Path(prev_catalog_patch["backup"])
+                        if (is_incremental and prev_catalog_patch)
+                        else None
+                    )
+                    try:
+                        if source_catalog is not None:
+                            prepared_catalog = prepare_native_catalog_patch(
+                                catalog_patch_inputs,
+                                game,
+                                staging,
+                                source_catalog=source_catalog,
+                            )
+                        else:
+                            prepared_catalog = prepare_native_catalog_patch(
+                                catalog_patch_inputs,
+                                game,
+                                staging,
+                            )
+                    except Exception as error:
+                        if is_incremental:
+                            # No live files have been mutated yet: cleanly fall back to full install.
+                            raise IncrementalFallbackError(
+                                f"Incremental catalog patch preparation failed: {error}"
+                            ) from error
+                        prepared = []
+                        prepared_catalog = None
+                        normalized_spine_requests = []
+                        deployment_warnings.append(
+                            "Prepared native slots were skipped because the "
+                            "Addressables catalog contract changed: " + str(error)
+                        )
+                else:
                     prepared_catalog = None
-                    normalized_spine_requests = []
-                    deployment_warnings.append(
-                        "Prepared native slots were skipped because the "
-                        "Addressables catalog contract changed: " + str(error)
+
+        # ---- Phase 2: Atomic Commit with exact rollback on any error ----
+        try:
+            shutil.copy2(runtime, plugin_dest)
+            for pack, manifest in zip(resolved_packs, manifests):
+                pack_dest = mods_root() / manifest["id"]
+                if is_incremental and pack_dest.is_dir():
+                    bak_dir = pack_dest.with_name(
+                        f".{pack_dest.name}.incbak-{uuid.uuid4().hex[:6]}"
                     )
-                applied_native_patches = apply_native_patches(prepared)
-                applied_catalog_patch = apply_native_catalog_patch(
-                    prepared_catalog
+                    os.replace(pack_dest, bak_dir)
+                    overwritten_pack_backups.append((bak_dir, pack_dest))
+                atomic_copy_tree(pack, pack_dest)
+                pack_destinations.append(pack_dest)
+                pack_records.append(
+                    {
+                        "path": str(pack_dest),
+                        "id": manifest["id"],
+                        "version": manifest["version"],
+                        "target": manifest.get("target"),
+                        "source_pack": manifest.get("source_pack"),
+                        "manifest_sha256": sha256_file(pack / "mod.json"),
+                    }
+                )
+            if preserved_transaction is not None:
+                active_destinations = {
+                    str(path.resolve()).casefold() for path in pack_destinations
+                }
+                for old_entry in preserved_transaction.get("packs") or []:
+                    old_path = Path(str(old_entry.get("path") or ""))
+                    if (
+                        old_path.is_dir()
+                        and str(old_path.resolve()).casefold()
+                        not in active_destinations
+                    ):
+                        shutil.rmtree(old_path)
+            runtime_config = configure_runtime_mods_root(game)
+
+            if preserved_transaction is None:
+                if need_catalog_repatch:
+                    if is_incremental:
+                        prepared_target_keys = {
+                            str(Path(item["target"]).resolve()).casefold()
+                            for item in prepared
+                        }
+                        # Snapshot live dirty bundles that will be restored (removed-only)
+                        for idx, item in enumerate(dirty_native_patches):
+                            t_path = Path(item["target"])
+                            t_key = str(t_path.resolve()).casefold()
+                            if t_key in prepared_target_keys:
+                                continue
+                            if t_path.is_file():
+                                snap = staging / f"live-snap-rem-{idx:02d}-{t_path.name}"
+                                shutil.copy2(t_path, snap)
+                                live_bundle_snapshots.append((snap, t_path))
+                            atomic_copy_file(Path(item["backup"]), t_path)
+                        # Snapshot live bundles that will be overwritten by prepared patches
+                        for idx, item in enumerate(prepared):
+                            t_path = Path(item["target"])
+                            if t_path.is_file():
+                                snap = staging / f"live-snap-upd-{idx:02d}-{t_path.name}"
+                                shutil.copy2(t_path, snap)
+                                live_bundle_snapshots.append((snap, t_path))
+                    newly_applied_native_patches = apply_native_patches(prepared)
+                    applied_native_patches = (
+                        list(kept_native_patches) + newly_applied_native_patches
+                    )
+                    if is_incremental:
+                        c_live_target = (
+                            Path(prepared_catalog["target"])
+                            if prepared_catalog is not None
+                            else (
+                                Path(prev_catalog_patch["target"])
+                                if prev_catalog_patch is not None
+                                else None
+                            )
+                        )
+                        if c_live_target is not None and c_live_target.is_file():
+                            c_snap = staging / "live-snap-catalog.bin"
+                            shutil.copy2(c_live_target, c_snap)
+                            catalog_snapshot = (c_snap, c_live_target)
+                    if prepared_catalog is not None:
+                        applied_catalog_patch = apply_native_catalog_patch(
+                            prepared_catalog
+                        )
+                    elif is_incremental and prev_catalog_patch is not None:
+                        atomic_copy_file(
+                            Path(prev_catalog_patch["backup"]),
+                            Path(prev_catalog_patch["target"]),
+                        )
+                        applied_catalog_patch = None
+                    else:
+                        applied_catalog_patch = None
+                else:
+                    newly_applied_native_patches = []
+                    applied_native_patches = list(kept_native_patches)
+                    applied_catalog_patch = prev_catalog_patch
+
+            requested_spine_adapters = {
+                str(item.get("adapter_id") or "") for item in spine_requests
+            }
+            successful_spine_adapters = {
+                str(item.get("adapter_id") or "")
+                for item in normalized_spine_requests
+            }
+            for pack_dest, pack_record, manifest in zip(
+                pack_destinations, pack_records, manifests
+            ):
+                adapter_id = str((manifest.get("adapter") or {}).get("id") or "")
+                if adapter_id not in requested_spine_adapters:
+                    continue
+                installed_manifest_path = pack_dest / "mod.json"
+                installed_manifest = json.loads(
+                    installed_manifest_path.read_text(encoding="utf-8")
+                )
+                animation = installed_manifest.get("animation") or {}
+                animation["runtime_ready"] = adapter_id in successful_spine_adapters
+                animation["suppress_visual_slots"] = sorted(
+                    suppressed_by_adapter.get(adapter_id, set())
+                )
+                installed_manifest["animation"] = animation
+                atomic_write_text(
+                    installed_manifest_path,
+                    serialized_json(installed_manifest),
+                )
+                pack_record["manifest_sha256"] = sha256_file(
+                    installed_manifest_path
                 )
 
-        requested_spine_adapters = {
-            str(item.get("adapter_id") or "") for item in spine_requests
-        }
-        successful_spine_adapters = {
-            str(item.get("adapter_id") or "")
-            for item in normalized_spine_requests
-        }
-        for pack_dest, pack_record, manifest in zip(
-            pack_destinations, pack_records, manifests
-        ):
-            adapter_id = str((manifest.get("adapter") or {}).get("id") or "")
-            if adapter_id not in requested_spine_adapters:
-                continue
-            installed_manifest_path = pack_dest / "mod.json"
-            installed_manifest = json.loads(
-                installed_manifest_path.read_text(encoding="utf-8")
-            )
-            animation = installed_manifest.get("animation") or {}
-            animation["runtime_ready"] = adapter_id in successful_spine_adapters
-            animation["suppress_visual_slots"] = sorted(
-                suppressed_by_adapter.get(adapter_id, set())
-            )
-            installed_manifest["animation"] = animation
-            atomic_write_text(
-                installed_manifest_path,
-                serialized_json(installed_manifest),
-            )
-            pack_record["manifest_sha256"] = sha256_file(
-                installed_manifest_path
+            all_pack_records = list(kept_pack_records) + pack_records
+            all_spine_replacements = (
+                list(kept_spine_replacements) + normalized_spine_requests
             )
 
-        portrait_anim_rules: dict[str, dict] = {}
-        for pack_dest, manifest in zip(pack_destinations, manifests):
-            pa = manifest.get("portrait_animation")
-            if not isinstance(pa, dict) or not pa.get("file"):
-                continue
-            sheet_path = (pack_dest / str(pa["file"])).resolve()
-            if not sheet_path.is_file():
-                continue
-            tok = str((manifest.get("target") or {}).get("skin_name_contains") or "").strip()
-            if not tok:
-                continue
-            pfx = tok if tok.startswith("Skin_") else "Skin_" + tok
-            portrait_anim_rules[pfx] = {
-                "file": str(sheet_path),
-                "cols": int(pa.get("cols", 1)),
-                "rows": int(pa.get("rows", 1)),
-                "frames": int(pa.get("frames", 1)),
-                "fps": float(pa.get("fps", 12.0)),
+            portrait_anim_rules: dict[str, dict] = {}
+            has_any_audio_packs = any(bool(m.get("audio_manifest")) for m in manifests)
+            for entry in kept_pack_records:
+                kp_dir = Path(str(entry.get("path") or ""))
+                km_path = kp_dir / "mod.json"
+                if not km_path.is_file():
+                    continue
+                try:
+                    km = json.loads(km_path.read_text(encoding="utf-8-sig"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if km.get("audio_manifest"):
+                    has_any_audio_packs = True
+                pa = km.get("portrait_animation")
+                if not isinstance(pa, dict) or not pa.get("file"):
+                    continue
+                sheet_path = (kp_dir / str(pa["file"])).resolve()
+                if not sheet_path.is_file():
+                    continue
+                tok = str((km.get("target") or {}).get("skin_name_contains") or "").strip()
+                if not tok:
+                    continue
+                pfx = tok if tok.startswith("Skin_") else "Skin_" + tok
+                portrait_anim_rules[pfx] = {
+                    "file": str(sheet_path),
+                    "cols": int(pa.get("cols", 1)),
+                    "rows": int(pa.get("rows", 1)),
+                    "frames": int(pa.get("frames", 1)),
+                    "fps": float(pa.get("fps", 12.0)),
+                }
+            for pack_dest, manifest in zip(pack_destinations, manifests):
+                pa = manifest.get("portrait_animation")
+                if not isinstance(pa, dict) or not pa.get("file"):
+                    continue
+                sheet_path = (pack_dest / str(pa["file"])).resolve()
+                if not sheet_path.is_file():
+                    continue
+                tok = str((manifest.get("target") or {}).get("skin_name_contains") or "").strip()
+                if not tok:
+                    continue
+                pfx = tok if tok.startswith("Skin_") else "Skin_" + tok
+                portrait_anim_rules[pfx] = {
+                    "file": str(sheet_path),
+                    "cols": int(pa.get("cols", 1)),
+                    "rows": int(pa.get("rows", 1)),
+                    "frames": int(pa.get("frames", 1)),
+                    "fps": float(pa.get("fps", 12.0)),
+                }
+
+            spine_trigger_record = sync_spine_trigger_plugin(
+                game,
+                all_spine_replacements,
+                pvp_player_only=pvp_player_only,
+                scene_auto_normalize=scene_auto_normalize,
+                has_audio_packs=has_any_audio_packs,
+                portrait_anim_rules=portrait_anim_rules,
+            )
+
+            compatibility = runtime_compatibility_payload(game)
+            compatibility_text = serialized_json(compatibility)
+            compatibility_sha256 = hashlib.sha256(
+                compatibility_text.encode("utf-8")
+            ).hexdigest()
+            runtime_release = runtime_release_info(runtime)
+            record = {
+                "schema_version": 4,
+                "manager": {
+                    "version": MANAGER_VERSION,
+                },
+                "bepinex": {
+                    "version": bepinex.get("version"),
+                    "source": bepinex.get("source"),
+                    "installed_by_manager": bool(bepinex.get("installed")),
+                    "archive_sha256": bepinex.get("archive_sha256"),
+                },
+                "game": asdict(game),
+                "game_fingerprint": fingerprint(game),
+                "plugin": {
+                    "path": str(plugin_dest),
+                    "sha256": sha256_file(plugin_dest),
+                },
+                "spine_trigger": spine_trigger_record,
+                "runtime": {
+                    "version": runtime_release["version"],
+                    "path": str(plugin_dest),
+                    "source_path": runtime_release["source_path"],
+                    "sha256": runtime_release["sha256"],
+                },
+                "packs": all_pack_records,
+                # Compatibility alias for 1.0.x integrations. Multi-pack aware
+                # callers must use ``packs``.
+                "pack": all_pack_records[0] if all_pack_records else None,
+                "spine_replacements": all_spine_replacements,
+                "runtime_compatibility": {
+                    "path": str(compatibility_path),
+                    "sha256": compatibility_sha256,
+                },
+                "runtime_config": {
+                    "path": str(runtime_config),
+                    "mods_root": str(mods_root().resolve()),
+                },
+                "native_patches": applied_native_patches,
+                "native_catalog_patch": applied_catalog_patch,
+                "deployment_warnings": deployment_warnings,
+                "compatibility_notes": compatibility_notes,
             }
+            record["game"]["game_dir"] = str(record["game"]["game_dir"])
+            record["game"]["manifest"] = (
+                str(record["game"]["manifest"]) if record["game"]["manifest"] else None
+            )
+            manager_root().mkdir(parents=True, exist_ok=True)
+            atomic_write_text(
+                manager_root() / "install-manifest.json",
+                serialized_json(record),
+            )
+            atomic_write_text(compatibility_path, compatibility_text)
+        except Exception:
+            if is_incremental:
+                # Exact rollback to pre-incremental live state
+                if catalog_snapshot is not None:
+                    snap_c, tgt_c = catalog_snapshot
+                    if snap_c.is_file():
+                        atomic_copy_file(snap_c, tgt_c)
+                for snap_b, tgt_b in reversed(live_bundle_snapshots):
+                    if snap_b.is_file():
+                        atomic_copy_file(snap_b, tgt_b)
+                for pack_dest in pack_destinations:
+                    if pack_dest.is_dir():
+                        shutil.rmtree(pack_dest, ignore_errors=True)
+                for bak_dir, pack_dest in reversed(overwritten_pack_backups):
+                    if bak_dir.is_dir():
+                        if pack_dest.is_dir():
+                            shutil.rmtree(pack_dest, ignore_errors=True)
+                        os.replace(bak_dir, pack_dest)
+            else:
+                if applied_catalog_patch and preserved_transaction is None and need_catalog_repatch:
+                    backup = Path(applied_catalog_patch["backup"])
+                    target = Path(applied_catalog_patch["target"])
+                    if backup.is_file():
+                        atomic_copy_file(backup, target)
+                rollback_patches = (
+                    applied_native_patches if preserved_transaction is None else []
+                )
+                for item in reversed(rollback_patches):
+                    backup = Path(item["backup"])
+                    target = Path(item["target"])
+                    if backup.is_file():
+                        atomic_copy_file(backup, target)
+                if spine_trigger_record:
+                    for key in ("plugin", "config"):
+                        p_str = str(spine_trigger_record.get(key) or "")
+                        if p_str:
+                            p_obj = Path(p_str)
+                            if p_obj.is_file():
+                                p_obj.unlink()
+                if plugin_dest.is_file():
+                    plugin_dest.unlink()
+                for pack_dest in pack_destinations:
+                    if pack_dest.is_dir():
+                        shutil.rmtree(pack_dest, ignore_errors=True)
+            raise
 
-        spine_trigger_record = sync_spine_trigger_plugin(
-            game,
-            normalized_spine_requests,
-            pvp_player_only=pvp_player_only,
-            scene_auto_normalize=scene_auto_normalize,
-            has_audio_packs=any(bool(m.get("audio_manifest")) for m in manifests),
-            portrait_anim_rules=portrait_anim_rules,
-        )
+        # ---- Post-Commit Cleanup (only runs after install-manifest.json succeeded) ----
+        for bak_dir, _ in overwritten_pack_backups:
+            if bak_dir.is_dir():
+                shutil.rmtree(bak_dir, ignore_errors=True)
+        if is_incremental:
+            active_dest_set = {
+                str(Path(str(entry.get("path") or "")).resolve()).casefold()
+                for entry in all_pack_records
+                if entry.get("path")
+            }
+            for old_p in removed_pack_paths:
+                old_path = Path(str(old_p or ""))
+                if (
+                    old_path.is_dir()
+                    and str(old_path.resolve()).casefold() not in active_dest_set
+                ):
+                    shutil.rmtree(old_path, ignore_errors=True)
+            active_backups = {
+                str(Path(str(item.get("backup") or "")).resolve()).casefold()
+                for item in applied_native_patches
+                if item.get("backup")
+            }
+            if applied_catalog_patch and applied_catalog_patch.get("backup"):
+                active_backups.add(
+                    str(Path(str(applied_catalog_patch["backup"])).resolve()).casefold()
+                )
+            for b_path in dirty_backup_paths:
+                if (
+                    b_path.is_file()
+                    and str(b_path.resolve()).casefold() not in active_backups
+                ):
+                    try:
+                        b_path.unlink()
+                    except OSError:
+                        pass
+            if (
+                prev_catalog_patch
+                and applied_catalog_patch is None
+                and not applied_native_patches
+                and prev_catalog_patch.get("backup")
+            ):
+                cb = Path(str(prev_catalog_patch["backup"]))
+                if cb.is_file() and str(cb.resolve()).casefold() not in active_backups:
+                    try:
+                        cb.unlink()
+                    except OSError:
+                        pass
+            # Prune orphan _orig_spine/<prefix> directories for retired Spine slots
+            orig_spine_root = mods_root() / "_orig_spine"
+            if orig_spine_root.is_dir():
+                active_prefixes: set[str] = set()
+                for sp in all_spine_replacements:
+                    pfx = str((sp.get("target") or {}).get("prefix") or "").strip()
+                    if pfx:
+                        active_prefixes.add(pfx.casefold())
+                    for db in sp.get("deployed_bundles") or []:
+                        bpfx = str(db.get("prefix") or "").strip()
+                        if bpfx:
+                            active_prefixes.add(bpfx.casefold())
+                for child in orig_spine_root.iterdir():
+                    if child.is_dir() and child.name.casefold() not in active_prefixes:
+                        shutil.rmtree(child, ignore_errors=True)
 
-        compatibility = runtime_compatibility_payload(game)
-        compatibility_text = serialized_json(compatibility)
-        compatibility_sha256 = hashlib.sha256(
-            compatibility_text.encode("utf-8")
-        ).hexdigest()
-        runtime_release = runtime_release_info(runtime)
-        record = {
-            "schema_version": 4,
-            "manager": {
-                "version": MANAGER_VERSION,
-            },
-            "bepinex": {
-                "version": bepinex.get("version"),
-                "source": bepinex.get("source"),
-                "installed_by_manager": bool(bepinex.get("installed")),
-                "archive_sha256": bepinex.get("archive_sha256"),
-            },
-            "game": asdict(game),
-            "game_fingerprint": fingerprint(game),
-            "plugin": {
-                "path": str(plugin_dest),
-                "sha256": sha256_file(plugin_dest),
-            },
-            "spine_trigger": spine_trigger_record,
-            "runtime": {
-                "version": runtime_release["version"],
-                "path": str(plugin_dest),
-                "source_path": runtime_release["source_path"],
-                "sha256": runtime_release["sha256"],
-            },
-            "packs": pack_records,
-            # Compatibility alias for 1.0.x integrations. Multi-pack aware
-            # callers must use ``packs``.
-            "pack": pack_records[0] if pack_records else None,
-            "spine_replacements": normalized_spine_requests,
-            "runtime_compatibility": {
-                "path": str(compatibility_path),
-                "sha256": compatibility_sha256,
-            },
-            "runtime_config": {
-                "path": str(runtime_config),
-                "mods_root": str(mods_root().resolve()),
-            },
-            "native_patches": applied_native_patches,
-            "native_catalog_patch": applied_catalog_patch,
-            "deployment_warnings": deployment_warnings,
-            "compatibility_notes": compatibility_notes,
-        }
-    except Exception:
-        if applied_catalog_patch and preserved_transaction is None:
-            backup = Path(applied_catalog_patch["backup"])
-            target = Path(applied_catalog_patch["target"])
-            if backup.is_file():
-                atomic_copy_file(backup, target)
-        for item in reversed(
-            applied_native_patches if preserved_transaction is None else []
-        ):
-            backup = Path(item["backup"])
-            target = Path(item["target"])
-            if backup.is_file():
-                atomic_copy_file(backup, target)
-        if spine_trigger_record:
-            for key in ("plugin", "config"):
-                p_str = str(spine_trigger_record.get(key) or "")
-                if p_str:
-                    p_obj = Path(p_str)
-                    if p_obj.is_file():
-                        p_obj.unlink()
-        if plugin_dest.is_file():
-            plugin_dest.unlink()
-        for pack_dest in pack_destinations:
-            if pack_dest.is_dir():
-                shutil.rmtree(pack_dest)
-        raise
-
-    record["game"]["game_dir"] = str(record["game"]["game_dir"])
-    record["game"]["manifest"] = (
-        str(record["game"]["manifest"]) if record["game"]["manifest"] else None
-    )
-    manager_root().mkdir(parents=True, exist_ok=True)
-    atomic_write_text(
-        manager_root() / "install-manifest.json",
-        serialized_json(record),
-    )
-    atomic_write_text(compatibility_path, compatibility_text)
-    repair_inherited_acl(mods_root())
-    repair_inherited_acl(manager_root())
+    # Scoped ACL repair: only touch newly written pack dirs & metadata files
+    # (never recursively scan gigabytes of spine-bundle-cache or native-backups).
+    repair_inherited_acl(mods_root(), recursive=False)
+    for pack_dest in pack_destinations:
+        repair_inherited_acl(pack_dest, recursive=True)
+    if spine_requests and (mods_root() / "_orig_spine").is_dir():
+        repair_inherited_acl(mods_root() / "_orig_spine", recursive=True)
+    repair_inherited_acl(manager_root(), recursive=False)
+    repair_inherited_acl(manager_root() / "install-manifest.json", recursive=False)
+    repair_inherited_acl(compatibility_path, recursive=False)
     return record
 
 

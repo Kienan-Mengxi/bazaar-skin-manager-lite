@@ -31,7 +31,7 @@ CHINA_MIRROR_PREFIXES: tuple[str, ...] = (
     "https://hk.gh-proxy.com/",
 )
 
-_USER_AGENT = "BazaarSkinManagerLite-Store/3.0.0"
+_USER_AGENT = "BazaarSkinManagerLite-Store/3.0.1"
 _PREFERRED_MIRROR_LOCK = threading.Lock()
 _PREFERRED_MIRROR: str | None = None
 
@@ -83,6 +83,15 @@ def store_thumbs_dir() -> Path:
     d = store_cache_dir() / "thumbs"
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def _validate_http_url(url: str) -> str:
+    """Validate that *url* uses http(s) with a non-empty hostname (blocks file://, ftp://, etc.)."""
+    text = str(url or "").strip()
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme.lower() not in {"https", "http"} or not parsed.hostname:
+        raise ValueError(f"不允许的下载地址协议或主机名：{text!r}")
+    return text
 
 
 def _is_github_download_host(url: str) -> bool:
@@ -214,8 +223,9 @@ def fetch_skin_catalog(
     last_error: Exception | None = None
     for url in urls:
         try:
+            safe_url = _validate_http_url(url)
             req = urllib.request.Request(
-                url,
+                safe_url,
                 headers={
                     "User-Agent": _USER_AGENT,
                     "Accept": "application/json",
@@ -289,10 +299,11 @@ def download_thumbnail(
     fallback_data: bytes | None = None
     for url in candidates:
         try:
+            safe_url = _validate_http_url(url)
             headers = {"User-Agent": _USER_AGENT}
             if force_refresh or expected_sha:
                 headers["Cache-Control"] = "no-cache"
-            req = urllib.request.Request(url, headers=headers)
+            req = urllib.request.Request(safe_url, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = resp.read()
             if len(data) < 512:
@@ -341,15 +352,18 @@ def download_skin_zip(
         raise ValueError("皮肤包缺少有效的下载地址。")
 
     expected_sha = item.sha256.strip().lower()
+    if not expected_sha and DEFAULT_SKIN_REPO.casefold() in item.download_url.casefold():
+        raise ValueError(f"官方皮肤包「{item.display_name or item.slug}」缺少 SHA-256 校验值，已拒绝下载。")
     last_error: Exception | None = None
 
     for url in candidates:
         if cancel_event is not None and cancel_event.is_set():
             raise DownloadCancelledError("已取消下载。")
-        label = _source_label(url)
+        safe_url = _validate_http_url(url)
+        label = _source_label(safe_url)
         tmp = dest.with_name(f".{dest.name}.part")
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+            req = urllib.request.Request(safe_url, headers={"User-Agent": _USER_AGENT})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 header_len = int(resp.headers.get("Content-Length") or 0)
                 total = header_len or item.size
@@ -388,10 +402,11 @@ def download_skin_zip(
             os.replace(tmp, dest)
             _remember_mirror(url)
             get_logger().info(
-                "Downloaded store skin %s (%d bytes) via %s (sha256 verified)",
+                "Downloaded store skin %s (%d bytes) via %s (%s)",
                 item.slug,
                 downloaded,
                 label,
+                "sha256 verified" if expected_sha else "no sha256",
             )
             return dest
         except DownloadCancelledError:

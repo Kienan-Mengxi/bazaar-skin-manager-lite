@@ -9,12 +9,34 @@ import logging
 import os
 import re
 import sqlite3
+import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from paths import data_root, manager_root
 
 LOGGER = logging.getLogger("bazaar_skin_lite.native_skins")
+_HERO_SCAN_LOCKS_GUARD = threading.Lock()
+_HERO_SCAN_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _hero_scan_lock(hero_code: str) -> threading.Lock:
+    key = hero_code.casefold()
+    with _HERO_SCAN_LOCKS_GUARD:
+        lk = _HERO_SCAN_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _HERO_SCAN_LOCKS[key] = lk
+        return lk
+
+
+def _open_sqlite_readonly(path: Path) -> sqlite3.Connection:
+    uri_base = path.resolve().as_uri()
+    try:
+        return sqlite3.connect(uri_base + "?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.OperationalError:
+        return sqlite3.connect(uri_base + "?mode=ro&immutable=1", uri=True, timeout=2.0)
 _GAMEDATA_CACHE_KEY: tuple[str, int, str, int] | None = None
 _GAMEDATA_CACHE_VALUE: dict[str, dict] = {}
 
@@ -242,11 +264,7 @@ def _load_gamedata_hero_skins(
     zh_map: dict[str, str] = {}
     if zh_path.is_file():
         try:
-            con_zh = sqlite3.connect(
-                zh_path.resolve().as_uri() + "?mode=ro",
-                uri=True,
-                timeout=2.0,
-            )
+            con_zh = _open_sqlite_readonly(zh_path)
             try:
                 zh_map = dict(con_zh.execute("SELECT hash, text FROM translation").fetchall())
             finally:
@@ -257,11 +275,7 @@ def _load_gamedata_hero_skins(
 
     result: dict[str, dict] = {}
     try:
-        con = sqlite3.connect(
-            db_path.resolve().as_uri() + "?mode=ro",
-            uri=True,
-            timeout=2.0,
-        )
+        con = _open_sqlite_readonly(db_path)
         try:
             row = con.execute(
                 "SELECT Data FROM collectibles WHERE Id='hero_skin'"
@@ -361,6 +375,18 @@ def _scan_hero_bundles(
     """
     if game_dir is None:
         return []
+    with _hero_scan_lock(hero_code):
+        return _scan_hero_bundles_locked(
+            hero_code, game_dir, extract_thumbs=extract_thumbs
+        )
+
+
+def _scan_hero_bundles_locked(
+    hero_code: str,
+    game_dir: Path,
+    *,
+    extract_thumbs: bool = False,
+) -> list[dict]:
     bundle_dir = (
         Path(game_dir)
         / "TheBazaar_Data"
@@ -416,7 +442,7 @@ def _scan_hero_bundles(
     scanned: list[dict] = []
     for bp in bundles:
         try:
-            env = UnityPy.load(str(bp))
+            env = UnityPy.load(bp.read_bytes())
         except Exception:
             continue
 
@@ -511,18 +537,18 @@ def _scan_hero_bundles(
                             pass
 
     try:
-        cache_file.write_text(
-            json.dumps(
-                {
-                    "schema_version": _NATIVE_SKIN_CACHE_SCHEMA_VERSION,
-                    "fingerprint": fingerprint,
-                    "skins": scanned,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
+        payload_text = json.dumps(
+            {
+                "schema_version": _NATIVE_SKIN_CACHE_SCHEMA_VERSION,
+                "fingerprint": fingerprint,
+                "skins": scanned,
+            },
+            ensure_ascii=False,
+            indent=2,
         )
+        tmp_cache = cache_file.with_name(f".{cache_file.name}.{uuid.uuid4().hex[:6]}.tmp")
+        tmp_cache.write_text(payload_text, encoding="utf-8")
+        os.replace(tmp_cache, cache_file)
     except Exception:
         pass
     return scanned

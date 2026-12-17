@@ -15,11 +15,21 @@ namespace BazaarSpineTrigger
 {
     internal static class SpineAnimationHelper
     {
+        private const int MaxCachedOriginalAssets = 12;
+
         private static readonly Dictionary<int, float> LastTriggeredAt =
             new Dictionary<int, float>();
         private static readonly Dictionary<string, UnityEngine.Object> CachedOriginalAssets =
             new Dictionary<string, UnityEngine.Object>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, List<UnityEngine.Object>> CachedOriginalOwnedObjects =
+            new Dictionary<string, List<UnityEngine.Object>>(StringComparer.OrdinalIgnoreCase);
+        private static readonly LinkedList<string> CachedOriginalLru =
+            new LinkedList<string>();
         private static readonly System.Random Rng = new System.Random();
+
+        private static MethodInfo _loadImage3Method;
+        private static MethodInfo _loadImage2Method;
+        private static bool _loadImageLookedUp;
 
         private static Type _skeletonAnimationType;
         private static FieldInfo _skeletonDataAssetField;
@@ -362,12 +372,11 @@ namespace BazaarSpineTrigger
                 byte[] pngBytes = File.ReadAllBytes(pngPath);
                 Texture2D tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
                 tex.name = prefix;
-                if (!LoadImageIntoTexture(tex, pngBytes))
+                if (!LoadImageIntoTexture(tex, pngBytes, true))
                 {
                     UnityEngine.Object.Destroy(tex);
                     return null;
                 }
-                tex.Apply(false, false);
 
                 string atlasText = File.ReadAllText(atlasPath);
                 TextAsset atlasTextAsset = new TextAsset(atlasText);
@@ -520,10 +529,16 @@ namespace BazaarSpineTrigger
                     fillStateData.Invoke(sda, new object[] { true });
                 }
 
+                List<UnityEngine.Object> owned = new List<UnityEngine.Object>();
                 KeepAlive(tex);
-                KeepAlive(atlasAsset as UnityEngine.Object);
+                owned.Add(tex);
+                UnityEngine.Object atlasUnityObj = atlasAsset as UnityEngine.Object;
+                KeepAlive(atlasUnityObj);
+                if (atlasUnityObj != null) owned.Add(atlasUnityObj);
                 KeepAlive(atlasTextAsset);
+                owned.Add(atlasTextAsset);
                 KeepAlive(dummySkelJson);
+                owned.Add(dummySkelJson);
                 try
                 {
                     FieldInfo matsField = AccessTools.Field(spineAtlasAssetType, "materials");
@@ -533,6 +548,7 @@ namespace BazaarSpineTrigger
                         foreach (Material m in createdMats)
                         {
                             KeepAlive(m);
+                            if (m != null) owned.Add(m);
                         }
                     }
                 }
@@ -540,7 +556,8 @@ namespace BazaarSpineTrigger
                 {
                 }
                 KeepAlive(sda);
-                CachedOriginalAssets[prefix] = sda;
+                owned.Add(sda);
+                RegisterCachedOriginal(prefix, sda, owned);
                 return sda;
             }
             catch (Exception ex)
@@ -621,23 +638,93 @@ namespace BazaarSpineTrigger
             return null;
         }
 
-        internal static bool LoadImageIntoTexture(Texture2D tex, byte[] pngBytes)
+        private static void RegisterCachedOriginal(
+            string prefix,
+            UnityEngine.Object sda,
+            List<UnityEngine.Object> owned)
         {
-            Type imgConv = AccessTools.TypeByName("UnityEngine.ImageConversion");
-            if (imgConv == null)
+            CachedOriginalAssets[prefix] = sda;
+            CachedOriginalOwnedObjects[prefix] = owned;
+            LinkedListNode<string> existing = CachedOriginalLru.Find(prefix);
+            if (existing != null)
             {
-                return false;
+                CachedOriginalLru.Remove(existing);
             }
-            MethodInfo loadMethod = AccessTools.Method(
-                imgConv,
-                "LoadImage",
-                new[] { typeof(Texture2D), typeof(byte[]) });
-            if (loadMethod == null)
+            CachedOriginalLru.AddFirst(prefix);
+            while (CachedOriginalLru.Count > MaxCachedOriginalAssets)
             {
-                return false;
+                string evict = CachedOriginalLru.Last.Value;
+                CachedOriginalLru.RemoveLast();
+                CachedOriginalAssets.Remove(evict);
+                List<UnityEngine.Object> objs;
+                if (CachedOriginalOwnedObjects.TryGetValue(evict, out objs))
+                {
+                    CachedOriginalOwnedObjects.Remove(evict);
+                    if (objs != null)
+                    {
+                        foreach (UnityEngine.Object obj in objs)
+                        {
+                            if (obj != null)
+                            {
+                                UnityEngine.Object.Destroy(obj);
+                            }
+                        }
+                    }
+                }
             }
-            object res = loadMethod.Invoke(null, new object[] { tex, pngBytes });
-            return res is bool && (bool)res;
+        }
+
+        internal static void ClearCache()
+        {
+            foreach (KeyValuePair<string, List<UnityEngine.Object>> kv in CachedOriginalOwnedObjects)
+            {
+                if (kv.Value == null)
+                {
+                    continue;
+                }
+                foreach (UnityEngine.Object obj in kv.Value)
+                {
+                    if (obj != null)
+                    {
+                        UnityEngine.Object.Destroy(obj);
+                    }
+                }
+            }
+            CachedOriginalOwnedObjects.Clear();
+            CachedOriginalAssets.Clear();
+            CachedOriginalLru.Clear();
+            LastTriggeredAt.Clear();
+        }
+
+        internal static bool LoadImageIntoTexture(Texture2D tex, byte[] pngBytes, bool markNonReadable = true)
+        {
+            if (!_loadImageLookedUp)
+            {
+                _loadImageLookedUp = true;
+                Type imgConv = AccessTools.TypeByName("UnityEngine.ImageConversion");
+                if (imgConv != null)
+                {
+                    _loadImage3Method = AccessTools.Method(
+                        imgConv,
+                        "LoadImage",
+                        new[] { typeof(Texture2D), typeof(byte[]), typeof(bool) });
+                    _loadImage2Method = AccessTools.Method(
+                        imgConv,
+                        "LoadImage",
+                        new[] { typeof(Texture2D), typeof(byte[]) });
+                }
+            }
+            if (_loadImage3Method != null)
+            {
+                object res3 = _loadImage3Method.Invoke(null, new object[] { tex, pngBytes, markNonReadable });
+                return res3 is bool && (bool)res3;
+            }
+            if (_loadImage2Method != null)
+            {
+                object res2 = _loadImage2Method.Invoke(null, new object[] { tex, pngBytes });
+                return res2 is bool && (bool)res2;
+            }
+            return false;
         }
 
         public static void TriggerOnPvpRoot(GameObject skinRoot)
@@ -682,6 +769,21 @@ namespace BazaarSpineTrigger
                 if (LastTriggeredAt.TryGetValue(instanceId, out prev) && (now - prev) < 0.6f)
                 {
                     continue;
+                }
+                if (LastTriggeredAt.Count > 128)
+                {
+                    List<int> staleIds = new List<int>();
+                    foreach (KeyValuePair<int, float> kv in LastTriggeredAt)
+                    {
+                        if ((now - kv.Value) > 30f)
+                        {
+                            staleIds.Add(kv.Key);
+                        }
+                    }
+                    foreach (int sid in staleIds)
+                    {
+                        LastTriggeredAt.Remove(sid);
+                    }
                 }
                 LastTriggeredAt[instanceId] = now;
 

@@ -569,7 +569,7 @@ namespace BazaarSpineTrigger
                 }
                 Texture2D tex = new Texture2D(2, 2, TextureFormat.RGBA32, false);
                 tex.name = "BazaarSpineTrigger/anim_sheet_" + prefix;
-                if (!SpineAnimationHelper.LoadImageIntoTexture(tex, pngBytes))
+                if (!SpineAnimationHelper.LoadImageIntoTexture(tex, pngBytes, true))
                 {
                     if (Plugin.Log != null && LoggedMissingFiles.Add("decode|" + rule.FilePath))
                     {
@@ -582,7 +582,6 @@ namespace BazaarSpineTrigger
                 }
                 tex.wrapMode = TextureWrapMode.Clamp;
                 tex.filterMode = FilterMode.Bilinear;
-                tex.Apply(false, false);
                 SpineAnimationHelper.KeepAlive(tex);
 
                 int cellW = tex.width / rule.Cols;
@@ -830,7 +829,8 @@ namespace BazaarSpineTrigger
                 yield break;
             }
 
-            for (int frame = 0; frame < 300; frame++)
+            float taskDeadline = Time.unscaledTime + 5.0f;
+            while (Time.unscaledTime < taskDeadline)
             {
                 bool completed = false;
                 try
@@ -885,8 +885,9 @@ namespace BazaarSpineTrigger
                 yield break;
             }
 
-            int nonCustomFrames = 0;
-            for (int frame = 0; frame < 240; frame++)
+            float spriteDeadline = Time.unscaledTime + 4.0f;
+            float firstNonCustomAt = -1f;
+            while (Time.unscaledTime < spriteDeadline)
             {
                 if (ec == null)
                 {
@@ -899,12 +900,20 @@ namespace BazaarSpineTrigger
                         sr.sprite.name,
                         "BazaarSkinManager/portrait_gameplay",
                         StringComparison.Ordinal);
-                    if (isCustomName || nonCustomFrames >= 25)
+                    if (isCustomName)
                     {
                         AnimatedPortraitHelper.AttachToSpriteRenderer(skinName, sr);
                         yield break;
                     }
-                    nonCustomFrames++;
+                    if (firstNonCustomAt < 0f)
+                    {
+                        firstNonCustomAt = Time.unscaledTime;
+                    }
+                    else if ((Time.unscaledTime - firstNonCustomAt) >= 0.45f)
+                    {
+                        AnimatedPortraitHelper.AttachToSpriteRenderer(skinName, sr);
+                        yield break;
+                    }
                 }
                 yield return null;
             }
@@ -974,7 +983,8 @@ namespace BazaarSpineTrigger
                 yield break;
             }
 
-            for (int frame = 0; frame < 240; frame++)
+            float encDeadline = Time.unscaledTime + 4.0f;
+            while (Time.unscaledTime < encDeadline)
             {
                 bool completed = false;
                 try

@@ -18,7 +18,7 @@ namespace BazaarSpineTrigger
     {
         public const string PluginGuid = "bazaar-skin-lite.spine-pvp-trigger";
         public const string PluginName = "Bazaar Spine PvP Trigger";
-        public const string PluginVersion = "1.6.5";
+        public const string PluginVersion = "1.6.6";
 
         internal static BepInEx.Logging.ManualLogSource Log;
         internal static Plugin Instance;
@@ -29,12 +29,14 @@ namespace BazaarSpineTrigger
         private float _nextAudioListenerCheck;
         private float _nextConfigHotReloadCheck;
         private float _nextPortraitScanCheck;
+        private int _appliedConfigGeneration;
 
         private void Awake()
         {
             Instance = this;
             Log = Logger;
-            TriggerConfig.ReloadIfNeeded();
+            TriggerConfig.ReloadIfNeeded(true);
+            _appliedConfigGeneration = TriggerConfig.Generation;
             AnimatedPortraitHelper.PreheatAsync();
             SceneManager.sceneLoaded += OnSceneLoaded;
             EnsureAudioListener();
@@ -71,8 +73,11 @@ namespace BazaarSpineTrigger
             if (Time.unscaledTime >= _nextConfigHotReloadCheck)
             {
                 _nextConfigHotReloadCheck = Time.unscaledTime + 0.75f;
-                if (TriggerConfig.ReloadIfNeeded())
+                TriggerConfig.ReloadIfNeeded(true);
+                int currentGen = TriggerConfig.Generation;
+                if (currentGen != _appliedConfigGeneration)
                 {
+                    _appliedConfigGeneration = currentGen;
                     ScenePlacementHelper.ReapplyAllLive();
                     AnimatedPortraitHelper.PreheatAsync();
                 }
@@ -94,6 +99,7 @@ namespace BazaarSpineTrigger
         {
             SceneManager.sceneLoaded -= OnSceneLoaded;
             AnimatedPortraitHelper.ClearAll();
+            SpineAnimationHelper.ClearCache();
             if (_harmony != null)
             {
                 _harmony.UnpatchSelf();

@@ -247,7 +247,8 @@ namespace BazaarSpineTrigger
                 yield break;
             }
 
-            for (int frame = 0; frame < 180; frame++)
+            float loadDeadline = Time.unscaledTime + 5.0f;
+            while (Time.unscaledTime < loadDeadline)
             {
                 bool completed = false;
                 try

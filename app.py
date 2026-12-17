@@ -92,7 +92,10 @@ from ui.card_render import (
 )
 from ui.confirm_dialog import ask_scrollable_confirm, show_scrollable_result
 from ui.drag_controller import DragControllerMixin
-from ui.hero_roster_panel import HeroRosterPanelMixin
+from ui.hero_roster_panel import (
+    HeroRosterPanelMixin,
+    slot_status_badge as _slot_status_badge,
+)
 from ui.native_skin_picker import NativeSkinPickerDialog
 from ui.settings_dialog import SkinSettingsDialog
 from ui.skin_store_dialog import SkinStoreDialog
@@ -163,20 +166,6 @@ def _reinstall_badge_text(pack: PackInfo) -> str | None:
     return None
 
 
-def _slot_status_badge(adapter_id: str, pack: PackInfo) -> tuple[str, str, str] | None:
-    """Return accurate per-slot status pill for a left-side hero skin slot."""
-    if not pack.deployed:
-        return None
-    deployed_set = {s.casefold() for s in pack.deployed_adapter_ids}
-    if deployed_set:
-        if adapter_id.casefold() not in deployed_set:
-            return ("待安装", TAG_WARN_BG, TAG_WARN_TEXT)
-        if pack.settings_dirty:
-            return ("需重装", TAG_WARN_BG, TAG_WARN_TEXT)
-        return ("已安装", TAG_DEPLOYED_BG, TAG_DEPLOYED_TEXT)
-    return _tile_status_badge(pack)
-
-
 def _tile_status_badge(pack: PackInfo) -> tuple[str, str, str] | None:
     """Return compact corner pill (text, bg, fg) for a skin tile."""
     n_slots = len(pack.assigned_adapter_ids)
@@ -230,6 +219,7 @@ class BazaarSkinLiteApp(
 
         self.busy = False
         self._refreshing = False
+        self._refresh_pending = False
         self._refresh_generation = 0
         self._pending_refresh_result: tuple[int, GameStatus | None, list[PackInfo] | None, str | None] | None = None
         self._refresh_poll_job: str | None = None
@@ -974,13 +964,20 @@ class BazaarSkinLiteApp(
         self._apply_refreshed_state(status, packs)
         if str(self.status_label.cget("text") or "").startswith("正在"):
             self.status_label.configure(text="就绪", text_color=TEXT_SECONDARY)
+        if self._refresh_pending and not self.busy:
+            self._refresh_pending = False
+            self.after(20, self.refresh_async)
 
     def refresh_async(self) -> None:
         """Reload game diagnostics, skin packs, and PIL thumbnails off the UI thread."""
         self._startup_refresh_job = None
-        if self.busy or self._refreshing:
+        if self.busy:
+            return
+        if self._refreshing:
+            self._refresh_pending = True
             return
         self._refreshing = True
+        self._refresh_pending = False
         self._refresh_generation += 1
         gen = self._refresh_generation
         self._pending_refresh_result = None
@@ -1038,6 +1035,9 @@ class BazaarSkinLiteApp(
         self._apply_refreshed_state(status, packs)
         if str(self.status_label.cget("text") or "").startswith("正在"):
             self.status_label.configure(text="就绪", text_color=TEXT_SECONDARY)
+        if self._refresh_pending and not self.busy:
+            self._refresh_pending = False
+            self.after(20, self.refresh_async)
 
     def _render_game_status(self) -> None:
         status = self.game_status
@@ -1769,10 +1769,63 @@ class BazaarSkinLiteApp(
 
     # ---- Button States & Background Runner -------------------------------
 
+    def _pending_install_slot_counts(
+        self, slot_assignments: list[tuple[str, PackInfo]]
+    ) -> tuple[int, int, int]:
+        """Return (pending_count, removed_count, total_count) for the left deploy button.
+
+        When an existing deployment is active (and no game update is pending),
+        ``pending_count`` counts ONLY left-side slots that are newly bound
+        (not yet installed on that slot) or marked ``settings_dirty`` (需重装),
+        excluding already-installed unchanged slots.
+        """
+        total = len(slot_assignments)
+        deployed = bool(self.game_status and self.game_status.deployed)
+        game_updated = bool(self.game_status and self.game_status.game_update_detected)
+        bep_ready = bool(self.game_status and self.game_status.bepinex_ready)
+        dir_changed = bool(self.game_status and self.game_status.deployed_game_dir_changed)
+        if total == 0:
+            return 0, 0, 0
+        if not deployed or game_updated or not bep_ready or dir_changed:
+            return total, 0, total
+
+        pending = 0
+        current_aids: set[str] = set()
+        for aid, pack in slot_assignments:
+            aid_cf = aid.casefold()
+            current_aids.add(aid_cf)
+            deployed_set = {s.casefold() for s in pack.deployed_adapter_ids}
+            if not pack.deployed:
+                pending += 1
+            elif deployed_set:
+                if aid_cf not in deployed_set or pack.settings_dirty:
+                    pending += 1
+            else:
+                if pack.settings_dirty or (
+                    pack.assigned_hero_display != pack.deployed_hero_display
+                ):
+                    pending += 1
+
+        # Prefer authoritative deployed adapter list from install-manifest.json
+        # (so deleting a deployed pack from the library still accurately reports
+        # removed slots), falling back to self.packs when GameStatus omits it.
+        status_deployed_aids = {
+            s.casefold()
+            for s in (self.game_status.deployed_adapter_ids if self.game_status else ())
+            if s
+        }
+        all_deployed_aids = status_deployed_aids or {
+            s.casefold() for p in self.packs for s in p.deployed_adapter_ids
+        }
+        removed = len(all_deployed_aids - current_aids) if all_deployed_aids else 0
+        return pending, removed, total
+
     def _update_buttons(self) -> None:
-        assigned_count = len(self._ordered_slot_assignments())
+        slot_assignments = self._ordered_slot_assignments()
+        assigned_count = len(slot_assignments)
         game_ok = bool(self.game_status and self.game_status.found)
         deployed = bool(self.game_status and self.game_status.deployed)
+        game_updated = bool(self.game_status and self.game_status.game_update_detected)
 
         state_normal = "disabled" if self.busy else "normal"
         self.btn_browse_game.configure(state=state_normal)
@@ -1787,7 +1840,22 @@ class BazaarSkinLiteApp(
         if hasattr(self, "btn_restore_external"):
             self.btn_restore_external.configure(state=state_normal)
 
-        deploy_label = f"一键安装 ({assigned_count})" if assigned_count > 0 else "一键安装"
+        bep_ready = bool(self.game_status and self.game_status.bepinex_ready)
+        dir_changed = bool(self.game_status and self.game_status.deployed_game_dir_changed)
+        pending_count, removed_count, _total = self._pending_install_slot_counts(
+            slot_assignments
+        )
+        if assigned_count == 0:
+            deploy_label = "一键安装"
+        elif deployed and not game_updated and bep_ready and not dir_changed:
+            if pending_count > 0:
+                deploy_label = f"一键更新 ({pending_count})"
+            elif removed_count > 0:
+                deploy_label = f"一键更新 (-{removed_count})"
+            else:
+                deploy_label = "一键更新"
+        else:
+            deploy_label = f"一键安装 ({pending_count})"
         self.btn_deploy.configure(
             text=deploy_label,
             state="normal" if (not self.busy and game_ok and assigned_count > 0) else "disabled",
@@ -2258,10 +2326,10 @@ class BazaarSkinLiteApp(
             messagebox.showerror("未找到游戏", "请先选择游戏目录。", parent=self)
             return
 
-        summary_lines = [
-            f"• {self.service.slot_display_name(aid)}  ←  {p.name}"
-            for aid, p in slot_assignments
-        ]
+        slot_pairs = [(aid, p.pack_id) for aid, p in slot_assignments]
+        pack_by_aid = {aid.casefold(): p for aid, p in slot_assignments}
+        plan = self.service.plan_deploy_slots(slot_pairs)
+
         notes = []
         if self.service.pvp_player_only:
             notes.append("PvP 仅己方显示：已开启（同皮肤对手显示原版动态立绘）。")
@@ -2272,22 +2340,77 @@ class BazaarSkinLiteApp(
         if status.game_update_detected:
             notes.append("提示：检测到游戏版本已更新，本次安装将按最新游戏文件重新构建。")
 
-        header_line = f"确认关闭游戏并一键安装左侧已绑定的 {len(slot_assignments)} 个皮肤槽位？"
+        if plan.incremental and plan.to_skip:
+            co_res = {aid.casefold() for aid in plan.co_resident_adapter_ids}
+            summary_lines: list[str] = []
+            for aid, _pid in plan.to_install:
+                p = pack_by_aid.get(aid.casefold())
+                pname = p.name if p is not None else _pid
+                if aid.casefold() in co_res:
+                    tag = "[同包同步]"
+                elif p is not None and p.deployed and aid.casefold() in {
+                    x.casefold() for x in p.deployed_adapter_ids
+                }:
+                    tag = "[需重装]"
+                else:
+                    tag = "[新增]"
+                summary_lines.append(
+                    f"• {tag} {self.service.slot_display_name(aid)}  ←  {pname}"
+                )
+            for r_aid in plan.removed_adapter_ids:
+                summary_lines.append(
+                    f"• [解绑卸载] {self.service.slot_display_name(r_aid)}（恢复原版）"
+                )
+            if not summary_lines:
+                summary_lines = [
+                    f"• 当前 {len(plan.to_skip)} 个已绑定槽位均已是最新安装状态，无需重复写入游戏包。"
+                ]
+            if plan.to_install:
+                header_line = (
+                    f"确认关闭游戏并增量安装 {len(plan.to_install)} 个变更槽位"
+                    f"（将跳过 {len(plan.to_skip)} 个已安装且无需重装的槽位）？"
+                )
+                confirm_btn = "确认增量安装"
+            elif plan.removed_adapter_ids:
+                header_line = (
+                    f"确认关闭游戏并卸载 {len(plan.removed_adapter_ids)} 个已解绑槽位"
+                    f"（保留其余 {len(plan.to_skip)} 个已安装槽位不变）？"
+                )
+                confirm_btn = "确认更新"
+            else:
+                header_line = (
+                    f"全部 {len(plan.to_skip)} 个已绑定槽位均为最新状态，是否仅同步运行配置？"
+                )
+                confirm_btn = "同步配置"
+            if plan.co_resident_adapter_ids:
+                notes.append(
+                    f"注：其中 {len(plan.co_resident_adapter_ids)} 个槽位因与变更皮肤共用同一游戏资源包，将一并同步写入以保证完整。"
+                )
+            notes.append(
+                f"增量模式：其余 {len(plan.to_skip)} 个已安装皮肤槽位不会重复安装。"
+            )
+            dialog_title = "增量安装皮肤"
+        else:
+            summary_lines = [
+                f"• {self.service.slot_display_name(aid)}  ←  {p.name}"
+                for aid, p in slot_assignments
+            ]
+            header_line = f"确认关闭游戏并一键安装左侧已绑定的 {len(slot_assignments)} 个皮肤槽位？"
+            confirm_btn = "确认安装"
+            dialog_title = "一键安装皮肤"
+
         if not ask_scrollable_confirm(
             self,
-            title="一键安装皮肤",
+            title=dialog_title,
             header=header_line,
             items=summary_lines,
             notes=notes,
-            confirm_text="确认安装",
+            confirm_text=confirm_btn,
             cancel_text="取消",
         ):
             return
 
-        slot_pairs = [(aid, p.pack_id) for aid, p in slot_assignments]
-
         def _done(result: DeployResult) -> None:
-            deployed_items = [f"• {item}" for item in result.deployed_packs]
             has_important_warn = any(
                 ("验证游戏文件的完整性" in w) or ("动态 Spine" in w) or ("回退" in w)
                 for w in (result.warnings or [])
@@ -2297,40 +2420,89 @@ class BazaarSkinLiteApp(
                 label = "重要提示" if has_important_warn else "兼容提示"
                 warn_notes.append(f"{label} ({len(result.warnings)})：")
                 warn_notes.extend(f"- {w}" for w in result.warnings)
+
+            if result.incremental and result.skipped_packs:
+                if result.updated_packs:
+                    display_items = [f"• {item}" for item in result.updated_packs]
+                    status_txt = (
+                        f"已增量安装 {len(result.updated_packs)} 个槽位"
+                        f"（跳过 {len(result.skipped_packs)} 个已安装）"
+                    )
+                    header_ok = (
+                        f"已增量安装 {len(result.updated_packs)} 个皮肤槽位"
+                        f"（跳过 {len(result.skipped_packs)} 个无需重装的已安装槽位）："
+                    )
+                elif result.removed_count:
+                    display_items = [
+                        f"• 已恢复 {result.removed_count} 个解绑槽位为原版",
+                        f"• 保留 {len(result.skipped_packs)} 个已安装槽位不变",
+                    ]
+                    status_txt = (
+                        f"已卸载 {result.removed_count} 个槽位"
+                        f"（保留 {len(result.skipped_packs)} 个已安装）"
+                    )
+                    header_ok = (
+                        f"已卸载 {result.removed_count} 个已解绑槽位"
+                        f"（其余 {len(result.skipped_packs)} 个已安装槽位未重复安装）："
+                    )
+                else:
+                    display_items = [f"• {item}" for item in result.skipped_packs]
+                    status_txt = f"全部 {len(result.skipped_packs)} 个槽位均为最新状态"
+                    header_ok = (
+                        f"全部 {len(result.skipped_packs)} 个已安装皮肤槽位均无需重装（已同步运行配置）："
+                    )
+                if result.removed_count and result.updated_packs:
+                    warn_notes.insert(0, f"同时已恢复 {result.removed_count} 个已解绑的旧皮肤槽位为原版。")
+            else:
+                display_items = [f"• {item}" for item in result.deployed_packs]
+                status_txt = f"已安装 {len(result.deployed_packs)} 个皮肤槽位"
+                header_ok = f"已成功安装 {len(result.deployed_packs)} 个皮肤槽位："
+
             if has_important_warn:
                 self.status_label.configure(
-                    text=f"已安装 {len(result.deployed_packs)} 个槽位（含重要提示，请查看弹窗）",
+                    text=f"{status_txt}（含重要提示，请查看弹窗）",
                     text_color=TAG_WARN_TEXT,
                 )
                 show_scrollable_result(
                     self,
                     title="安装完成（含重要提示）",
-                    header=f"已完成 {len(result.deployed_packs)} 个皮肤槽位安装（含重要提示）：",
-                    items=deployed_items,
+                    header=f"{header_ok.rstrip('：')}（含重要提示）：",
+                    items=display_items,
                     notes=warn_notes,
                     is_warning=True,
                 )
             else:
                 self.status_label.configure(
-                    text=f"已安装 {len(result.deployed_packs)} 个皮肤槽位",
+                    text=status_txt,
                     text_color=TAG_DEPLOYED_TEXT,
                 )
                 show_scrollable_result(
                     self,
                     title="安装完成",
-                    header=f"已成功安装 {len(result.deployed_packs)} 个皮肤槽位：",
-                    items=deployed_items,
+                    header=header_ok,
+                    items=display_items,
                     notes=warn_notes or None,
                     is_warning=False,
                 )
 
+        if plan.incremental and plan.to_skip:
+            if plan.to_install:
+                spin_title = f"正在增量安装 {len(plan.to_install)} 个变更槽位…"
+                spin_sub = f"已自动跳过 {len(plan.to_skip)} 个无需重装的已安装槽位，请勿关闭窗口"
+            else:
+                spin_title = "正在增量同步皮肤配置…"
+                spin_sub = f"保留 {len(plan.to_skip)} 个已安装槽位不变，请勿关闭窗口"
+        else:
+            spin_title = f"正在一键安装 {len(slot_pairs)} 个皮肤槽位…"
+            spin_sub = "正在写入游戏资源与运行配置，请勿关闭窗口"
+
         self._run_async(
-            f"正在安装 {len(slot_pairs)} 个皮肤槽位…",
+            spin_title,
             lambda pairs=slot_pairs: self.service.deploy_slots(pairs),
             _done,
             show_spinner=True,
-            spinner_title=f"正在一键安装 {len(slot_pairs)} 个皮肤槽位…",
-            spinner_subtitle="正在写入游戏资源与运行配置，请勿关闭窗口",
+            spinner_title=spin_title,
+            spinner_subtitle=spin_sub,
         )
 
     def _undeploy_clicked(self) -> None:
@@ -2352,15 +2524,30 @@ class BazaarSkinLiteApp(
             if prev_assigned_ids:
                 self._sync_skin_grid(highlight_pack_ids=prev_assigned_ids)
             if deployed:
-                self.status_label.configure(
-                    text="已还原为游戏原版，左侧皮肤已全部移回右侧皮肤库",
-                    text_color=TAG_DEPLOYED_TEXT,
-                )
-                messagebox.showinfo(
-                    "还原完成",
-                    "游戏已恢复为原版状态，左侧绑定的皮肤已全部脱下移回右侧皮肤库。",
-                    parent=self,
-                )
+                warns = list(getattr(self.service, "last_undeploy_warnings", None) or [])
+                if warns:
+                    self.status_label.configure(
+                        text="还原完成（部分文件存在警告）",
+                        text_color=TAG_WARN_TEXT,
+                    )
+                    warn_text = "\n".join(f"• {translate_runtime_warning(w)}" for w in warns[:6])
+                    messagebox.showwarning(
+                        "还原完成（含提醒）",
+                        "已卸载皮肤插件并将左侧皮肤移回右侧皮肤库，但以下文件因外部改动未能自动恢复原版：\n\n"
+                        f"{warn_text}\n\n"
+                        "如需彻底恢复游戏原版，建议在 Steam 中「验证游戏文件的完整性」。",
+                        parent=self,
+                    )
+                else:
+                    self.status_label.configure(
+                        text="已还原为游戏原版，左侧皮肤已全部移回右侧皮肤库",
+                        text_color=TAG_DEPLOYED_TEXT,
+                    )
+                    messagebox.showinfo(
+                        "还原完成",
+                        "游戏已恢复为原版状态，左侧绑定的皮肤已全部脱下移回右侧皮肤库。",
+                        parent=self,
+                    )
             else:
                 self.status_label.configure(
                     text="已将左侧皮肤全部脱下移回右侧皮肤库",

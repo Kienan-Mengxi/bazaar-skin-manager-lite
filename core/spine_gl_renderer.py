@@ -112,16 +112,25 @@ class SpineGLRenderer:
         self._bg_texture: int = 0
         self._read_buf = None
 
-        self._user32 = ctypes.windll.user32
-        self._gdi32 = ctypes.windll.gdi32
-        self._gl = ctypes.windll.opengl32
+        # Use dedicated WinDLL handles so argtypes/restype mutations never collide
+        # with global ctypes.windll singletons used by Tkinter or other modules.
+        self._user32 = ctypes.WinDLL("user32")
+        self._gdi32 = ctypes.WinDLL("gdi32")
+        self._gl = ctypes.WinDLL("opengl32")
 
-        self._bind_win32_gl()
-        self._init_context()
-        self._init_fbo_procs()
-        self._upload_pages(preloaded_pages)
-        if background_image is not None:
-            self._bg_texture = self._upload_pil_image(background_image.convert("RGBA"))
+        try:
+            self._bind_win32_gl()
+            self._init_context()
+            self._init_fbo_procs()
+            self._upload_pages(preloaded_pages)
+            if background_image is not None:
+                self._bg_texture = self._upload_pil_image(background_image.convert("RGBA"))
+        except Exception:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
 
     def _bind_win32_gl(self) -> None:
         u = self._user32

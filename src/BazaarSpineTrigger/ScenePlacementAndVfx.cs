@@ -435,6 +435,13 @@ namespace BazaarSpineTrigger
 
             anchor.transform.localScale = newScale;
             anchor.transform.localPosition = newPos;
+            // Eliminate first-frame mirror flicker when intermediate child transforms
+            // between anchor and SkeletonTransform carry negative localScale.x.
+            if (anchor.SkeletonTransform != null && anchor.SkeletonTransform.lossyScale.x < 0f)
+            {
+                newScale.x = -newScale.x;
+                anchor.transform.localScale = newScale;
+            }
 
             string logKey = string.Format(
                 CultureInfo.InvariantCulture,

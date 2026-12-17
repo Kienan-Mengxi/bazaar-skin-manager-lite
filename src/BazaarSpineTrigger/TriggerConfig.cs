@@ -54,10 +54,25 @@ namespace BazaarSpineTrigger
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         private static DateTime _lastWriteUtc = DateTime.MinValue;
+        private static long _lastStatCheckTicks;
+        private static int _generation;
         private static bool _loadedOnce;
         private static bool _pvpPlayerOnly;
         private static bool _autoNormalizeScenes = true;
         private static string _origDir = string.Empty;
+
+        private const long StatThrottleTicks = 300 * TimeSpan.TicksPerMillisecond;
+
+        public static int Generation
+        {
+            get
+            {
+                lock (Sync)
+                {
+                    return _generation;
+                }
+            }
+        }
 
         public static int RuleCount
         {
@@ -460,11 +475,18 @@ namespace BazaarSpineTrigger
             return true;
         }
 
-        public static bool ReloadIfNeeded()
+        public static bool ReloadIfNeeded(bool force = false)
         {
             string path = ConfigFilePath();
             lock (Sync)
             {
+                long nowTicks = DateTime.UtcNow.Ticks;
+                if (!force && _loadedOnce && (nowTicks - _lastStatCheckTicks) < StatThrottleTicks)
+                {
+                    return false;
+                }
+                _lastStatCheckTicks = nowTicks;
+
                 if (!File.Exists(path))
                 {
                     bool hadData = _loadedOnce &&
@@ -481,6 +503,10 @@ namespace BazaarSpineTrigger
                     }
                     _loadedOnce = true;
                     _lastWriteUtc = DateTime.MinValue;
+                    if (hadData)
+                    {
+                        _generation++;
+                    }
                     return hadData;
                 }
 
@@ -575,6 +601,7 @@ namespace BazaarSpineTrigger
                     }
                     _lastWriteUtc = writeUtc;
                     _loadedOnce = true;
+                    _generation++;
                     if (wasLoaded && Plugin.Log != null)
                     {
                         Plugin.Log.LogInfo(

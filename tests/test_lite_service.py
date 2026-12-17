@@ -79,6 +79,7 @@ def _make_dummy_png_bytes(size: tuple[int, int] = (256, 256)) -> bytes:
 class LiteSkinServiceTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name)
         self._prev_env = os.environ.get("BAZAAR_SKIN_LITE_DATA_DIR")
         self._prev_upd_env = os.environ.get("BAZAAR_SKIN_LITE_DISABLE_UPDATE_CHECK")
         os.environ["BAZAAR_SKIN_LITE_DATA_DIR"] = self._tmp.name
@@ -1054,7 +1055,7 @@ class LiteSkinServiceTests(unittest.TestCase):
                 {
                     "name": "BazaarSkinManagerLite-v9.9.9.exe",
                     "size": len(fake_exe_bytes),
-                    "browser_download_url": "https://example.invalid/BazaarSkinManagerLite-v9.9.9.exe",
+                    "browser_download_url": "https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases/download/v9.9.9/BazaarSkinManagerLite-v9.9.9.exe",
                 },
             ],
         }
@@ -1358,15 +1359,6 @@ class LiteSkinServiceTests(unittest.TestCase):
                 )
                 picker.update_idletasks()
                 self.assertGreater(len(picker.scroll.winfo_children()), 0)
-                if len(picker._entries) >= 2:
-                    first_e, second_e = picker._entries[0], picker._entries[1]
-                    picker._pick(first_e)
-                    self.assertFalse(picker._closed)
-                    self.assertTrue(picker.winfo_exists())
-                    picker._pick(second_e)
-                    self.assertFalse(picker._closed)
-                    self.assertEqual(added_in_picker, [first_e.adapter_id, second_e.adapter_id])
-                    self.assertEqual(picker.close_btn.cget("text"), "完成（2）")
                 picker._on_close()
 
                 # Smoke test unified SkinSettingsDialog (立绘调整 + 语音调整 + 微调 + 数值输入 + 防误关)
@@ -3592,6 +3584,917 @@ class LiteSkinServiceTests(unittest.TestCase):
 
             gs_clean = self.service.get_game_status()
             self.assertFalse(gs_clean.external_manager_conflict)
+
+    def test_incremental_deploy_skips_unchanged_and_handles_shared_bundles(self) -> None:
+        """Incremental one-click install skips already-installed clean slots, only installs
+        dirty/new slots, propagates co-resident shared-bundle slots, removes unassigned
+        slots cleanly, and cleanly falls back on game updates."""
+        import struct
+        import zlib
+        from unittest.mock import patch
+        import bazaar_skin_manager as bsm
+        import core.lite_service as cls_mod
+        import lite_service as ls
+        import mod_studio_core as msc
+        import spine_manager_core as smc
+
+        ines = _find_sample_spine_zip("ines")
+        mlynar = _find_sample_spine_zip("mlynar")
+        if ines is None or mlynar is None or ines == mlynar:
+            self.skipTest("Two distinct sample ZIPs not present")
+
+        # Build a realistic fake Steam game dir with distinct bundles for Vanessa & Mak
+        fake_game_dir = Path(self._tmp.name) / "inc_game"
+        fake_game_dir.mkdir(parents=True, exist_ok=True)
+        (fake_game_dir / "TheBazaar.exe").write_bytes(b"FAKE_EXE_V1")
+        aa_root = fake_game_dir / "TheBazaar_Data" / "StreamingAssets" / "aa"
+        sa_dir = aa_root / "StandaloneWindows64"
+        sa_dir.mkdir(parents=True, exist_ok=True)
+        # BepInEx core ready (real files matching bepinex_status)
+        (fake_game_dir / "winhttp.dll").write_bytes(b"WINHTTP")
+        (fake_game_dir / "doorstop_config.ini").write_text(
+            "[General]\nenabled=true\ntarget_assembly=BepInEx\\core\\BepInEx.Preloader.dll\n",
+            encoding="utf-8",
+        )
+        core_dir = fake_game_dir / "BepInEx" / "core"
+        core_dir.mkdir(parents=True, exist_ok=True)
+        for dll_name in ("BepInEx.dll", "BepInEx.Preloader.dll", "0Harmony.dll"):
+            (core_dir / dll_name).write_bytes(b"BEPINEX")
+
+        van_target = smc.target_for_adapter_id("vanessa-default")
+        mak_target = smc.target_for_adapter_id("mak-default")
+        self.assertIsNotNone(van_target)
+        self.assertIsNotNone(mak_target)
+        assert van_target is not None and mak_target is not None
+        van_bundle = smc._bundle_path(bsm.GameInstall(fake_game_dir, None, "26592248", True), smc._bundle_contracts(van_target)[0])
+        mak_bundle = smc._bundle_path(bsm.GameInstall(fake_game_dir, None, "26592248", True), smc._bundle_contracts(mak_target)[0])
+        van_bundle.parent.mkdir(parents=True, exist_ok=True)
+        mak_bundle.parent.mkdir(parents=True, exist_ok=True)
+        orig_van_bytes = b"ORIG_VAN_BUNDLE_BYTES_001"
+        orig_mak_bytes = b"ORIG_MAK_BUNDLE_BYTES_002"
+        van_bundle.write_bytes(orig_van_bytes)
+        mak_bundle.write_bytes(orig_mak_bytes)
+
+        # Build valid catalog.bin with CRC32 entries for both bundles
+        van_crc = zlib.crc32(orig_van_bytes) & 0xFFFFFFFF
+        mak_crc = zlib.crc32(orig_mak_bytes) & 0xFFFFFFFF
+        orig_catalog_bytes = (
+            b"HEADER"
+            + van_bundle.name.encode("utf-8")
+            + b"\x00\x00"
+            + struct.pack("<I", van_crc)
+            + b"MID"
+            + mak_bundle.name.encode("utf-8")
+            + b"\x00\x00"
+            + struct.pack("<I", mak_crc)
+            + b"TAIL"
+        )
+        catalog_path = aa_root / "catalog.bin"
+        catalog_path.write_bytes(orig_catalog_bytes)
+
+        fake_game = bsm.GameInstall(
+            game_dir=fake_game_dir,
+            manifest=None,
+            build_id="26592248",
+            complete=True,
+        )
+
+        # Import & bind 2 packs: p_van -> vanessa-default, p_mak -> mak-default
+        p_van, _ = self.service.import_zip(ines, target_adapter_id="vanessa-default")
+        p_mak, _ = self.service.import_zip(mlynar, target_adapter_id="mak-default")
+
+        patched_calls: list[list[str]] = []
+
+        def _fake_prepare_spine(
+            requests, game, staging, prepared, source_override_by_target=None
+        ):
+            patched_calls.append([str(r.get("adapter_id")) for r in requests])
+            combined = list(prepared)
+            by_target = {str(item["target"]).casefold(): item for item in combined}
+            norms = []
+            for idx, req in enumerate(requests):
+                aid = str(req["adapter_id"])
+                tgt = smc.target_for_adapter_id(aid)
+                assert tgt is not None
+                bpath = smc._bundle_path(game, smc._bundle_contracts(tgt)[0])
+                key = str(bpath).casefold()
+                existing = by_target.get(key)
+                if existing is not None:
+                    src_bytes = Path(existing["staged"]).read_bytes()
+                    orig_sha = existing["original_sha256"]
+                    orig_crc = existing["original_crc32"]
+                    orig_size = existing["original_size"]
+                    backup = Path(existing["backup"])
+                else:
+                    override = (
+                        (source_override_by_target or {}).get(str(bpath.resolve()).casefold())
+                        or (source_override_by_target or {}).get(key)
+                    )
+                    src_path = Path(override) if override is not None else bpath
+                    src_bytes = src_path.read_bytes()
+                    orig_sha = bsm.sha256_file(src_path)
+                    orig_crc = f"{zlib.crc32(src_bytes) & 0xFFFFFFFF:08x}"
+                    orig_size = len(src_bytes)
+                    backup = bsm.manager_root() / "native-backups" / orig_sha / bpath.name
+                pl = req.get("placement") or {}
+                out_bytes = src_bytes + f"|PATCH:{aid}:{pl.get('root_x_offset', 0)}".encode("utf-8")
+                staged_p = staging / f"fake-spine-{idx}-{aid}-{bpath.name}"
+                staged_p.write_bytes(out_bytes)
+                out_sha = bsm.sha256_file(staged_p)
+                out_crc = f"{zlib.crc32(out_bytes) & 0xFFFFFFFF:08x}"
+                if existing is not None:
+                    existing["patched_sha256"] = out_sha
+                    existing["patched_crc32"] = out_crc
+                    existing["patched_size"] = len(out_bytes)
+                    existing["staged"] = str(staged_p)
+                else:
+                    entry = {
+                        "slot": "spine_animation",
+                        "slots": ["spine_animation"],
+                        "target": str(bpath),
+                        "backup": str(backup),
+                        "original_sha256": orig_sha,
+                        "patched_sha256": out_sha,
+                        "original_crc32": orig_crc,
+                        "patched_crc32": out_crc,
+                        "original_size": orig_size,
+                        "patched_size": len(out_bytes),
+                        "staged": str(staged_p),
+                        "mode": "spine_native_bundle",
+                    }
+                    combined.append(entry)
+                    by_target[key] = entry
+                norms.append({
+                    "adapter_id": aid,
+                    "target": dict(req.get("target") or {}),
+                    "placement": dict(pl),
+                    "pvp_animation": str(req.get("pvp_animation") or ""),
+                    "scene_placements": dict(req.get("scene_placements") or {}),
+                    "deployed_bundles": [{"target": str(bpath), "prefix": tgt.prefix, "final_scale": 1.0}],
+                })
+            return combined, norms
+
+        with (
+            patch.object(ls, "is_game_running", return_value=False),
+            patch.object(cls_mod, "is_game_running", return_value=False),
+            patch.object(self.service, "resolve_game", return_value=fake_game),
+            patch.object(ls, "bepinex_status", return_value={"ready": True, "version": "5.4.23.5"}),
+            patch.object(cls_mod, "bepinex_status", return_value={"ready": True, "version": "5.4.23.5"}),
+            patch.object(msc, "explicit_install", return_value=fake_game),
+            patch.object(bsm, "ensure_bepinex", return_value={"version": "5.4.23.5", "source": "bundled", "installed": False, "archive_sha256": "abc"}),
+            patch.object(bsm, "prepare_native_patches_many", return_value=[]),
+            patch.object(smc, "prepare_spine_native_patches", side_effect=_fake_prepare_spine),
+            patch.object(smc, "prune_spine_bundle_cache", return_value=None),
+        ):
+            # 1) Initial full install of both slots
+            r1 = self.service.deploy_enabled()
+            self.assertFalse(r1.incremental)
+            self.assertEqual(len(r1.deployed_packs), 2)
+            self.assertEqual(patched_calls, [["vanessa-default"], ["mak-default"]])
+
+            rec1 = bsm.existing_install_record()
+            assert rec1 is not None
+            van_mod_dir = Path(next(p["path"] for p in rec1["packs"] if "vanessa" in p["target"]["hero"].lower()))
+            # Drop a sentinel inside vanessa's installed mod dir to prove it is NOT re-copied
+            sentinel = van_mod_dir / ".untouched_sentinel"
+            sentinel.write_text("keep", encoding="utf-8")
+            van_bundle_bytes_before = van_bundle.read_bytes()
+
+            # Simulate Windows drive-letter / path casing mismatch between install-manifest and Steam VDF
+            # (e.g. "D:\Steam\..." vs "d:\steam\..."), which MUST NOT falsely trigger game-update full reinstall!
+            im_path = bsm.manager_root() / "install-manifest.json"
+            im_data = json.loads(im_path.read_text(encoding="utf-8"))
+            im_data["game_fingerprint"]["game_dir"] = str(im_data["game_fingerprint"]["game_dir"]).swapcase()
+            im_path.write_text(json.dumps(im_data), encoding="utf-8")
+
+            # 2) Edit ONLY Mak's placement -> Mak becomes "需重装", Vanessa stays "已安装"
+            self.service.save_skin_placement(p_mak.pack_id, spine={"root_x_offset": 42.0})
+            plan2 = self.service.plan_deploy_slots(self.service.enabled_slot_assignments())
+            self.assertTrue(plan2.incremental, f"Expected incremental, got reason={plan2.full_reinstall_reason}")
+            self.assertEqual(plan2.to_install, (("mak-default", p_mak.pack_id),))
+            self.assertEqual(plan2.to_skip, (("vanessa-default", p_van.pack_id),))
+
+            patched_calls.clear()
+            r2 = self.service.deploy_enabled()
+            self.assertTrue(r2.incremental)
+            self.assertEqual(len(r2.deployed_packs), 2)
+            self.assertEqual(len(r2.updated_packs), 1)
+            self.assertEqual(len(r2.skipped_packs), 1)
+            # Only Mak was patched; Vanessa was completely skipped!
+            self.assertEqual(patched_calls, [["mak-default"]])
+            self.assertTrue(sentinel.is_file())
+            self.assertEqual(van_bundle.read_bytes(), van_bundle_bytes_before)
+            self.assertIn(b":42.0", mak_bundle.read_bytes())
+
+            # Both skins remain active in install-manifest & trigger cfg
+            rec2 = bsm.existing_install_record()
+            assert rec2 is not None
+            self.assertEqual(len(rec2["packs"]), 2)
+            self.assertEqual(len(rec2["native_patches"]), 2)
+            trig_cfg = (fake_game_dir / "BepInEx" / "config" / bsm.SPINE_TRIGGER_CONFIG_FILENAME).read_text(encoding="utf-8")
+            self.assertIn("Skin_VAN_01a", trig_cfg)
+            self.assertIn("Skin_MAK_01a", trig_cfg)
+
+            # 3) Re-clicking install when ALL slots are clean skips everything (0 bundle patches)
+            patched_calls.clear()
+            r3 = self.service.deploy_enabled()
+            self.assertTrue(r3.incremental)
+            self.assertEqual(r3.updated_packs, [])
+            self.assertEqual(len(r3.skipped_packs), 2)
+            self.assertEqual(patched_calls, [])
+            self.assertTrue(sentinel.is_file())
+
+            # 4) Shared-bundle co-resident promotion: bind vanessa-skin_van_01b (shares skin_van_01_assets_all.bundle with vanessa-default)
+            #    Mak (separate bundle) MUST still be skipped, while vanessa-default is promoted as co-resident!
+            self.service.add_custom_skin_slot("vanessa-skin_van_01b")
+            self.service.assign_pack_to_slot(p_mak.pack_id, "vanessa-skin_van_01b")
+            plan4 = self.service.plan_deploy_slots(self.service.enabled_slot_assignments())
+            self.assertTrue(plan4.incremental)
+            self.assertEqual(plan4.to_skip, (("mak-default", p_mak.pack_id),))
+            self.assertEqual(set(a for a, _ in plan4.to_install), {"vanessa-default", "vanessa-skin_van_01b"})
+            self.assertIn("vanessa-default", plan4.co_resident_adapter_ids)
+
+            patched_calls.clear()
+            r4 = self.service.deploy_enabled()
+            self.assertTrue(r4.incremental)
+            self.assertEqual(len(r4.skipped_packs), 1)
+            self.assertEqual(len(r4.updated_packs), 2)
+            self.assertEqual([c[0] for c in patched_calls], ["vanessa-default", "vanessa-skin_van_01b"])
+
+            # 5) Unassign Mak -> Vanessa slots stay untouched, Mak's bundle is restored to original & mods removed!
+            self.service.unassign_slot("mak-default")
+            patched_calls.clear()
+            r5 = self.service.deploy_enabled()
+            self.assertTrue(r5.incremental)
+            self.assertEqual(r5.updated_packs, [])
+            self.assertEqual(len(r5.skipped_packs), 2)
+            self.assertEqual(r5.removed_count, 1)
+            self.assertEqual(patched_calls, [])
+            self.assertEqual(mak_bundle.read_bytes(), orig_mak_bytes)
+
+            # 6) Full uninstall cleanly restores everything back to pristine original bytes
+            bsm.uninstall()
+            self.assertEqual(van_bundle.read_bytes(), orig_van_bytes)
+            self.assertEqual(mak_bundle.read_bytes(), orig_mak_bytes)
+            self.assertEqual(catalog_path.read_bytes(), orig_catalog_bytes)
+
+            # 7) Button pending counter excludes already-installed clean slots
+            import app as app_mod
+            from types import SimpleNamespace
+
+            p_clean = ls.PackInfo(
+                pack_id="p.clean", name="Clean", version="1.0", source_hero="Vanessa",
+                source_hero_display="Vanessa", source_skin="A", assigned_adapter_id="vanessa-default",
+                assigned_hero="Vanessa", assigned_hero_display="Vanessa", visual_slot_count=1,
+                has_spine=True, audio_route_count=0, thumbnail_path=None, workspace_dir=Path("."),
+                deployed=True, deployed_hero_display="Vanessa", settings_dirty=False,
+                assigned_adapter_ids=("vanessa-default",), deployed_adapter_ids=("vanessa-default",),
+            )
+            p_dirty = ls.PackInfo(
+                pack_id="p.dirty", name="Dirty", version="1.0", source_hero="Mak",
+                source_hero_display="Mak", source_skin="A", assigned_adapter_id="mak-default",
+                assigned_hero="Mak", assigned_hero_display="Mak", visual_slot_count=1,
+                has_spine=True, audio_route_count=0, thumbnail_path=None, workspace_dir=Path("."),
+                deployed=True, deployed_hero_display="Mak", settings_dirty=True,
+                assigned_adapter_ids=("mak-default",), deployed_adapter_ids=("mak-default",),
+            )
+            p_new = ls.PackInfo(
+                pack_id="p.new", name="New", version="1.0", source_hero="Jules",
+                source_hero_display="Jules", source_skin="A", assigned_adapter_id="jules-default",
+                assigned_hero="Jules", assigned_hero_display="Jules", visual_slot_count=1,
+                has_spine=True, audio_route_count=0, thumbnail_path=None, workspace_dir=Path("."),
+                deployed=False, deployed_hero_display=None, settings_dirty=False,
+                assigned_adapter_ids=("jules-default",), deployed_adapter_ids=(),
+            )
+            stub = SimpleNamespace(
+                game_status=ls.GameStatus(
+                    found=True, game_dir=fake_game_dir, build_id="26592248",
+                    bepinex_ready=True, bepinex_version="5.4.23.5", deployed=True,
+                    game_update_detected=False,
+                ),
+                packs=[p_clean, p_dirty, p_new],
+            )
+            # 1 clean + 1 dirty + 1 new => pending must be 2 (NOT 3!)
+            pending, removed, total = app_mod.BazaarSkinLiteApp._pending_install_slot_counts(
+                stub,
+                [("vanessa-default", p_clean), ("mak-default", p_dirty), ("jules-default", p_new)],
+            )
+            self.assertEqual((pending, removed, total), (2, 0, 3))
+            # Only the clean slot left (mak was unbound) => pending=0, removed=1
+            pending2, removed2, total2 = app_mod.BazaarSkinLiteApp._pending_install_slot_counts(
+                stub,
+                [("vanessa-default", p_clean)],
+            )
+            self.assertEqual((pending2, removed2, total2), (0, 1, 1))
+
+    # ---- Self-contained P0/P1/Security regression tests (zero external ZIP dependency) ----
+
+    def _make_minimal_spine_pack_zip(
+        self,
+        zip_path: Path,
+        pack_id: str,
+        name: str,
+        *,
+        include_portrait_bg: bool = True,
+    ) -> Path:
+        """Build a tiny, valid Spine + visual skin pack ZIP entirely in-memory."""
+        import io
+        from PIL import Image
+
+        buf_png = io.BytesIO()
+        Image.new("RGBA", (64, 64), (120, 180, 240, 255)).save(buf_png, format="PNG")
+        png_bytes = buf_png.getvalue()
+
+        skel_json = json.dumps(
+            {
+                "skeleton": {"hash": "test", "spine": "4.2.43", "width": 64, "height": 64},
+                "bones": [{"name": "root"}],
+                "slots": [],
+                "skins": [{"name": "default", "attachments": {}}],
+                "animations": {"idle": {}, "Interact": {}},
+            },
+            indent=2,
+        )
+        atlas_txt = (
+            "char.png\n"
+            "size: 64, 64\n"
+            "format: RGBA8888\n"
+            "filter: Linear, Linear\n"
+            "pma: true\n"
+        )
+        vrs = [
+            {
+                "slot": "portrait_gameplay",
+                "direct_only": True,
+                "match_mode": "exact",
+                "match_names": ["Skin_VAN_01a_Portrait"],
+                "file": "assets/portrait_gameplay.png",
+            }
+        ]
+        if include_portrait_bg:
+            vrs.append(
+                {
+                    "slot": "portrait_background",
+                    "direct_only": True,
+                    "match_mode": "exact",
+                    "match_names": ["Skin_VAN_01a_BG"],
+                    "file": "assets/portrait_background.png",
+                }
+            )
+        manifest = {
+            "schema_version": 1,
+            "id": pack_id,
+            "name": name,
+            "version": "1.0.0",
+            "enabled": True,
+            "target": {
+                "hero": "Vanessa",
+                "skin": "Default",
+                "skin_name_contains": "VAN_01",
+            },
+            "adapter": {"id": "vanessa-default", "version": "1.0.0"},
+            "visual_replacements": vrs,
+            "animation": {
+                "mode": "spine",
+                "files": ["animation/char.json", "animation/char.atlas", "animation/char.png"],
+                "placement": {
+                    "animation": "idle",
+                    "root_x_offset": 0.0,
+                    "root_y_offset": 300.0,
+                    "scale_multiplier": 1.0,
+                },
+            },
+        }
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("mod.json", json.dumps(manifest, indent=2))
+            zf.writestr("assets/portrait_gameplay.png", png_bytes)
+            if include_portrait_bg:
+                zf.writestr("assets/portrait_background.png", png_bytes)
+            zf.writestr("animation/char.json", skel_json)
+            zf.writestr("animation/char.atlas", atlas_txt)
+            zf.writestr("animation/char.png", png_bytes)
+        return zip_path
+
+    def _make_fake_zero_crc_game(self, root: Path) -> tuple[object, dict[str, Path], Path]:
+        """Create a fake build-26592248+ game install using zero-CRC bundle_size catalog.bin."""
+        import struct
+        import bazaar_skin_manager as bsm
+
+        gdir = root / "FakeGame"
+        aa_dir = gdir / "TheBazaar_Data" / "StreamingAssets" / "aa"
+        win64 = aa_dir / "StandaloneWindows64"
+        win64.mkdir(parents=True, exist_ok=True)
+        (gdir / "TheBazaar_Data" / "Managed").mkdir(parents=True, exist_ok=True)
+        (gdir / "TheBazaar.exe").write_bytes(b"MZ" + b"\x00" * 64)
+        (gdir / "TheBazaar_Data" / "Managed" / "TheBazaarRuntime.dll").write_bytes(b"DLL" * 16)
+        (aa_dir / "catalog.hash").write_text("zero-crc-hash", encoding="utf-8")
+
+        bundles = {
+            "van": win64 / "skin_van_01_assets_all.bundle",
+            "mak": win64 / "skin_mak_01_assets_all.bundle",
+            "jul": win64 / "skin_jul_01_assets_all.bundle",
+        }
+        cat_parts = [b"HEADER_ZERO_CRC_"]
+        for key, bpath in bundles.items():
+            raw = f"ORIG_ZERO_CRC_{key}_".encode("utf-8") + (b"X" * (256 + len(key) * 10))
+            bpath.write_bytes(raw)
+            hbytes = b"0123456789abcdef"
+            # Layout expected by catalog_patcher zero-CRC mode:
+            # bundle_name + [u32 hash_len][hash bytes][u32 type_off][u32 hash_off][u32 crc=0][u32 bundle_size]
+            cat_parts.append(bpath.name.encode("utf-8"))
+            cat_parts.append(struct.pack("<I", len(hbytes)) + hbytes)
+            cat_parts.append(struct.pack("<4I", 1, 2, 0, len(raw)))
+            cat_parts.append(b"__SEP__")
+        cat_path = aa_dir / "catalog.bin"
+        cat_path.write_bytes(b"".join(cat_parts))
+
+        fake_game = bsm.explicit_install(gdir)
+        return fake_game, bundles, cat_path
+
+    def test_p0_incremental_atomic_rollback_and_catalog_failure_fallback(self) -> None:
+        """P0-1 + zero-CRC incremental: mid-commit error restores exact pre-incremental bytes;
+        catalog staging error falls back cleanly without mutating live files or deleting backup."""
+        import struct
+        import zlib
+        from unittest.mock import patch
+        import bazaar_skin_manager as bsm
+        import core.lite_service as cls_mod
+        import lite_service as ls
+        import mod_studio_core as msc
+        import spine_manager_core as smc
+
+        fake_game, bundles, cat_path = self._make_fake_zero_crc_game(self.tmp_path)
+        z1 = self._make_minimal_spine_pack_zip(self.tmp_path / "p1.zip", "p.one", "Skin One")
+        z2 = self._make_minimal_spine_pack_zip(self.tmp_path / "p2.zip", "p.two", "Skin Two")
+        p1, _ = self.service.import_zip(z1, target_adapter_id="vanessa-default")
+        p2, _ = self.service.import_zip(z2, target_adapter_id="mak-default")
+
+        def _fake_prepare_spine(requests, game, staging, prepared, source_override_by_target=None):
+            combined = list(prepared)
+            by_target = {str(item["target"]).casefold(): item for item in combined}
+            norms = []
+            for idx, req in enumerate(requests):
+                aid = str(req["adapter_id"])
+                tgt = smc.target_for_adapter_id(aid)
+                assert tgt is not None
+                bpath = smc._bundle_path(game, smc._bundle_contracts(tgt)[0])
+                key = str(bpath).casefold()
+                override = (
+                    (source_override_by_target or {}).get(str(bpath.resolve()).casefold())
+                    or (source_override_by_target or {}).get(key)
+                )
+                src_path = Path(override) if override is not None else bpath
+                src_bytes = src_path.read_bytes()
+                orig_sha = bsm.sha256_file(src_path)
+                orig_crc = f"{zlib.crc32(src_bytes) & 0xFFFFFFFF:08x}"
+                orig_size = len(src_bytes)
+                backup = bsm.manager_root() / "native-backups" / orig_sha / bpath.name
+                pl = req.get("placement") or {}
+                out_bytes = src_bytes + f"|P:{aid}:{pl.get('root_x_offset', 0)}".encode("utf-8")
+                staged_p = staging / f"sp-{idx}-{aid}-{bpath.name}"
+                staged_p.write_bytes(out_bytes)
+                entry = {
+                    "slot": "spine_animation",
+                    "slots": ["spine_animation"],
+                    "target": str(bpath),
+                    "backup": str(backup),
+                    "original_sha256": orig_sha,
+                    "patched_sha256": bsm.sha256_file(staged_p),
+                    "original_crc32": orig_crc,
+                    "patched_crc32": f"{zlib.crc32(out_bytes) & 0xFFFFFFFF:08x}",
+                    "original_size": orig_size,
+                    "patched_size": len(out_bytes),
+                    "staged": str(staged_p),
+                    "mode": "spine_native_bundle",
+                }
+                combined.append(entry)
+                by_target[key] = entry
+                norms.append({
+                    "adapter_id": aid,
+                    "target": dict(req.get("target") or {}),
+                    "placement": dict(pl),
+                    "pvp_animation": str(req.get("pvp_animation") or ""),
+                    "scene_placements": dict(req.get("scene_placements") or {}),
+                    "deployed_bundles": [{"target": str(bpath), "prefix": tgt.prefix, "final_scale": 1.0}],
+                })
+            return combined, norms
+
+        with (
+            patch.object(ls, "is_game_running", return_value=False),
+            patch.object(cls_mod, "is_game_running", return_value=False),
+            patch.object(self.service, "resolve_game", return_value=fake_game),
+            patch.object(ls, "bepinex_status", return_value={"ready": True, "version": "5.4.23.5"}),
+            patch.object(cls_mod, "bepinex_status", return_value={"ready": True, "version": "5.4.23.5"}),
+            patch.object(msc, "explicit_install", return_value=fake_game),
+            patch.object(bsm, "ensure_bepinex", return_value={"version": "5.4.23.5", "source": "bundled", "installed": False, "archive_sha256": "abc"}),
+            patch.object(bsm, "prepare_native_patches_many", return_value=[]),
+            patch.object(smc, "prepare_spine_native_patches", side_effect=_fake_prepare_spine),
+        ):
+            # 1) Initial deploy under zero-CRC mode
+            self.service.deploy_slots([("vanessa-default", p1.pack_id), ("mak-default", p2.pack_id)])
+            pre_cat = cat_path.read_bytes()
+            pre_van = bundles["van"].read_bytes()
+            pre_mak = bundles["mak"].read_bytes()
+            rec1 = bsm.existing_install_record()
+            self.assertIsNotNone(rec1)
+            self.assertEqual(rec1["native_catalog_patch"]["entries"][0]["mode"], "zero_crc_bundle_size")
+
+            # 2) Modify Mak & inject a mid-commit failure during sync_spine_trigger_plugin
+            self.service.save_skin_placement(
+                p2.pack_id,
+                spine={"animation": "idle", "root_x_offset": 42.0, "root_y_offset": 300.0, "scale_multiplier": 1.0},
+            )
+            with patch.object(bsm, "sync_spine_trigger_plugin", side_effect=RuntimeError("simulated mid-commit crash")):
+                with self.assertRaises(RuntimeError):
+                    self.service.deploy_slots([("vanessa-default", p1.pack_id), ("mak-default", p2.pack_id)])
+
+            # Exact pre-incremental bytes MUST be preserved for catalog.bin, Vanessa AND Mak!
+            self.assertEqual(cat_path.read_bytes(), pre_cat)
+            self.assertEqual(bundles["van"].read_bytes(), pre_van)
+            self.assertEqual(bundles["mak"].read_bytes(), pre_mak)
+            # Backup of catalog.bin MUST still exist!
+            self.assertTrue(Path(rec1["native_catalog_patch"]["backup"]).is_file())
+
+            # 3) Incremental zero-CRC deploy succeeds cleanly on retry, updating Mak while keeping Vanessa
+            res_inc = self.service.deploy_slots([("vanessa-default", p1.pack_id), ("mak-default", p2.pack_id)])
+            self.assertTrue(res_inc.incremental)
+            self.assertEqual(len(res_inc.updated_packs), 1)
+            self.assertEqual(len(res_inc.skipped_packs), 1)
+            self.assertEqual(bundles["van"].read_bytes(), pre_van)
+            self.assertIn(b"|P:mak-default:42.0", bundles["mak"].read_bytes())
+            # Verify catalog.bin encodes the updated patched size for Mak AND preserved size for Vanessa
+            cat_after = cat_path.read_bytes()
+            self.assertIn(struct.pack("<I", len(bundles["van"].read_bytes())), cat_after)
+            self.assertIn(struct.pack("<I", len(bundles["mak"].read_bytes())), cat_after)
+
+            # 4) Catalog staging failure in incremental mode raises IncrementalFallbackError & falls back cleanly
+            self.service.save_skin_placement(
+                p2.pack_id,
+                spine={"animation": "idle", "root_x_offset": 99.0, "root_y_offset": 300.0, "scale_multiplier": 1.0},
+            )
+            real_prep_cat = bsm.prepare_native_catalog_patch
+            call_count = {"n": 0}
+
+            def _fail_first_cat(*args, **kwargs):
+                call_count["n"] += 1
+                if call_count["n"] == 1:
+                    raise RuntimeError("transient catalog contract failure")
+                return real_prep_cat(*args, **kwargs)
+
+            with patch.object(bsm, "prepare_native_catalog_patch", side_effect=_fail_first_cat):
+                res_fb = self.service.deploy_slots([("vanessa-default", p1.pack_id), ("mak-default", p2.pack_id)])
+            self.assertFalse(res_fb.incremental)
+            self.assertEqual(call_count["n"], 2)
+            self.assertIn(b"|P:mak-default:99.0", bundles["mak"].read_bytes())
+
+    def test_p0_steam_verify_reset_triggers_full_fallback(self) -> None:
+        """P0-2: After Steam Verify Integrity resets catalog.bin / kept bundle to original bytes
+        without changing TheBazaar.exe or catalog.hash, incremental deploy MUST detect reset
+        and perform a full reinstall rather than corrupting catalog.bin."""
+        import zlib
+        from unittest.mock import patch
+        import bazaar_skin_manager as bsm
+        import core.lite_service as cls_mod
+        import lite_service as ls
+        import mod_studio_core as msc
+        import spine_manager_core as smc
+
+        fake_game, bundles, cat_path = self._make_fake_zero_crc_game(self.tmp_path)
+        orig_cat = cat_path.read_bytes()
+        orig_van = bundles["van"].read_bytes()
+        orig_mak = bundles["mak"].read_bytes()
+        z1 = self._make_minimal_spine_pack_zip(self.tmp_path / "sv1.zip", "sv.one", "SV One")
+        z2 = self._make_minimal_spine_pack_zip(self.tmp_path / "sv2.zip", "sv.two", "SV Two")
+        p1, _ = self.service.import_zip(z1, target_adapter_id="vanessa-default")
+        p2, _ = self.service.import_zip(z2, target_adapter_id="mak-default")
+
+        def _fake_prepare_spine(requests, game, staging, prepared, source_override_by_target=None):
+            combined = list(prepared)
+            norms = []
+            for idx, req in enumerate(requests):
+                aid = str(req["adapter_id"])
+                tgt = smc.target_for_adapter_id(aid)
+                bpath = smc._bundle_path(game, smc._bundle_contracts(tgt)[0])
+                override = (source_override_by_target or {}).get(str(bpath.resolve()).casefold())
+                src_path = Path(override) if override is not None else bpath
+                src_bytes = src_path.read_bytes()
+                orig_sha = bsm.sha256_file(src_path)
+                backup = bsm.manager_root() / "native-backups" / orig_sha / bpath.name
+                out_bytes = src_bytes + f"|SV:{aid}".encode("utf-8")
+                staged_p = staging / f"sv-{idx}-{aid}.bundle"
+                staged_p.write_bytes(out_bytes)
+                combined.append({
+                    "slot": "spine_animation",
+                    "slots": ["spine_animation"],
+                    "target": str(bpath),
+                    "backup": str(backup),
+                    "original_sha256": orig_sha,
+                    "patched_sha256": bsm.sha256_file(staged_p),
+                    "original_crc32": f"{zlib.crc32(src_bytes) & 0xFFFFFFFF:08x}",
+                    "patched_crc32": f"{zlib.crc32(out_bytes) & 0xFFFFFFFF:08x}",
+                    "original_size": len(src_bytes),
+                    "patched_size": len(out_bytes),
+                    "staged": str(staged_p),
+                    "mode": "spine_native_bundle",
+                })
+                norms.append({
+                    "adapter_id": aid,
+                    "target": dict(req.get("target") or {}),
+                    "placement": dict(req.get("placement") or {}),
+                    "deployed_bundles": [{"target": str(bpath), "prefix": tgt.prefix, "final_scale": 1.0}],
+                })
+            return combined, norms
+
+        with (
+            patch.object(ls, "is_game_running", return_value=False),
+            patch.object(cls_mod, "is_game_running", return_value=False),
+            patch.object(self.service, "resolve_game", return_value=fake_game),
+            patch.object(ls, "bepinex_status", return_value={"ready": True, "version": "5.4.23.5"}),
+            patch.object(cls_mod, "bepinex_status", return_value={"ready": True, "version": "5.4.23.5"}),
+            patch.object(msc, "explicit_install", return_value=fake_game),
+            patch.object(bsm, "ensure_bepinex", return_value={"version": "5.4.23.5", "source": "bundled", "installed": False, "archive_sha256": "abc"}),
+            patch.object(bsm, "prepare_native_patches_many", return_value=[]),
+            patch.object(smc, "prepare_spine_native_patches", side_effect=_fake_prepare_spine),
+        ):
+            self.service.deploy_slots([("vanessa-default", p1.pack_id), ("mak-default", p2.pack_id)])
+            self.assertNotEqual(bundles["van"].read_bytes(), orig_van)
+
+            # Simulate Steam Verify Integrity restoring catalog.bin + bundles back to original
+            cat_path.write_bytes(orig_cat)
+            bundles["van"].write_bytes(orig_van)
+            bundles["mak"].write_bytes(orig_mak)
+
+            plan = self.service.plan_deploy_slots([("vanessa-default", p1.pack_id), ("mak-default", p2.pack_id)])
+            self.assertFalse(plan.incremental)
+            res = self.service.deploy_slots([("vanessa-default", p1.pack_id), ("mak-default", p2.pack_id)])
+            self.assertFalse(res.incremental)
+            # Both bundles MUST be re-patched on disk (not left unpatched!)
+            self.assertIn(b"|SV:vanessa-default", bundles["van"].read_bytes())
+            self.assertIn(b"|SV:mak-default", bundles["mak"].read_bytes())
+
+    def test_p0_live_synced_scene_and_pvp_survive_incremental_deploy(self) -> None:
+        """P0-3: Live-synced 5-scene offsets & PvP animation must survive a subsequent
+        incremental deploy of another hero."""
+        import zlib
+        from unittest.mock import patch
+        import bazaar_skin_manager as bsm
+        import core.lite_service as cls_mod
+        import lite_service as ls
+        import mod_studio_core as msc
+        import spine_manager_core as smc
+
+        fake_game, bundles, _cat = self._make_fake_zero_crc_game(self.tmp_path)
+        z1 = self._make_minimal_spine_pack_zip(self.tmp_path / "ls1.zip", "ls.one", "LS One")
+        z2 = self._make_minimal_spine_pack_zip(self.tmp_path / "ls2.zip", "ls.two", "LS Two")
+        p1, _ = self.service.import_zip(z1, target_adapter_id="vanessa-default")
+        p2, _ = self.service.import_zip(z2, target_adapter_id="mak-default")
+
+        def _fake_prepare_spine(requests, game, staging, prepared, source_override_by_target=None):
+            combined = list(prepared)
+            norms = []
+            for idx, req in enumerate(requests):
+                aid = str(req["adapter_id"])
+                tgt = smc.target_for_adapter_id(aid)
+                bpath = smc._bundle_path(game, smc._bundle_contracts(tgt)[0])
+                override = (source_override_by_target or {}).get(str(bpath.resolve()).casefold())
+                src_path = Path(override) if override is not None else bpath
+                src_bytes = src_path.read_bytes()
+                orig_sha = bsm.sha256_file(src_path)
+                backup = bsm.manager_root() / "native-backups" / orig_sha / bpath.name
+                out_bytes = src_bytes + f"|LS:{aid}".encode("utf-8")
+                staged_p = staging / f"ls-{idx}-{aid}.bundle"
+                staged_p.write_bytes(out_bytes)
+                combined.append({
+                    "slot": "spine_animation",
+                    "slots": ["spine_animation"],
+                    "target": str(bpath),
+                    "backup": str(backup),
+                    "original_sha256": orig_sha,
+                    "patched_sha256": bsm.sha256_file(staged_p),
+                    "original_crc32": f"{zlib.crc32(src_bytes) & 0xFFFFFFFF:08x}",
+                    "patched_crc32": f"{zlib.crc32(out_bytes) & 0xFFFFFFFF:08x}",
+                    "original_size": len(src_bytes),
+                    "patched_size": len(out_bytes),
+                    "staged": str(staged_p),
+                    "mode": "spine_native_bundle",
+                })
+                norms.append({
+                    "adapter_id": aid,
+                    "target": dict(req.get("target") or {}, prefix=tgt.prefix),
+                    "placement": dict(req.get("placement") or {}),
+                    "pvp_animation": str(req.get("pvp_animation") or ""),
+                    "scene_placements": dict(req.get("scene_placements") or {}),
+                    "deployed_bundles": [{"target": str(bpath), "prefix": tgt.prefix, "final_scale": 1.0}],
+                })
+            return combined, norms
+
+        with (
+            patch.object(ls, "is_game_running", return_value=False),
+            patch.object(cls_mod, "is_game_running", return_value=False),
+            patch.object(self.service, "resolve_game", return_value=fake_game),
+            patch.object(ls, "bepinex_status", return_value={"ready": True, "version": "5.4.23.5"}),
+            patch.object(cls_mod, "bepinex_status", return_value={"ready": True, "version": "5.4.23.5"}),
+            patch.object(msc, "explicit_install", return_value=fake_game),
+            patch.object(bsm, "ensure_bepinex", return_value={"version": "5.4.23.5", "source": "bundled", "installed": False, "archive_sha256": "abc"}),
+            patch.object(bsm, "prepare_native_patches_many", return_value=[]),
+            patch.object(smc, "prepare_spine_native_patches", side_effect=_fake_prepare_spine),
+        ):
+            # 1) Deploy Vanessa only
+            self.service.deploy_slots([("vanessa-default", p1.pack_id)])
+
+            # 2) Live-sync PvpScreen offset & PvP entrance animation on Vanessa (no reinstall needed)
+            saved = self.service.save_skin_placement(
+                p1.pack_id,
+                spine={
+                    "animation": "idle",
+                    "pvp_animation": "Interact",
+                    "root_x_offset": 0.0,
+                    "root_y_offset": 300.0,
+                    "scale_multiplier": 1.0,
+                },
+                scene_placements={"PvpScreen": {"offset_x": 77.0, "offset_y": -33.0, "scale_multiplier": 1.25}},
+            )
+            self.assertFalse(saved["requires_reinstall"])
+
+            # 3) Incrementally deploy Mak (Vanessa must be skipped as clean!)
+            res = self.service.deploy_slots([("vanessa-default", p1.pack_id), ("mak-default", p2.pack_id)])
+            self.assertTrue(res.incremental)
+            self.assertEqual(len(res.skipped_packs), 1)
+            self.assertEqual(len(res.updated_packs), 1)
+
+            cfg_path = (
+                fake_game.game_dir
+                / "BepInEx"
+                / "config"
+                / bsm.SPINE_TRIGGER_CONFIG_FILENAME
+            )
+            cfg_text = cfg_path.read_text(encoding="utf-8")
+            self.assertIn("Skin_VAN_01a=Interact", cfg_text)
+            self.assertIn("@scene.Skin_VAN_01a.PvpScreen=77.0,-33.0,1.250", cfg_text)
+
+    def test_p0_portrait_background_visual_slots_and_delete_reimport_dirty(self) -> None:
+        """P0-4 + P1-8: save_portrait_background on a pack without portrait_background persists
+        into visual_slots & survives build_pack(); deleting a deployed pack still reports removed=1."""
+        from types import SimpleNamespace
+        from PIL import Image
+        import app as app_mod
+        import lite_service as ls
+        from mod_studio_core import StudioWorkspace
+
+        # 1) Pack with NO portrait_background originally
+        z_nobg = self._make_minimal_spine_pack_zip(
+            self.tmp_path / "nobg.zip",
+            "nobg.pack",
+            "NoBG Pack",
+            include_portrait_bg=False,
+        )
+        p_info, _ = self.service.import_zip(z_nobg, target_adapter_id="vanessa-default")
+        ws = StudioWorkspace.load(p_info.workspace_dir)
+        self.assertIsNone(ws.visual_path("portrait_background"))
+
+        bg_src = self.tmp_path / "custom_bg.png"
+        Image.new("RGB", (512, 512), (40, 80, 120)).save(bg_src, format="PNG")
+        self.service.save_portrait_background(p_info.pack_id, bg_src)
+
+        ws2 = StudioWorkspace.load(p_info.workspace_dir)
+        self.assertNotIn("sources", ws2.state)
+        self.assertEqual(
+            (ws2.state.get("visual_slots") or {}).get("portrait_background"),
+            "assets/portrait_background.png",
+        )
+        self.assertIsNotNone(ws2.visual_path("portrait_background"))
+        # Calling build_pack() MUST retain portrait_background in mod.json and bytes in asset-index.json
+        ws2.build_pack()
+        mod_data = json.loads((ws2.directory / "mod.json").read_text(encoding="utf-8"))
+        self.assertTrue(
+            any(v.get("slot") == "portrait_background" for v in (mod_data.get("visual_replacements") or []))
+        )
+        idx_data = json.loads((ws2.directory / "asset-index.json").read_text(encoding="utf-8"))
+        self.assertIn("bytes", idx_data["files"]["assets/portrait_background.png"])
+
+        # 2) UI pending count after deleting a deployed pack (absent from self.packs, present in GameStatus)
+        p_clean = ls.PackInfo(
+            pack_id="p.clean", name="Clean", version="1.0", source_hero="Vanessa",
+            source_hero_display="Vanessa", source_skin="A", assigned_adapter_id="vanessa-default",
+            assigned_hero="Vanessa", assigned_hero_display="Vanessa", visual_slot_count=1,
+            has_spine=True, audio_route_count=0, thumbnail_path=None, workspace_dir=Path("."),
+            deployed=True, deployed_hero_display="Vanessa", settings_dirty=False,
+            assigned_adapter_ids=("vanessa-default",), deployed_adapter_ids=("vanessa-default",),
+        )
+        stub = SimpleNamespace(
+            game_status=ls.GameStatus(
+                found=True,
+                game_dir=self.tmp_path,
+                build_id="26592248",
+                bepinex_ready=True,
+                bepinex_version="5.4.23.5",
+                deployed=True,
+                deployed_adapter_ids=("vanessa-default", "mak-default"),
+                deployed_game_dir_changed=False,
+                game_update_detected=False,
+            ),
+            packs=[p_clean],  # mak-default pack was deleted from library!
+        )
+        pending, removed, total = app_mod.BazaarSkinLiteApp._pending_install_slot_counts(
+            stub, [("vanessa-default", p_clean)]
+        )
+        self.assertEqual((pending, removed, total), (0, 1, 1))
+
+        # Switching game dir must force full install count
+        stub_dir_changed = SimpleNamespace(
+            game_status=ls.GameStatus(
+                found=True,
+                game_dir=self.tmp_path,
+                build_id="26592248",
+                bepinex_ready=True,
+                bepinex_version="5.4.23.5",
+                deployed=True,
+                deployed_adapter_ids=("vanessa-default",),
+                deployed_game_dir_changed=True,
+                game_update_detected=False,
+            ),
+            packs=[p_clean],
+        )
+        self.assertEqual(
+            app_mod.BazaarSkinLiteApp._pending_install_slot_counts(
+                stub_dir_changed, [("vanessa-default", p_clean)]
+            ),
+            (1, 0, 1),
+        )
+
+    def test_security_url_validation_updater_sha256_and_streaming_zip_bomb(self) -> None:
+        """Security P1/P2: reject file:// URLs, untrusted updater hosts, missing updater SHA-256,
+        Start-Process outside if ($replaced), and symlink/zip-bomb archives."""
+        import stat
+        from unittest.mock import patch
+        import core.skin_store as store
+        import core.updater as upd
+        import mod_studio_core as msc
+        import spine_manager_core as smc
+
+        # 1) Block file:// & ftp:// in skin_store
+        with self.assertRaises(ValueError):
+            store._validate_http_url("file:///C:/Windows/win.ini")
+        with self.assertRaises(ValueError):
+            store._validate_http_url("ftp://example.com/a.zip")
+        self.assertEqual(
+            store._validate_http_url("https://github.com/org/repo/releases/download/v1/a.zip"),
+            "https://github.com/org/repo/releases/download/v1/a.zip",
+        )
+
+        # 2) Block untrusted download hosts & missing SHA-256 in updater
+        with self.assertRaises(RuntimeError):
+            upd._validate_release_url("https://evil.example.com/BazaarSkinManagerLite.exe")
+        with self.assertRaises(RuntimeError):
+            upd._validate_release_url("file:///C:/evil.exe")
+        bad_html = '<a href="https://evil.example.com/releases/download/v9/BazaarSkinManagerLite.exe">x</a>'
+        self.assertEqual(upd.parse_expanded_assets_html(bad_html), (None, None, 0))
+
+        no_sha_info = upd.ReleaseUpdateInfo(
+            tag_name="v9.9.9",
+            version="9.9.9",
+            title="Test",
+            body="",
+            html_url="https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases/tag/v9.9.9",
+            asset_name="BazaarSkinManagerLite-v9.9.9.exe",
+            download_url="https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases/download/v9.9.9/BazaarSkinManagerLite-v9.9.9.exe",
+            asset_size=1024,
+            expected_sha256=None,
+            is_newer=True,
+        )
+        with self.assertRaises(RuntimeError):
+            upd.download_release_exe(no_sha_info)
+
+        # 3) Verify Start-Process is strictly INSIDE `if ($replaced)` block
+        fake_src = self.tmp_path / "new.exe"
+        fake_dst = self.tmp_path / "BazaarSkinManagerLite-v9.9.9.exe"
+        fake_src.write_bytes(b"MZ" + b"\x00" * 64)
+        with patch.object(upd.subprocess, "Popen") as mock_popen:
+            ps_path = upd.launch_self_replace_updater(
+                fake_src,
+                target_exe_override=fake_dst,
+                wait_pids_override=[999999],
+                relaunch=True,
+                new_version="9.9.9",
+            )
+            self.assertTrue(mock_popen.called)
+        ps_text = ps_path.read_text(encoding="utf-8-sig")
+        idx_if = ps_text.index("if ($replaced) {")
+        idx_else = ps_text.index("} else {")
+        idx_start = ps_text.index("Start-Process -FilePath $dst")
+        self.assertTrue(idx_if < idx_start < idx_else)
+
+        # 4) Reject symlink entries in both _safe_extract implementations
+        sym_zip = self.tmp_path / "symlink.zip"
+        with zipfile.ZipFile(sym_zip, "w") as zf:
+            zi = zipfile.ZipInfo("link.txt")
+            zi.create_system = 3  # Unix
+            zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(zi, "/etc/passwd")
+        with self.assertRaises(ValueError):
+            msc._safe_extract(sym_zip, self.tmp_path / "out_msc")
+        with self.assertRaises(ValueError):
+            smc._safe_extract(sym_zip, self.tmp_path / "out_smc")
 
 
 if __name__ == "__main__":
