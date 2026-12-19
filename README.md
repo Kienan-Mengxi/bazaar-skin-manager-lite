@@ -18,7 +18,7 @@
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows-0078D6?style=flat-square&logo=windows" alt="Windows" />
   <a href="https://github.com/Kienan-Mengxi/bazaar-skin-packs">
-    <img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E7%9A%AE%E8%82%A4%E5%BA%93-25%2B%20%E5%8A%A8%E6%80%81%E7%9A%AE%E8%82%A4-e85d9e?style=flat-square" alt="Online Skin Packs" />
+    <img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E7%9A%AE%E8%82%A4%E5%BA%93-40%2B%20%E5%8A%A8%E6%80%81%E7%9A%AE%E8%82%A4-e85d9e?style=flat-square" alt="Online Skin Packs" />
   </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-f0b429?style=flat-square" alt="MIT License" />
@@ -30,8 +30,8 @@
     <img src="https://img.shields.io/badge/%E2%AC%87_%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E7%89%88%E7%AE%A1%E7%90%86%E5%99%A8-2ea44f?style=for-the-badge" alt="Download Manager" />
   </a>
   &nbsp;
-  <a href="https://github.com/Kienan-Mengxi/bazaar-skin-packs/releases/tag/skins-v2">
-    <img src="https://img.shields.io/badge/%F0%9F%8E%A8_%E6%B5%8F%E8%A7%88%E5%9C%A8%E7%BA%BF%E7%9A%AE%E8%82%A4%E5%BA%93_(skins--v2)-6f42c1?style=for-the-badge" alt="Browse Skin Packs" />
+  <a href="https://github.com/Kienan-Mengxi/bazaar-skin-packs">
+    <img src="https://img.shields.io/badge/%F0%9F%8E%A8_%E6%B5%8F%E8%A7%88%E5%9C%A8%E7%BA%BF%E7%9A%AE%E8%82%A4%E5%BA%93-6f42c1?style=for-the-badge" alt="Browse Skin Packs" />
   </a>
 </p>
 
@@ -63,7 +63,7 @@
     <td align="center" width="50%">
       <img src="docs/images/ui-online-store.png" alt="内置在线皮肤库" />
       <br />
-      <b>🌐 内置在线皮肤库（国内加速 · 25 款全动态皮肤一键下载）</b>
+      <b>🌐 内置在线皮肤库（国内加速 · 40 款全动态皮肤一键下载）</b>
     </td>
     <td align="center" width="50%">
       <img src="docs/images/ui-scene-editor.png" alt="5 场景实机坐标标定与皮肤设置" />
@@ -115,7 +115,7 @@
 
 | 功能模块 | 亮点说明 |
 | :--- | :--- |
-| 🌐 **内置在线皮肤库** | 直连 [bazaar-skin-packs](https://github.com/Kienan-Mengxi/bazaar-skin-packs)（`25+` 款动态皮肤），默认国内多节点镜像加速 + SHA-256 校验，支持搜索、排队批量下载、一键更新并保留个人配置及自定义皮肤源。 |
+| 🌐 **内置在线皮肤库** | 直连 [bazaar-skin-packs](https://github.com/Kienan-Mengxi/bazaar-skin-packs)（`40+` 款动态皮肤，亦支持 [网页版图鉴](https://kienan-mengxi.github.io/bazaar-skin-packs/)），默认国内多节点镜像加速 + SHA-256 校验，支持搜索、排队批量下载、一键更新并保留个人配置及自定义皮肤源。 |
 | 🧩 **多皮肤槽与跨角色复用** | 左侧 8 位英雄槽均支持点击「`+ 皮肤`」添加该英雄的其他原版皮肤子槽（自动同步账号**已拥有皮肤**并置顶标记官方中文名与缩略图），单套皮肤可同时拖给多个角色或槽位复用，游戏衣柜随时切换。 |
 | 🧊 **局内 3D 动态头像** | 支持实时动画预览（播放 / 暂停）与自定义换背景；内置「**从 Spine 生成 3D 动态头像**」一键生成器，自动分离前景人物与景深背景并渲染 `256×256` 循环破框精灵表。 |
 | 🎬 **5 场景标定与热更新** | 精确标定主界面、对战开始（PvP）、进入下一日、旅程结算、收藏图鉴 5 大实机场景；自动拉平原版场景放大倍率、支持自定义 PvP 开战动作、防镜像修正与免重启游戏实时热更新。 |
@@ -140,7 +140,7 @@
 
 1. **下载运行** — 前往 [GitHub Releases](https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases/latest) 下载最新版 `BazaarSkinManagerLite-v<版本号>.exe`，放入任意独立文件夹双击运行。
 2. **确认路径** — 核对顶部自动识别的《The Bazaar》Steam 游戏目录（若未识别可点击「更改目录」手动指定）。
-3. **获取皮肤** — 点击顶部 **「在线皮肤库」** 一键加速下载并导入，或从 [bazaar-skin-packs](https://github.com/Kienan-Mengxi/bazaar-skin-packs/releases/tag/skins-v2) 手动下载 `.zip` 皮肤包直接拖入窗口任意位置导入。
+3. **获取皮肤** — 点击顶部 **「在线皮肤库」** 一键加速下载并导入，或从 [bazaar-skin-packs](https://github.com/Kienan-Mengxi/bazaar-skin-packs)（或 [最新 Release](https://github.com/Kienan-Mengxi/bazaar-skin-packs/releases/latest)）手动下载 `.zip` 皮肤包直接拖入窗口任意位置导入。
 4. **拖拽配置** — 将右侧皮肤卡片拖至左侧目标英雄槽完成绑定（点击「`+ 皮肤`」可为同一英雄扩展更多原版皮肤子槽）；右键卡片可进入立绘 / 3D 头像 / 语音高级设置。
 5. **一键安装** — 点击左侧底部 **「一键安装」** 即可生效；如需恢复游戏原版，点击 **「一键还原」** 即可完整回退。
 
