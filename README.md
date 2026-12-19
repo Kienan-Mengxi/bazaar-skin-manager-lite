@@ -20,6 +20,9 @@
   <a href="https://github.com/Kienan-Mengxi/bazaar-skin-packs">
     <img src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E7%9A%AE%E8%82%A4%E5%BA%93-40%2B%20%E5%8A%A8%E6%80%81%E7%9A%AE%E8%82%A4-e85d9e?style=flat-square" alt="Online Skin Packs" />
   </a>
+  <a href="#community">
+    <img src="https://img.shields.io/badge/QQ%E4%BA%A4%E6%B5%81%E7%BE%A4-1139572470-12B7F5?style=flat-square&logo=tencentqq&logoColor=white" alt="QQ 交流群 1139572470" />
+  </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/badge/License-MIT-f0b429?style=flat-square" alt="MIT License" />
   </a>
@@ -40,6 +43,7 @@
   <a href="#features">核心亮点</a> ·
   <a href="#quick-start">快速上手</a> ·
   <a href="#faq">常见问题</a> ·
+  <a href="#community">交流群与反馈</a> ·
   <a href="#development">源码开发</a>
 </p>
 
@@ -178,6 +182,30 @@
 <br />
 完全绿色便携。所有皮肤库、个人配置、构建缓存与游戏原版备份均存放在 <code>BazaarSkinManagerLite-v&lt;版本号&gt;.exe</code> 同级的 <code>data/</code> 目录中，不写入注册表，也不与 <code>%LOCALAPPDATA%\BazaarSkinManager</code> 混用。
 </details>
+
+---
+
+<a id="community"></a>
+## 💬 交流群与问题反馈
+
+使用过程中遇到任何安装、换肤、语音异常，或有使用咨询与皮肤许愿，欢迎直接加入官方软件 QQ 群交流：
+
+<table>
+  <tr>
+    <td align="center" width="210">
+      <img src="docs/images/qq-group-qr.png" width="180" alt="大巴扎 Mod 皮肤管理器 QQ 交流群二维码（1139572470）" />
+    </td>
+    <td>
+      <b>📌 软件官方 QQ 交流群：<code>1139572470</code></b><br /><br />
+      <ul>
+        <li>🛠️ <b>使用答疑与故障排查</b>：安装报错、游戏更新失效、权限或路径问题实时协助</li>
+        <li>🎨 <b>皮肤许愿与更新通知</b>：第一时间获取新皮肤发布与管理器版本动态</li>
+        <li>🐛 <b>复杂 Bug 长期追踪</b>：若需附带「导出诊断」压缩包，也欢迎提交至 <a href="https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/issues">GitHub Issues</a></li>
+      </ul>
+      <sub>使用手机 QQ 扫描左侧二维码，或直接搜索群号 <b>1139572470</b> 即可加入</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
