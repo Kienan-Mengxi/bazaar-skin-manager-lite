@@ -36,6 +36,10 @@
   <a href="https://github.com/Kienan-Mengxi/bazaar-skin-packs">
     <img src="https://img.shields.io/badge/%F0%9F%8E%A8_%E6%B5%8F%E8%A7%88%E5%9C%A8%E7%BA%BF%E7%9A%AE%E8%82%A4%E5%BA%93-6f42c1?style=for-the-badge" alt="Browse Skin Packs" />
   </a>
+  &nbsp;
+  <a href="https://pan.quark.cn/s/f546f6fae84e">
+    <img src="https://img.shields.io/badge/%E2%98%81%EF%B8%8F_%E5%A4%87%E7%94%A8%E5%A4%B8%E5%85%8B%E7%BD%91%E7%9B%98_(%E6%8F%90%E5%8F%96%E7%A0%81_KZKp)-0078D6?style=for-the-badge" alt="备用夸克网盘下载" />
+  </a>
 </p>
 
 <p>
@@ -48,6 +52,9 @@
 </p>
 
 </div>
+
+> [!TIP]
+> **备用网盘下载**：若通过 GitHub 下载软件或皮肤包缓慢，可使用备用夸克网盘链接：<https://pan.quark.cn/s/f546f6fae84e> ｜ 提取码：**`KZKp`**
 
 ---
 
@@ -142,7 +149,7 @@
 <a id="quick-start"></a>
 ## 🚀 快速上手
 
-1. **下载运行** — 前往 [GitHub Releases](https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases/latest) 下载最新版 `BazaarSkinManagerLite-v<版本号>.exe`，放入任意独立文件夹双击运行。
+1. **下载运行** — 前往 [GitHub Releases](https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases/latest) 下载最新版 `BazaarSkinManagerLite-v<版本号>.exe`（若下载缓慢可使用 [备用夸克网盘](https://pan.quark.cn/s/f546f6fae84e)，提取码：`KZKp`），放入任意独立文件夹双击运行。
 2. **确认路径** — 核对顶部自动识别的《The Bazaar》Steam 游戏目录（若未识别可点击「更改目录」手动指定）。
 3. **获取皮肤** — 点击顶部 **「在线皮肤库」** 一键加速下载并导入，或从 [bazaar-skin-packs](https://github.com/Kienan-Mengxi/bazaar-skin-packs)（或 [最新 Release](https://github.com/Kienan-Mengxi/bazaar-skin-packs/releases/latest)）手动下载 `.zip` 皮肤包直接拖入窗口任意位置导入。
 4. **拖拽配置** — 将右侧皮肤卡片拖至左侧目标英雄槽完成绑定（点击「`+ 皮肤`」可为同一英雄扩展更多原版皮肤子槽）；右键卡片可进入立绘 / 3D 头像 / 语音高级设置。
