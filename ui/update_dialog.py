@@ -15,6 +15,8 @@ from core.app_logging import get_logger
 from core.single_instance import release_active_instance
 from core.updater import (
     APP_VERSION,
+    BACKUP_NETDISK_CODE,
+    BACKUP_NETDISK_URL,
     PostUpdateNotice,
     ReleaseUpdateInfo,
     download_release_exe,
@@ -49,6 +51,299 @@ def _format_mb(num_bytes: int) -> str:
     return f"{num_bytes / (1024 * 1024):.1f} MB"
 
 
+def copy_backup_netdisk_code(widget) -> bool:
+    """Copy the backup Quark Pan extraction code to the system clipboard."""
+    try:
+        widget.clipboard_clear()
+        widget.clipboard_append(BACKUP_NETDISK_CODE)
+        widget.update_idletasks()
+        return True
+    except Exception:
+        return False
+
+
+def open_backup_netdisk(parent) -> None:
+    """Copy extraction code to clipboard and open the backup Quark Pan link in the default browser."""
+    copy_backup_netdisk_code(parent)
+    try:
+        webbrowser.open(BACKUP_NETDISK_URL)
+    except Exception as exc:
+        messagebox.showerror(
+            "无法打开浏览器",
+            f"{exc}\n\n备用网盘链接：{BACKUP_NETDISK_URL}\n提取码：{BACKUP_NETDISK_CODE}",
+            parent=parent,
+        )
+
+
+def build_backup_netdisk_bar(
+    parent,
+    *,
+    label_prefix: str = "备用夸克网盘",
+) -> ctk.CTkFrame:
+    """Create a compact inline dark-slate strip displaying the backup Quark Pan link & extraction code."""
+    bar = ctk.CTkFrame(
+        parent,
+        fg_color=BG_DROP,
+        border_width=1,
+        border_color=BORDER_SUBTLE,
+        corner_radius=9,
+    )
+    bar.grid_columnconfigure(1, weight=1)
+
+    ctk.CTkLabel(
+        bar,
+        text=label_prefix,
+        font=(FONT_FAMILY, 11, "bold"),
+        fg_color=TAG_HERO_BG,
+        text_color=TAG_HERO_TEXT,
+        corner_radius=6,
+        padx=7,
+        pady=2,
+    ).grid(row=0, column=0, padx=(8, 8), pady=6, sticky="w")
+
+    info_lbl = ctk.CTkLabel(
+        bar,
+        text=f"{BACKUP_NETDISK_URL}   提取码：{BACKUP_NETDISK_CODE}",
+        font=(FONT_FAMILY, 11),
+        text_color=TEXT_SECONDARY,
+        anchor="w",
+    )
+    info_lbl.grid(row=0, column=1, padx=(0, 8), pady=6, sticky="ew")
+
+    btn_copy = ctk.CTkButton(
+        bar,
+        text="复制提取码",
+        width=78,
+        height=24,
+        font=(FONT_FAMILY, 11),
+        fg_color=BG_CARD,
+        hover_color=BG_CARD_HOVER,
+        border_width=1,
+        border_color=BORDER_SUBTLE,
+        text_color=TEXT_PRIMARY,
+        corner_radius=7,
+    )
+
+    def _on_copy() -> None:
+        if copy_backup_netdisk_code(bar):
+            btn_copy.configure(text=f"已复制 {BACKUP_NETDISK_CODE}", text_color=TAG_DEPLOYED_TEXT)
+            try:
+                bar.after(
+                    1800,
+                    lambda: btn_copy.winfo_exists()
+                    and btn_copy.configure(text="复制提取码", text_color=TEXT_PRIMARY),
+                )
+            except Exception:
+                pass
+
+    btn_copy.configure(command=_on_copy)
+    btn_copy.grid(row=0, column=2, padx=(0, 6), pady=6, sticky="e")
+
+    btn_open = ctk.CTkButton(
+        bar,
+        text="打开网盘",
+        width=72,
+        height=24,
+        font=(FONT_FAMILY, 11, "bold"),
+        fg_color=ACCENT_BLUE,
+        hover_color=ACCENT_BLUE_HOVER,
+        text_color="#FFFFFF",
+        corner_radius=7,
+    )
+
+    def _on_open() -> None:
+        open_backup_netdisk(bar.winfo_toplevel())
+        btn_open.configure(text="已打开")
+        try:
+            bar.after(
+                1800,
+                lambda: btn_open.winfo_exists() and btn_open.configure(text="打开网盘"),
+            )
+        except Exception:
+            pass
+
+    btn_open.configure(command=_on_open)
+    btn_open.grid(row=0, column=3, padx=(0, 8), pady=6, sticky="e")
+
+    bar.info_label = info_lbl  # type: ignore[attr-defined]
+    bar.btn_copy = btn_copy  # type: ignore[attr-defined]
+    bar.btn_open = btn_open  # type: ignore[attr-defined]
+    return bar
+
+
+class BackupNetdiskDialog(ctk.CTkToplevel):
+    """Compact modal presenting the backup Quark Pan download link & extraction code."""
+
+    def __init__(self, parent) -> None:
+        super().__init__(parent)
+        self.parent_app = parent
+        self._closed = False
+
+        dlg_w = 500
+        dlg_h = 250
+        self.title("备用夸克网盘下载")
+        self.geometry(f"{dlg_w}x{dlg_h}")
+        self.minsize(440, 230)
+        self.configure(fg_color=BG_ROOT)
+        self.transient(parent)
+        try:
+            self.grab_set()
+        except Exception:
+            pass
+        apply_window_icon(self)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Escape>", lambda _e: self._on_close())
+
+        self._build_ui()
+        self._center_on_parent(parent, dlg_w, dlg_h)
+        self.lift()
+        self.focus_force()
+
+    def _build_ui(self) -> None:
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 10))
+        header.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            header,
+            text="备用网盘更新与皮肤包下载",
+            font=(FONT_FAMILY, 16, "bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+
+        ctk.CTkLabel(
+            header,
+            text="夸克网盘",
+            font=(FONT_FAMILY, 11, "bold"),
+            fg_color=TAG_HERO_BG,
+            text_color=TAG_HERO_TEXT,
+            corner_radius=6,
+            padx=8,
+            pady=2,
+        ).grid(row=0, column=1, sticky="e")
+
+        card = ctk.CTkFrame(
+            self,
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            corner_radius=12,
+        )
+        card.grid(row=1, column=0, sticky="nsew", padx=20, pady=(0, 12))
+        card.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            card,
+            text="当 GitHub 检查更新或在线皮肤库下载较慢时，可使用备用夸克网盘获取最新版软件与皮肤包：",
+            font=(FONT_FAMILY, 11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+            justify="left",
+            wraplength=430,
+        ).grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 8))
+
+        self.link_label = ctk.CTkLabel(
+            card,
+            text=f"链接：{BACKUP_NETDISK_URL}\n提取码：{BACKUP_NETDISK_CODE}",
+            font=(FONT_FAMILY, 12, "bold"),
+            text_color=TEXT_PRIMARY,
+            fg_color=BG_DROP,
+            corner_radius=8,
+            anchor="w",
+            justify="left",
+            padx=12,
+            pady=8,
+        )
+        self.link_label.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 12))
+
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 18))
+        footer.grid_columnconfigure(0, weight=1)
+
+        self.btn_copy = ctk.CTkButton(
+            footer,
+            text="复制提取码",
+            width=96,
+            height=34,
+            font=(FONT_FAMILY, 12),
+            fg_color=BG_CARD,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            corner_radius=9,
+            command=self._copy_code,
+        )
+        self.btn_copy.grid(row=0, column=0, sticky="w")
+
+        right_btns = ctk.CTkFrame(footer, fg_color="transparent")
+        right_btns.grid(row=0, column=1, sticky="e")
+
+        ctk.CTkButton(
+            right_btns,
+            text="关闭",
+            width=76,
+            height=34,
+            font=(FONT_FAMILY, 12),
+            fg_color=BG_DROP,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_SECONDARY,
+            corner_radius=9,
+            command=self._on_close,
+        ).pack(side="left", padx=(0, 8))
+
+        self.btn_open = ctk.CTkButton(
+            right_btns,
+            text="打开网盘（自动复制提取码）",
+            width=186,
+            height=34,
+            font=(FONT_FAMILY, 12, "bold"),
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER,
+            text_color="#FFFFFF",
+            corner_radius=9,
+            command=self._open_link,
+        )
+        self.btn_open.pack(side="left")
+
+    def _copy_code(self) -> None:
+        if copy_backup_netdisk_code(self):
+            self.btn_copy.configure(text=f"已复制 {BACKUP_NETDISK_CODE}", text_color=TAG_DEPLOYED_TEXT)
+
+    def _open_link(self) -> None:
+        open_backup_netdisk(self)
+        self.btn_copy.configure(text=f"已复制 {BACKUP_NETDISK_CODE}", text_color=TAG_DEPLOYED_TEXT)
+
+    def _center_on_parent(self, parent, dlg_w: int, dlg_h: int) -> None:
+        self.update_idletasks()
+        try:
+            screen_h = max(600, int(self.winfo_screenheight() or 900))
+            screen_w = max(800, int(self.winfo_screenwidth() or 1280))
+            px = parent.winfo_rootx() + (parent.winfo_width() - dlg_w) // 2
+            py = parent.winfo_rooty() + (parent.winfo_height() - dlg_h) // 2
+            px = max(20, min(px, screen_w - dlg_w - 20))
+            py = max(20, min(py, screen_h - dlg_h - 60))
+            self.geometry(f"{dlg_w}x{dlg_h}+{px}+{py}")
+        except Exception:
+            pass
+
+    def _on_close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()
+
+
 class UpdateDialog(ctk.CTkToplevel):
     """Modal dialog presenting GitHub Release notes and one-click download/replace."""
 
@@ -74,8 +369,8 @@ class UpdateDialog(ctk.CTkToplevel):
             if self.startup_prompt
             else f"发现新版本 {info.tag_name}"
         )
-        self.geometry("560x440")
-        self.minsize(500, 380)
+        self.geometry("580x490")
+        self.minsize(520, 430)
         self.configure(fg_color=BG_ROOT)
         self.transient(parent)
         self.grab_set()
@@ -158,9 +453,13 @@ class UpdateDialog(ctk.CTkToplevel):
         self.notes_box.insert("1.0", notes_text)
         self.notes_box.configure(state="disabled")
 
+        # Backup netdisk strip
+        self.backup_netdisk_bar = build_backup_netdisk_bar(self, label_prefix="备用网盘更新")
+        self.backup_netdisk_bar.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 10))
+
         # Progress section
         prog_box = ctk.CTkFrame(self, fg_color="transparent")
-        prog_box.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 10))
+        prog_box.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 10))
         prog_box.grid_columnconfigure(0, weight=1)
 
         self.status_label = ctk.CTkLabel(
@@ -183,7 +482,7 @@ class UpdateDialog(ctk.CTkToplevel):
 
         # Action bar
         footer = ctk.CTkFrame(self, fg_color="transparent")
-        footer.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 18))
+        footer.grid(row=4, column=0, sticky="ew", padx=20, pady=(0, 18))
         footer.grid_columnconfigure(0, weight=1)
 
         self.btn_browser = ctk.CTkButton(
@@ -344,7 +643,8 @@ class UpdateDialog(ctk.CTkToplevel):
             if not self._cancel_requested:
                 messagebox.showerror(
                     "更新下载失败",
-                    f"{err}\n\n也可以点击「浏览器打开」前往 GitHub Releases 手动下载。",
+                    f"{err}\n\n也可以点击「浏览器打开」前往 GitHub Releases，或使用备用夸克网盘下载：\n"
+                    f"{BACKUP_NETDISK_URL}（提取码：{BACKUP_NETDISK_CODE}）",
                     parent=self,
                 )
             return

@@ -3191,20 +3191,154 @@ class LiteSkinServiceTests(unittest.TestCase):
                 self.assertEqual(dlg._selected_ids, set())
                 self.assertEqual(dlg.btn_multi_select.cget("text"), "多选下载")
                 self.assertEqual(dlg._cards_by_id["pack.avail"]["btn"].cget("text"), "↓ 下载并导入")
+                self.assertEqual(dlg._cards_by_id["pack.update"]["btn"].cget("text"), "↑ 更新皮肤")
 
-                # 5. Re-enter, select both, and trigger batch download
+                # 4b. Single-card update click prompts whether to preserve settings; cancel aborts
+                single_calls: list[tuple[str, bool]] = []
+                with (
+                    patch.object(dlg, "_ask_update_preserve_settings", return_value=None) as mock_ask,
+                    patch.object(
+                        dlg,
+                        "_enqueue_download",
+                        side_effect=lambda it, preserve_user_settings=True: single_calls.append(
+                            (it.pack_id, preserve_user_settings)
+                        ),
+                    ),
+                ):
+                    dlg._on_card_action(item_update)
+                    self.assertEqual(mock_ask.call_count, 1)
+                    self.assertEqual(single_calls, [])
+
+                with (
+                    patch.object(dlg, "_ask_update_preserve_settings", return_value=False) as mock_ask,
+                    patch.object(
+                        dlg,
+                        "_enqueue_download",
+                        side_effect=lambda it, preserve_user_settings=True: single_calls.append(
+                            (it.pack_id, preserve_user_settings)
+                        ),
+                    ),
+                ):
+                    dlg._on_card_action(item_update)
+                    self.assertEqual(mock_ask.call_count, 1)
+                    self.assertEqual(single_calls, [("pack.update", False)])
+
+                # 4c. Brand-new skin card download does NOT prompt preserve-settings
+                single_calls.clear()
+                with (
+                    patch.object(dlg, "_ask_update_preserve_settings", return_value=False) as mock_ask,
+                    patch.object(
+                        dlg,
+                        "_enqueue_download",
+                        side_effect=lambda it, preserve_user_settings=True: single_calls.append(
+                            (it.pack_id, preserve_user_settings)
+                        ),
+                    ),
+                ):
+                    dlg._on_card_action(item_avail)
+                    self.assertEqual(mock_ask.call_count, 0)
+                    self.assertEqual(single_calls, [("pack.avail", True)])
+
+                # 5. Re-enter, select both, cancel keeps selection; confirm triggers batch download with choice
                 dlg._enter_multi_select()
                 dlg._on_card_surface_click(item_update)
                 dlg._on_card_surface_click(item_avail)
-                with patch.object(dlg, "_enqueue_download", side_effect=lambda it: enqueued.append(it.pack_id)):
+                with (
+                    patch.object(dlg, "_ask_update_preserve_settings", return_value=None),
+                    patch.object(
+                        dlg,
+                        "_enqueue_download",
+                        side_effect=lambda it, preserve_user_settings=True: enqueued.append(
+                            (it.pack_id, preserve_user_settings)
+                        ),
+                    ),
+                ):
+                    dlg._download_selected()
+                self.assertTrue(dlg._multi_select_mode)
+                self.assertEqual(enqueued, [])
+
+                with (
+                    patch.object(dlg, "_ask_update_preserve_settings", return_value=False),
+                    patch.object(
+                        dlg,
+                        "_enqueue_download",
+                        side_effect=lambda it, preserve_user_settings=True: enqueued.append(
+                            (it.pack_id, preserve_user_settings)
+                        ),
+                    ),
+                ):
                     dlg._download_selected()
 
                 self.assertFalse(dlg._multi_select_mode)
                 self.assertEqual(dlg._selected_ids, set())
-                self.assertEqual(enqueued, ["pack.avail", "pack.update"])
+                self.assertEqual(enqueued, [("pack.avail", False), ("pack.update", False)])
                 dlg.destroy()
+
+                # 6. Verify StoreDownloadManager forwards preserve_user_settings to download_and_import_fn
+                import threading
+                from core.skin_store import StoreDownloadManager
+
+                seen_preserve: list[tuple[str, bool]] = []
+                done_ev = threading.Event()
+
+                def _capture_dl(item, *, use_mirror=True, progress_cb=None, cancel_event=None, preserve_user_settings=True):
+                    seen_preserve.append((item.pack_id, preserve_user_settings))
+                    if len(seen_preserve) >= 2:
+                        done_ev.set()
+
+                dm = StoreDownloadManager(_capture_dl, use_mirror_fn=lambda: True)
+                dm.enqueue(item_update, preserve_user_settings=False)
+                dm.enqueue(item_avail, preserve_user_settings=True)
+                self.assertTrue(done_ev.wait(timeout=3.0))
+                self.assertEqual(seen_preserve, [("pack.update", False), ("pack.avail", True)])
         finally:
             root.destroy()
+
+        # 7. Verify count_outdated_local_skins & main-window red dot badge on btn_skin_store
+        import app as app_mod
+        from core.skin_store import count_outdated_local_skins
+
+        self.assertEqual(count_outdated_local_skins(catalog, {}), 0)
+        self.assertEqual(
+            count_outdated_local_skins(
+                catalog,
+                {"pack.installed": "1" * 64, "pack.update": "3" * 64},
+            ),
+            0,
+        )
+        self.assertEqual(
+            count_outdated_local_skins(
+                catalog,
+                {"PACK.INSTALLED": "1" * 64, "PACK.UPDATE": "9" * 64},
+            ),
+            1,
+        )
+
+        win = app_mod.BazaarSkinLiteApp()
+        try:
+            win.withdraw()
+            with patch.object(
+                win.service,
+                "get_local_pack_hashes",
+                return_value={"pack.installed": "1" * 64, "pack.update": "9" * 64},
+            ):
+                win._on_store_catalog_synced(catalog)
+                win.update_idletasks()
+                self.assertEqual(win._store_update_count, 1)
+                self.assertIs(win.btn_skin_store.cget("image"), win._store_red_dot_img)
+
+            # Once local skin is updated to match remote SHA-256, red dot clears automatically
+            with patch.object(
+                win.service,
+                "get_local_pack_hashes",
+                return_value={"pack.installed": "1" * 64, "pack.update": "3" * 64},
+            ):
+                win._recompute_store_update_count()
+                win.update_idletasks()
+                self.assertEqual(win._store_update_count, 0)
+                self.assertIsNone(win.btn_skin_store.cget("image"))
+        finally:
+            win.destroy()
 
     def test_skin_store_background_download_close_prompt_and_reopen(self) -> None:
         """Closing SkinStoreDialog mid-download prompts stay/background/cancel; choosing
@@ -4514,7 +4648,7 @@ class LiteSkinServiceTests(unittest.TestCase):
         from core.portrait_3d_generator import compute_live_portrait_rule
         from core import updater as upd
 
-        self.assertEqual(upd.APP_VERSION, "3.1.0")
+        self.assertEqual(upd.APP_VERSION, "3.1.1")
 
         # Build minimal valid Spine 4.2.43 skeleton with both "Idle" (8s) and "idle" (41s)
         anim_dir = self.tmp_path / "live_spine_42"
@@ -4740,10 +4874,15 @@ class LiteSkinServiceTests(unittest.TestCase):
         app_mod.BazaarSkinLiteApp._check_post_update_notice(dummy)
         self.assertEqual(len(shown_notices), 0)
 
-        # 5) UI smoke test for PostUpdateNoticeDialog
+        # 5) UI smoke test for PostUpdateNoticeDialog & v3.1.1 Backup Netdisk UI in all 3 places
+        self.assertEqual(upd.BACKUP_NETDISK_URL, "https://pan.quark.cn/s/f546f6fae84e")
+        self.assertEqual(upd.BACKUP_NETDISK_CODE, "KZKp")
+
         window = app_mod.BazaarSkinLiteApp()
         try:
             window.withdraw()
+            self.assertTrue(hasattr(window, "btn_backup_netdisk"))
+
             dlg = app_mod.PostUpdateNoticeDialog(
                 window,
                 upd.PostUpdateNotice(to_version=upd.APP_VERSION, from_version="3.0.1"),
@@ -4751,6 +4890,43 @@ class LiteSkinServiceTests(unittest.TestCase):
             window.update_idletasks()
             self.assertIn("一键安装", str(dlg.reminder_label.cget("text") or ""))
             dlg._on_close()
+
+            nd_dlg = app_mod.BackupNetdiskDialog(window)
+            window.update_idletasks()
+            nd_text = str(nd_dlg.link_label.cget("text") or "")
+            self.assertIn(upd.BACKUP_NETDISK_URL, nd_text)
+            self.assertIn(upd.BACKUP_NETDISK_CODE, nd_text)
+            nd_dlg._on_close()
+
+            upd_dlg = app_mod.UpdateDialog(
+                window,
+                upd.ReleaseUpdateInfo(
+                    tag_name="v9.9.9",
+                    version="9.9.9",
+                    title="v9.9.9",
+                    body="## 更新内容\n- 测试",
+                    html_url="https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases/tag/v9.9.9",
+                    asset_name="BazaarSkinManagerLite-v9.9.9.exe",
+                    download_url="https://github.com/Kienan-Mengxi/bazaar-skin-manager-lite/releases/download/v9.9.9/BazaarSkinManagerLite-v9.9.9.exe",
+                    asset_size=30 * 1024 * 1024,
+                    expected_sha256="a" * 64,
+                    is_newer=True,
+                ),
+            )
+            window.update_idletasks()
+            upd_bar_text = str(upd_dlg.backup_netdisk_bar.info_label.cget("text") or "")
+            self.assertIn(upd.BACKUP_NETDISK_URL, upd_bar_text)
+            self.assertIn(upd.BACKUP_NETDISK_CODE, upd_bar_text)
+            upd_dlg.destroy()
+
+            with patch.object(app_mod.SkinStoreDialog, "_refresh_catalog_async", return_value=None):
+                store_dlg = app_mod.SkinStoreDialog(window, window.service)
+                window.update_idletasks()
+                store_bar_text = str(store_dlg.backup_netdisk_bar.info_label.cget("text") or "")
+                self.assertIn(upd.BACKUP_NETDISK_URL, store_bar_text)
+                self.assertIn(upd.BACKUP_NETDISK_CODE, store_bar_text)
+                store_dlg.destroy()
+
             window.update_idletasks()
         finally:
             window.destroy()

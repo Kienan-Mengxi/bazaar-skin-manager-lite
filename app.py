@@ -39,7 +39,7 @@ if str(_BASE_DIR) not in sys.path:
     sys.path.insert(0, str(_BASE_DIR))
 
 import customtkinter as ctk
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
 from core.app_logging import get_logger, translate_runtime_warning
@@ -58,9 +58,16 @@ from core.single_instance import (
     release_active_instance,
     set_active_guard,
 )
-from core.skin_store import StoreDownloadManager
+from core.skin_store import (
+    StoreCatalog,
+    StoreDownloadManager,
+    count_outdated_local_skins,
+    fetch_skin_catalog,
+)
 from core.updater import (
     APP_VERSION,
+    BACKUP_NETDISK_CODE,
+    BACKUP_NETDISK_URL,
     GITHUB_RELEASES_PAGE,
     PostUpdateNotice,
     ReleaseUpdateInfo,
@@ -131,10 +138,11 @@ from ui.theme import (
     pil_font,
     truncate_display_text,
 )
-from ui.update_dialog import PostUpdateNoticeDialog, UpdateDialog
+from ui.update_dialog import BackupNetdiskDialog, PostUpdateNoticeDialog, UpdateDialog
 
 # Re-export for callers/tests importing from app
 __all__ = [
+    "BackupNetdiskDialog",
     "BazaarSkinLiteApp",
     "PostUpdateNoticeDialog",
     "SkinSettingsDialog",
@@ -241,6 +249,7 @@ class BazaarSkinLiteApp(
         self._startup_update_job: str | None = None
         self._update_dialog: UpdateDialog | None = None
         self._post_update_notice_dialog: PostUpdateNoticeDialog | None = None
+        self._backup_netdisk_dialog: BackupNetdiskDialog | None = None
         self._startup_cleanup_job: str | None = None
         self._startup_post_update_job: str | None = None
         self._grid_resize_job: str | None = None
@@ -283,6 +292,13 @@ class BazaarSkinLiteApp(
         self._store_bg_poll_job: str | None = None
         self._store_bg_ok_count: int = 0
         self._store_bg_err_count: int = 0
+        self._store_catalog_cache: StoreCatalog | None = None
+        self._store_update_count: int = 0
+        self._checking_store_updates: bool = False
+        self._pending_store_catalog_result: tuple[StoreCatalog | None, str | None] | None = None
+        self._startup_store_update_job: str | None = None
+        self._store_update_poll_job: str | None = None
+        self._store_red_dot_img: ctk.CTkImage = self._make_store_red_dot_image()
         self._store_dm.subscribe(self._on_store_dm_event)
         self._select_mode: bool = False
         self._selected_pack_ids: set[str] = set()
@@ -299,6 +315,7 @@ class BazaarSkinLiteApp(
             self._startup_update_job = self.after(
                 200, lambda: self.check_updates_async(silent=True, prompt_on_update=True)
             )
+            self._startup_store_update_job = self.after(600, self.check_store_updates_async)
 
     def destroy(self) -> None:
         self._cancel_drag(animate=False)
@@ -324,7 +341,9 @@ class BazaarSkinLiteApp(
             "_startup_cleanup_job",
             "_startup_post_update_job",
             "_startup_update_job",
+            "_startup_store_update_job",
             "_update_poll_job",
+            "_store_update_poll_job",
             "_grid_resize_job",
             "_drag_tick_job",
             "_store_bg_poll_job",
@@ -341,7 +360,16 @@ class BazaarSkinLiteApp(
         self._refresh_generation += 1
         self._pending_refresh_result = None
         self._pending_update_result = None
+        self._pending_store_catalog_result = None
         super().destroy()
+
+    @staticmethod
+    def _make_store_red_dot_image() -> ctk.CTkImage:
+        """Create a crisp 4x-supersampled antialiased red notification dot for the Store button."""
+        im = Image.new("RGBA", (36, 36), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(im)
+        draw.ellipse([2, 2, 33, 33], fill=(239, 68, 68, 255), outline=(255, 255, 255, 230), width=4)
+        return ctk.CTkImage(light_image=im, dark_image=im, size=(9, 9))
 
     def _on_close_requested(self) -> bool:
         """Prevent closing the window mid-install/restore/import to protect game files."""
@@ -451,9 +479,26 @@ class BazaarSkinLiteApp(
             hover_color=ACCENT_BLUE_HOVER,
             text_color="#FFFFFF",
             corner_radius=8,
+            compound="right",
             command=self._open_skin_store,
         )
         self.btn_skin_store.pack(side="left", padx=(0, 6))
+
+        self.btn_backup_netdisk = ctk.CTkButton(
+            right_header,
+            text="备用网盘",
+            width=72,
+            height=26,
+            font=(FONT_FAMILY, 11),
+            fg_color=TAG_HERO_BG,
+            hover_color="#26354E",
+            border_width=1,
+            border_color="#2E4466",
+            text_color=TAG_HERO_TEXT,
+            corner_radius=8,
+            command=self._open_backup_netdisk_dialog,
+        )
+        self.btn_backup_netdisk.pack(side="left", padx=(0, 6))
 
         self.btn_check_update = ctk.CTkButton(
             right_header,
@@ -960,6 +1005,7 @@ class BazaarSkinLiteApp(
         self._grid_columns = self._compute_grid_columns()
         self._sync_skin_grid()
         self._update_buttons()
+        self._recompute_store_update_count()
 
     def refresh_all(self) -> None:
         """Synchronously reload game diagnostics and skin pack list."""
@@ -2738,6 +2784,7 @@ class BazaarSkinLiteApp(
         if not silent:
             self.btn_check_update.configure(text="检查中…", state="disabled")
             self.status_label.configure(text="正在连接 GitHub 检查更新…", text_color=TEXT_SECONDARY)
+            self.check_store_updates_async()
 
         def _worker() -> None:
             try:
@@ -2779,7 +2826,9 @@ class BazaarSkinLiteApp(
                 self.status_label.configure(text="检查更新失败", text_color=TAG_WARN_TEXT)
                 if messagebox.askyesno(
                     "检查更新失败",
-                    f"{err or '无法连接 GitHub。'}\n\n是否使用浏览器打开 GitHub Releases 页面手动查看？",
+                    f"{err or '无法连接 GitHub。'}\n\n"
+                    f"备用夸克网盘：{BACKUP_NETDISK_URL}（提取码：{BACKUP_NETDISK_CODE}）\n\n"
+                    "是否使用浏览器打开 GitHub Releases 页面手动查看？",
                     parent=self,
                 ):
                     try:
@@ -2856,6 +2905,79 @@ class BazaarSkinLiteApp(
                 text_color=TAG_HERO_TEXT,
             )
 
+    def check_store_updates_async(self) -> None:
+        """Silently fetch online skin catalog in background to show a red dot when local skins have updates."""
+        self._startup_store_update_job = None
+        if self._checking_store_updates:
+            return
+        self._checking_store_updates = True
+        self._pending_store_catalog_result = None
+        custom_url = self.service.store_catalog_url
+        use_mirror = self.service.store_use_mirror
+
+        def _worker() -> None:
+            try:
+                catalog = fetch_skin_catalog(
+                    custom_url=custom_url or None,
+                    use_mirror=use_mirror,
+                    timeout=10.0,
+                )
+            except Exception as exc:
+                get_logger().info("后台检查在线皮肤包更新跳过: %s", exc)
+                self._pending_store_catalog_result = (None, str(exc))
+            else:
+                self._pending_store_catalog_result = (catalog, None)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        self._schedule_store_update_poll()
+
+    def _schedule_store_update_poll(self) -> None:
+        if self._store_update_poll_job is not None:
+            try:
+                self.after_cancel(self._store_update_poll_job)
+            except Exception:
+                pass
+        self._store_update_poll_job = self.after(150, self._poll_store_update_check)
+
+    def _poll_store_update_check(self) -> None:
+        self._store_update_poll_job = None
+        if not self.winfo_exists():
+            return
+        pending = self._pending_store_catalog_result
+        if pending is None:
+            if self._checking_store_updates:
+                self._schedule_store_update_poll()
+            return
+        self._pending_store_catalog_result = None
+        self._checking_store_updates = False
+        catalog, _err = pending
+        if catalog is not None:
+            self._on_store_catalog_synced(catalog)
+
+    def _on_store_catalog_synced(self, catalog: StoreCatalog) -> None:
+        self._store_catalog_cache = catalog
+        outdated = self._recompute_store_update_count()
+        if outdated > 0 and not self.busy:
+            cur = str(self.status_label.cget("text") or "")
+            if cur in ("", "就绪"):
+                self.status_label.configure(
+                    text=f"在线皮肤库有 {outdated} 款已导入皮肤可更新",
+                    text_color=TAG_WARN_TEXT,
+                )
+
+    def _recompute_store_update_count(self) -> int:
+        if self._store_catalog_cache is None:
+            self._store_update_count = 0
+            return 0
+        try:
+            local_hashes = self.service.get_local_pack_hashes()
+            outdated = count_outdated_local_skins(self._store_catalog_cache, local_hashes)
+        except Exception:
+            outdated = 0
+        self._store_update_count = outdated
+        self._update_store_button_badge()
+        return outdated
+
     def _update_store_button_badge(self) -> None:
         if not hasattr(self, "btn_skin_store") or not self.btn_skin_store.winfo_exists():
             return
@@ -2870,13 +2992,23 @@ class BazaarSkinLiteApp(
                 label = f"下载中 ({max(1, pending)})"
             self.btn_skin_store.configure(
                 text=label,
+                image=None,
                 width=98,
                 fg_color="#1D4ED8",
+                hover_color=ACCENT_BLUE_HOVER,
+            )
+        elif self._store_update_count > 0:
+            self.btn_skin_store.configure(
+                text="在线皮肤库",
+                image=self._store_red_dot_img,
+                width=98,
+                fg_color=ACCENT_BLUE,
                 hover_color=ACCENT_BLUE_HOVER,
             )
         else:
             self.btn_skin_store.configure(
                 text="在线皮肤库",
+                image=None,
                 width=86,
                 fg_color=ACCENT_BLUE,
                 hover_color=ACCENT_BLUE_HOVER,
@@ -2991,6 +3123,7 @@ class BazaarSkinLiteApp(
             download_manager=self._store_dm,
             on_skin_imported=self.refresh_async,
             on_background_download=self._on_store_background_mode,
+            on_catalog_loaded=self._on_store_catalog_synced,
         )
         self._ensure_store_bg_polling()
 
@@ -2999,6 +3132,18 @@ class BazaarSkinLiteApp(
             self._show_update_dialog(self._available_update, startup_prompt=False)
         else:
             self.check_updates_async(silent=False)
+
+    def _open_backup_netdisk_dialog(self) -> None:
+        if self._backup_netdisk_dialog is not None:
+            try:
+                if self._backup_netdisk_dialog.winfo_exists():
+                    self._backup_netdisk_dialog.lift()
+                    self._backup_netdisk_dialog.focus_force()
+                    return
+            except Exception:
+                pass
+            self._backup_netdisk_dialog = None
+        self._backup_netdisk_dialog = BackupNetdiskDialog(self)
 
     def _export_diagnostics_clicked(self) -> None:
         if self.busy:
@@ -3069,6 +3214,7 @@ def _run_self_check(output_file: Path | None = None) -> int:
     from ui.skin_store_dialog import SkinStoreDialog as _StoreDlg  # noqa: F401
     from ui.theme import APP_TITLE as _Title  # noqa: F401
     from ui.update_dialog import (
+        BackupNetdiskDialog as _BackupNetdiskDlg,  # noqa: F401
         PostUpdateNoticeDialog as _PostUpdDlg,  # noqa: F401
         UpdateDialog as _UpdDlg,  # noqa: F401
     )

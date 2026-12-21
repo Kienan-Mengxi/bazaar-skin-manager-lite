@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
 import threading
@@ -31,7 +32,7 @@ CHINA_MIRROR_PREFIXES: tuple[str, ...] = (
     "https://hk.gh-proxy.com/",
 )
 
-_USER_AGENT = "BazaarSkinManagerLite-Store/3.1.0"
+_USER_AGENT = "BazaarSkinManagerLite-Store/3.1.1"
 _PREFERRED_MIRROR_LOCK = threading.Lock()
 _PREFERRED_MIRROR: str | None = None
 
@@ -71,6 +72,29 @@ class StoreCatalog:
 
 class DownloadCancelledError(RuntimeError):
     """Raised when the user cancels an active skin pack download."""
+
+
+def count_outdated_local_skins(
+    catalog: StoreCatalog,
+    local_hashes: dict[str, str],
+) -> int:
+    """Return how many locally imported skins have a newer version (different SHA-256) in *catalog*."""
+    if not local_hashes or not catalog.items:
+        return 0
+    norm_local = {
+        str(k).casefold(): str(v or "").strip().lower()
+        for k, v in local_hashes.items()
+    }
+    outdated = 0
+    for item in catalog.items:
+        key = item.pack_id.casefold()
+        if key not in norm_local:
+            continue
+        remote_sha = str(item.sha256 or "").strip().lower()
+        local_sha = norm_local[key]
+        if not remote_sha or local_sha != remote_sha:
+            outdated += 1
+    return outdated
 
 
 def store_cache_dir() -> Path:
@@ -438,15 +462,29 @@ class StoreDownloadManager:
         use_mirror_fn: Callable[[], bool] | None = None,
     ) -> None:
         self._download_and_import_fn = download_and_import_fn
+        self._supports_preserve_kwarg = self._fn_accepts_kwarg(
+            download_and_import_fn, "preserve_user_settings"
+        )
         self._use_mirror_fn = use_mirror_fn or (lambda: True)
         self._lock = threading.Lock()
-        self._queue: deque[StoreSkinItem] = deque()
+        self._queue: deque[tuple[StoreSkinItem, bool]] = deque()
         self._queued_ids: set[str] = set()
         self._active_item: StoreSkinItem | None = None
         self._active_cancel: threading.Event | None = None
         self._active_progress: tuple[int, int, float, str] | None = None
         self._running: bool = False
         self._subscribers: list[Callable[[tuple], None]] = []
+
+    @staticmethod
+    def _fn_accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+        try:
+            sig = inspect.signature(fn)
+        except (TypeError, ValueError):
+            return False
+        for param in sig.parameters.values():
+            if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == kwarg_name:
+                return True
+        return False
 
     def subscribe(self, callback: Callable[[tuple], None]) -> None:
         with self._lock:
@@ -487,13 +525,18 @@ class StoreDownloadManager:
                 "active_progress": self._active_progress,
             }
 
-    def enqueue(self, item: StoreSkinItem) -> bool:
+    def enqueue(
+        self,
+        item: StoreSkinItem,
+        *,
+        preserve_user_settings: bool = True,
+    ) -> bool:
         with self._lock:
             if item.pack_id in self._queued_ids:
                 return False
             if self._active_item is not None and self._active_item.pack_id == item.pack_id:
                 return False
-            self._queue.append(item)
+            self._queue.append((item, bool(preserve_user_settings)))
             self._queued_ids.add(item.pack_id)
             should_start = not self._running
             if should_start:
@@ -511,7 +554,7 @@ class StoreDownloadManager:
                 cancel_ev = self._active_cancel
             elif pack_id in self._queued_ids:
                 self._queued_ids.discard(pack_id)
-                self._queue = deque(x for x in self._queue if x.pack_id != pack_id)
+                self._queue = deque((x, p) for x, p in self._queue if x.pack_id != pack_id)
                 removed_queued = True
         if cancel_ev is not None:
             cancel_ev.set()
@@ -541,10 +584,11 @@ class StoreDownloadManager:
                 self._active_progress = None
                 has_next = False
                 item = None
+                preserve_settings = True
                 cancel_ev = None
                 remaining = 0
             else:
-                item = self._queue.popleft()
+                item, preserve_settings = self._queue.popleft()
                 self._queued_ids.discard(item.pack_id)
                 self._running = True
                 self._active_item = item
@@ -571,12 +615,14 @@ class StoreDownloadManager:
             status = "ok"
             err: str | None = None
             try:
-                self._download_and_import_fn(
-                    item,
-                    use_mirror=use_mirror,
-                    progress_cb=_progress,
-                    cancel_event=cancel_ev,
-                )
+                call_kwargs: dict[str, Any] = {
+                    "use_mirror": use_mirror,
+                    "progress_cb": _progress,
+                    "cancel_event": cancel_ev,
+                }
+                if self._supports_preserve_kwarg:
+                    call_kwargs["preserve_user_settings"] = preserve_settings
+                self._download_and_import_fn(item, **call_kwargs)
             except DownloadCancelledError:
                 status = "cancelled"
             except Exception as exc:

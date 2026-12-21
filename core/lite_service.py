@@ -2997,6 +2997,7 @@ class LiteSkinService:
         use_mirror: bool | None = None,
         progress_cb=None,
         cancel_event: threading.Event | None = None,
+        preserve_user_settings: bool = True,
     ) -> PackInfo:
         """Download a verified skin ZIP from the online skin catalog and import into local library."""
         from skin_store import download_skin_zip
@@ -3014,7 +3015,7 @@ class LiteSkinService:
             info, _ = self.import_zip(
                 dl_path,
                 auto_assign=False,
-                preserve_user_settings=True,
+                preserve_user_settings=bool(preserve_user_settings),
             )
             return info
 

@@ -24,6 +24,7 @@ from core.skin_store import (
     fetch_skin_catalog,
 )
 from ui.animations import SmoothScrollController
+from ui.update_dialog import build_backup_netdisk_bar
 from ui.theme import (
     ACCENT_BLUE,
     ACCENT_BLUE_HOVER,
@@ -95,11 +96,13 @@ class SkinStoreDialog(ctk.CTkToplevel):
         download_manager: StoreDownloadManager | None = None,
         on_skin_imported: Callable[[], None] | None = None,
         on_background_download: Callable[[], None] | None = None,
+        on_catalog_loaded: Callable[[StoreCatalog], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.service = service
         self._on_skin_imported = on_skin_imported
         self._on_background_download = on_background_download
+        self._on_catalog_loaded_cb = on_catalog_loaded
         self._owns_download_manager = download_manager is None
         self._dm: StoreDownloadManager = download_manager or StoreDownloadManager(
             self.service.download_and_import_store_skin,
@@ -262,6 +265,14 @@ class SkinStoreDialog(ctk.CTkToplevel):
             command=self._refresh_catalog_async,
         )
         self.btn_refresh.grid(row=0, column=6, padx=(0, 12), pady=10)
+
+        self.backup_netdisk_bar = build_backup_netdisk_bar(
+            header,
+            label_prefix="备用网盘更新",
+        )
+        self.backup_netdisk_bar.grid(
+            row=1, column=0, columnspan=7, sticky="ew", padx=12, pady=(0, 9)
+        )
 
         # 1b. Contextual Multi-Select Action Bar (hidden until multi-select mode is enabled)
         self.multi_bar = ctk.CTkFrame(
@@ -671,6 +682,11 @@ class SkinStoreDialog(ctk.CTkToplevel):
         self._update_multi_select_bar()
         self._start_thumb_loader(catalog.items)
         self._update_summary_status()
+        if self._on_catalog_loaded_cb is not None:
+            try:
+                self._on_catalog_loaded_cb(catalog)
+            except Exception:
+                pass
 
     def _on_catalog_error(self, err: str) -> None:
         self._loading_catalog = False
@@ -1038,9 +1054,18 @@ class SkinStoreDialog(ctk.CTkToplevel):
         ]
         if not targets:
             return
+        update_targets = [it for it in targets if self._item_status(it) == "update"]
+        preserve_settings = True
+        if update_targets:
+            choice = self._ask_update_preserve_settings(
+                update_targets, total_count=len(targets)
+            )
+            if choice is None:
+                return
+            preserve_settings = choice
         self._exit_multi_select()
         for item in targets:
-            self._enqueue_download(item)
+            self._enqueue_download(item, preserve_user_settings=preserve_settings)
 
     def _refresh_card_state(self, pack_id: str) -> None:
         ui = self._cards_by_id.get(pack_id)
@@ -1135,7 +1160,7 @@ class SkinStoreDialog(ctk.CTkToplevel):
         elif state == "update":
             card.configure(fg_color=BG_CARD, border_width=1, border_color="#784919")
             btn.configure(
-                text="↑ 更新皮肤（保留设置）",
+                text="↑ 更新皮肤",
                 state="normal",
                 fg_color=TAG_WARN_BG,
                 hover_color="#4A2F18",
@@ -1160,6 +1185,178 @@ class SkinStoreDialog(ctk.CTkToplevel):
 
     # ---- Download Queue & Worker -----------------------------------------
 
+    def _ask_update_preserve_settings(
+        self,
+        update_items: list[StoreSkinItem],
+        *,
+        total_count: int | None = None,
+    ) -> bool | None:
+        """Ask user whether to preserve existing custom settings when updating local skins.
+
+        Returns:
+            True  -> download & overwrite while preserving existing user settings
+            False -> download & overwrite using the new skin pack's default settings
+            None  -> cancel download
+        """
+        result: dict[str, bool | None] = {"preserve": None}
+        dlg_w = 520
+        dlg_h = 350
+
+        dlg = ctk.CTkToplevel(self)
+        dlg.title("确认更新皮肤")
+        dlg.geometry(f"{dlg_w}x{dlg_h}")
+        dlg.minsize(460, 310)
+        dlg.configure(fg_color=BG_ROOT)
+        dlg.transient(self)
+        try:
+            dlg.grab_set()
+        except Exception:
+            pass
+        apply_window_icon(dlg)
+
+        dlg.grid_columnconfigure(0, weight=1)
+        dlg.grid_rowconfigure(1, weight=1)
+
+        total = total_count if total_count is not None else len(update_items)
+        if len(update_items) == 1 and total == 1:
+            header_text = f"即将覆盖更新本地已有皮肤「{update_items[0].name}」："
+        else:
+            header_text = f"检测到以下 {len(update_items)} 款皮肤已存在于本地："
+
+        ctk.CTkLabel(
+            dlg,
+            text=header_text,
+            font=(FONT_FAMILY, 14, "bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+            wraplength=475,
+            justify="left",
+        ).grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 8))
+
+        list_card = ctk.CTkFrame(
+            dlg,
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            corner_radius=10,
+        )
+        list_card.grid(row=1, column=0, sticky="nsew", padx=20, pady=(0, 12))
+        list_card.grid_columnconfigure(0, weight=1)
+        list_card.grid_rowconfigure(0, weight=1)
+
+        box = ctk.CTkTextbox(
+            list_card,
+            font=(FONT_FAMILY, 12),
+            fg_color="transparent",
+            text_color=TEXT_PRIMARY,
+            wrap="word",
+            border_width=0,
+        )
+        box.grid(row=0, column=0, sticky="nsew", padx=10, pady=8)
+        lines = [
+            f"• {it.name}（v{it.version} · {_format_size(it.size)}）"
+            for it in update_items
+        ]
+        box.insert("1.0", "\n".join(lines))
+        box.configure(state="disabled")
+
+        new_only_count = max(0, total - len(update_items))
+        extra_note = (
+            f"\n（其余 {new_only_count} 款未拥有的新皮肤将直接采用默认设置下载导入。）"
+            if new_only_count > 0
+            else ""
+        )
+        ctk.CTkLabel(
+            dlg,
+            text=(
+                "覆盖更新时，是否需要保留原皮肤的自定义设置（立绘坐标、5 场景偏移、头像偏移与自定义语音）？"
+                + extra_note
+            ),
+            font=(FONT_FAMILY, 11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+            wraplength=475,
+            justify="left",
+        ).grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 14))
+
+        btn_row = ctk.CTkFrame(dlg, fg_color="transparent")
+        btn_row.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 18))
+        btn_row.grid_columnconfigure(0, weight=1)
+
+        def _choose(val: bool | None) -> None:
+            result["preserve"] = val
+            try:
+                dlg.grab_release()
+            except Exception:
+                pass
+            dlg.destroy()
+
+        dlg.protocol("WM_DELETE_WINDOW", lambda: _choose(None))
+        dlg.bind("<Escape>", lambda _e: _choose(None))
+
+        ctk.CTkButton(
+            btn_row,
+            text="取消",
+            width=76,
+            height=34,
+            font=(FONT_FAMILY, 12),
+            fg_color=BG_DROP,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_SECONDARY,
+            corner_radius=9,
+            command=lambda: _choose(None),
+        ).grid(row=0, column=0, sticky="w")
+
+        right_btns = ctk.CTkFrame(btn_row, fg_color="transparent")
+        right_btns.grid(row=0, column=1, sticky="e")
+
+        ctk.CTkButton(
+            right_btns,
+            text="使用新包默认设置",
+            width=136,
+            height=34,
+            font=(FONT_FAMILY, 12),
+            fg_color=BG_CARD,
+            hover_color=BG_CARD_HOVER,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            corner_radius=9,
+            command=lambda: _choose(False),
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            right_btns,
+            text="保留原皮肤设置",
+            width=126,
+            height=34,
+            font=(FONT_FAMILY, 12, "bold"),
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER,
+            text_color="#FFFFFF",
+            corner_radius=9,
+            command=lambda: _choose(True),
+        ).pack(side="left")
+
+        dlg.update_idletasks()
+        try:
+            screen_h = max(600, int(dlg.winfo_screenheight() or 900))
+            screen_w = max(800, int(dlg.winfo_screenwidth() or 1280))
+            px = self.winfo_rootx() + (self.winfo_width() - dlg_w) // 2
+            py = self.winfo_rooty() + (self.winfo_height() - dlg_h) // 2
+            px = max(20, min(px, screen_w - dlg_w - 20))
+            py = max(20, min(py, screen_h - dlg_h - 60))
+            dlg.geometry(f"{dlg_w}x{dlg_h}+{px}+{py}")
+        except Exception:
+            pass
+
+        dlg.lift()
+        dlg.focus_force()
+        self.wait_window(dlg)
+        return result["preserve"]
+
     def _on_card_action(self, item: StoreSkinItem) -> None:
         state = self._item_status(item)
         if state in ("downloading", "queued"):
@@ -1170,24 +1367,47 @@ class SkinStoreDialog(ctk.CTkToplevel):
         if self._multi_select_mode:
             self._toggle_item_selection(item)
             return
-        self._enqueue_download(item)
+        preserve_settings = True
+        if state == "update":
+            choice = self._ask_update_preserve_settings([item], total_count=1)
+            if choice is None:
+                return
+            preserve_settings = choice
+        self._enqueue_download(item, preserve_user_settings=preserve_settings)
 
     def _download_all_missing(self) -> None:
         if self._catalog is None:
             return
+        targets = [
+            it
+            for it in self._catalog.items
+            if self._item_status(it) in ("available", "update")
+        ]
+        if not targets:
+            messagebox.showinfo("提示", "在线皮肤库中的全部皮肤你都已拥有最新版！", parent=self)
+            return
+        update_targets = [it for it in targets if self._item_status(it) == "update"]
+        preserve_settings = True
+        if update_targets:
+            choice = self._ask_update_preserve_settings(
+                update_targets, total_count=len(targets)
+            )
+            if choice is None:
+                return
+            preserve_settings = choice
         if self._multi_select_mode:
             self._exit_multi_select()
-        added = 0
-        for item in self._catalog.items:
-            if self._item_status(item) in ("available", "update"):
-                self._enqueue_download(item)
-                added += 1
-        if added == 0:
-            messagebox.showinfo("提示", "在线皮肤库中的全部皮肤你都已拥有最新版！", parent=self)
+        for item in targets:
+            self._enqueue_download(item, preserve_user_settings=preserve_settings)
 
-    def _enqueue_download(self, item: StoreSkinItem) -> None:
+    def _enqueue_download(
+        self,
+        item: StoreSkinItem,
+        *,
+        preserve_user_settings: bool = True,
+    ) -> None:
         self._selected_ids.discard(item.pack_id)
-        self._dm.enqueue(item)
+        self._dm.enqueue(item, preserve_user_settings=preserve_user_settings)
 
     def _on_download_started(self, item: StoreSkinItem, remaining: int) -> None:
         self._refresh_card_state(item.pack_id)

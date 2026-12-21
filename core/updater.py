@@ -21,12 +21,14 @@ from typing import Callable
 from app_logging import get_logger
 from paths import app_dir, data_root
 
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.1.1"
 GITHUB_REPO = "Kienan-Mengxi/bazaar-skin-manager-lite"
 GITHUB_WEB_BASE = "https://github.com"
 GITHUB_RELEASES_PAGE = f"{GITHUB_WEB_BASE}/{GITHUB_REPO}/releases"
 GITHUB_LATEST_WEB = f"{GITHUB_RELEASES_PAGE}/latest"
 GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+BACKUP_NETDISK_URL = "https://pan.quark.cn/s/f546f6fae84e"
+BACKUP_NETDISK_CODE = "KZKp"
 
 _USER_AGENT = f"BazaarSkinManagerLite/{APP_VERSION}"
 _MIN_VALID_EXE_BYTES = 5 * 1024 * 1024  # Bundled portable EXE is ~27 MB
