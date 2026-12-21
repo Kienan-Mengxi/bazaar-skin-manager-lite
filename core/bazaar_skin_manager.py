@@ -133,12 +133,15 @@ def build_spine_trigger_config_text(
     rules: dict[str, str],
     scene_rules: dict[tuple[str, str], dict[str, float]],
     portrait_anim_rules: dict[str, dict] | None = None,
+    live_portrait_enabled: bool = True,
+    live_portrait_rules: dict[str, dict] | None = None,
 ) -> str:
     """Render bazaar-spine-triggers.cfg content."""
     lines = [
         "# BazaarSpineTrigger runtime config",
         f"@pvp_player_only={'1' if pvp_player_only else '0'}",
         f"@scene_auto_normalize={'1' if scene_auto_normalize else '0'}",
+        f"@live_portrait_enabled={'1' if live_portrait_enabled else '0'}",
     ]
     sorted_prefixes = sorted({str(p).strip() for p in active_prefixes if str(p).strip()})
     if sorted_prefixes:
@@ -161,6 +164,22 @@ def build_spine_trigger_config_text(
         fps = float(pa.get("fps", 0.0))
         if fpath and cols > 0 and rows > 0 and frames > 0 and fps > 0.1:
             lines.append(f"@portrait_anim.{prefix}={fpath}|{cols}|{rows}|{frames}|{fps:.2f}")
+    for prefix in sorted(live_portrait_rules or {}):
+        lp = (live_portrait_rules or {})[prefix]
+        skel_dir = str(lp.get("skel_dir") or "").strip()
+        anim = str(lp.get("animation") or "Idle").strip() or "Idle"
+        rx_norm = float(lp.get("rx_norm", 0.5))
+        ry_norm = float(lp.get("ry_norm", 1.0))
+        ppu_norm = float(lp.get("ppu_norm", 0.0))
+        ox = float(lp.get("offset_x", 0.0))
+        oy = float(lp.get("offset_y", 0.0))
+        sc = float(lp.get("scale", 1.0))
+        hide_list = [str(s).strip() for s in (lp.get("hide_slots") or []) if str(s).strip()]
+        hide_csv = ",".join(hide_list)
+        if skel_dir and ppu_norm > 1e-6:
+            lines.append(
+                f"@live_portrait.{prefix}={skel_dir}|{anim}|{rx_norm:.6f}|{ry_norm:.6f}|{ppu_norm:.8f}|{ox:.1f}|{oy:.1f}|{sc:.3f}|{hide_csv}"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -195,8 +214,10 @@ def sync_spine_trigger_plugin(
     scene_auto_normalize: bool = True,
     has_audio_packs: bool = False,
     portrait_anim_rules: dict[str, dict] | None = None,
+    live_portrait_enabled: bool = True,
+    live_portrait_rules: dict[str, dict] | None = None,
 ) -> dict | None:
-    """Install or remove the lightweight PvP Spine animation, scene placement, animated portrait, opponent-restore & AudioListener plugin."""
+    """Install or remove the lightweight PvP Spine animation, scene placement, animated/live portrait, opponent-restore & AudioListener plugin."""
     plugin_dest = (
         game.game_dir
         / "BepInEx"
@@ -214,6 +235,10 @@ def sync_spine_trigger_plugin(
     for pfx, pa in (portrait_anim_rules or {}).items():
         if isinstance(pa, dict) and str(pa.get("file") or "").strip():
             clean_portrait_anims[str(pfx).strip()] = dict(pa)
+    clean_live_portraits: dict[str, dict] = {}
+    for pfx, lp in (live_portrait_rules or {}).items():
+        if isinstance(lp, dict) and str(lp.get("skel_dir") or "").strip():
+            clean_live_portraits[str(pfx).strip()] = dict(lp)
     for item in spine_requests or []:
         prefix = spine_record_prefix(item)
         if prefix:
@@ -230,6 +255,7 @@ def sync_spine_trigger_plugin(
         bool(rules)
         or bool(scene_rules)
         or bool(clean_portrait_anims)
+        or bool(clean_live_portraits)
         or ((pvp_player_only or scene_auto_normalize) and bool(active_prefixes))
         or bool(has_audio_packs)
     )
@@ -254,6 +280,8 @@ def sync_spine_trigger_plugin(
         rules=rules,
         scene_rules=scene_rules,
         portrait_anim_rules=clean_portrait_anims,
+        live_portrait_enabled=live_portrait_enabled,
+        live_portrait_rules=clean_live_portraits,
     )
     atomic_write_text(config_dest, cfg_text)
     return {
@@ -262,12 +290,24 @@ def sync_spine_trigger_plugin(
         "orig_dir": str(orig_dir),
         "pvp_player_only": bool(pvp_player_only),
         "scene_auto_normalize": bool(scene_auto_normalize),
+        "live_portrait_enabled": bool(live_portrait_enabled),
         "active_prefixes": sorted(active_prefixes),
         "rules": rules,
         "scene_rules": {
             f"{p}.{s}": v for (p, s), v in sorted(scene_rules.items())
         },
         "portrait_anim_rules": clean_portrait_anims,
+        "live_portrait_rules": {
+            pfx: {
+                "skel_dir": str(v.get("skel_dir") or ""),
+                "animation": str(v.get("animation") or "Idle"),
+                "offset_x": float(v.get("offset_x", 0.0)),
+                "offset_y": float(v.get("offset_y", 0.0)),
+                "scale": float(v.get("scale", 1.0)),
+                "hide_slots_count": len(v.get("hide_slots") or []),
+            }
+            for pfx, v in sorted(clean_live_portraits.items())
+        },
     }
 
 
@@ -2014,6 +2054,8 @@ def install_many(
     *,
     pvp_player_only: bool = False,
     scene_auto_normalize: bool = True,
+    live_portrait_enabled: bool = True,
+    portrait_transforms: dict[str, dict] | None = None,
     incremental_state: dict | None = None,
 ) -> dict:
     if not game.complete:
@@ -2521,7 +2563,84 @@ def install_many(
             )
 
             portrait_anim_rules: dict[str, dict] = {}
+            live_portrait_rules: dict[str, dict] = {}
             has_any_audio_packs = any(bool(m.get("audio_manifest")) for m in manifests)
+
+            # Resolve exact Spine prefix per adapter_id (handles aliases like Skin_DOO_4a)
+            adapter_prefix_map: dict[str, str] = {}
+            for sr_item in all_spine_replacements:
+                aid = spine_record_adapter_id(sr_item)
+                spfx = spine_record_prefix(sr_item)
+                if aid and spfx:
+                    adapter_prefix_map[aid.casefold()] = spfx
+
+            def _resolve_pack_prefix(manifest_obj: dict) -> str:
+                aid = str((manifest_obj.get("adapter") or {}).get("id") or "").strip()
+                if aid and aid.casefold() in adapter_prefix_map:
+                    return adapter_prefix_map[aid.casefold()]
+                tok = str((manifest_obj.get("target") or {}).get("skin_name_contains") or "").strip()
+                if not tok:
+                    return ""
+                return tok if tok.startswith("Skin_") else "Skin_" + tok
+
+            def _collect_pack_portrait_rules(pack_dir: Path, manifest_obj: dict) -> None:
+                pfx = _resolve_pack_prefix(manifest_obj)
+                if not pfx:
+                    return
+                pa = manifest_obj.get("portrait_animation")
+                has_pa = isinstance(pa, dict) and bool(pa.get("file"))
+                # Legacy low-FPS sprite-sheet portraits (@portrait_anim) are retired in v3.1.0;
+                # dynamic Spine 4.x skins always use full-FPS HD live Spine portraits (@live_portrait).
+                anim_cfg = manifest_obj.get("animation") or {}
+                if anim_cfg.get("mode") == "spine":
+                    anim_dir = pack_dir / "animation"
+                    if anim_dir.is_dir():
+                        try:
+                            from portrait_3d_generator import compute_live_portrait_rule
+                        except ImportError:
+                            from core.portrait_3d_generator import compute_live_portrait_rule
+                        aid_key = str((manifest_obj.get("adapter") or {}).get("id") or "").strip().casefold()
+                        pid_key = str(manifest_obj.get("id") or "").strip().casefold()
+                        p_tr = (
+                            (portrait_transforms or {}).get(aid_key)
+                            or (portrait_transforms or {}).get(pid_key)
+                            or (portrait_transforms or {}).get(pfx.casefold())
+                            or {}
+                        )
+                        # Prefer aligning against unbaked original workspace portrait_gameplay.png
+                        # and applying user (offset_x, offset_y, scale) non-destructively.
+                        orig_pg_raw = str(p_tr.get("orig_portrait_path") or "").strip()
+                        orig_pg = Path(orig_pg_raw) if orig_pg_raw else None
+                        deployed_pg = pack_dir / "assets" / "portrait_gameplay.png"
+                        if orig_pg is not None and orig_pg.is_file():
+                            lp_rule = compute_live_portrait_rule(
+                                anim_dir,
+                                offset_x=float(p_tr.get("offset_x", 0.0)),
+                                offset_y=float(p_tr.get("offset_y", 0.0)),
+                                scale=float(p_tr.get("scale", 1.0)),
+                                has_portrait_anim=has_pa,
+                                portrait_png_path=orig_pg,
+                            )
+                        elif deployed_pg.is_file():
+                            lp_rule = compute_live_portrait_rule(
+                                anim_dir,
+                                offset_x=0.0,
+                                offset_y=0.0,
+                                scale=1.0,
+                                has_portrait_anim=has_pa,
+                                portrait_png_path=deployed_pg,
+                            )
+                        else:
+                            lp_rule = compute_live_portrait_rule(
+                                anim_dir,
+                                offset_x=float(p_tr.get("offset_x", 0.0)),
+                                offset_y=float(p_tr.get("offset_y", 0.0)),
+                                scale=float(p_tr.get("scale", 1.0)),
+                                has_portrait_anim=has_pa,
+                            )
+                        if lp_rule is not None:
+                            live_portrait_rules[pfx] = lp_rule
+
             for entry in kept_pack_records:
                 kp_dir = Path(str(entry.get("path") or ""))
                 km_path = kp_dir / "mod.json"
@@ -2533,41 +2652,9 @@ def install_many(
                     continue
                 if km.get("audio_manifest"):
                     has_any_audio_packs = True
-                pa = km.get("portrait_animation")
-                if not isinstance(pa, dict) or not pa.get("file"):
-                    continue
-                sheet_path = (kp_dir / str(pa["file"])).resolve()
-                if not sheet_path.is_file():
-                    continue
-                tok = str((km.get("target") or {}).get("skin_name_contains") or "").strip()
-                if not tok:
-                    continue
-                pfx = tok if tok.startswith("Skin_") else "Skin_" + tok
-                portrait_anim_rules[pfx] = {
-                    "file": str(sheet_path),
-                    "cols": int(pa.get("cols", 1)),
-                    "rows": int(pa.get("rows", 1)),
-                    "frames": int(pa.get("frames", 1)),
-                    "fps": float(pa.get("fps", 12.0)),
-                }
+                _collect_pack_portrait_rules(kp_dir, km)
             for pack_dest, manifest in zip(pack_destinations, manifests):
-                pa = manifest.get("portrait_animation")
-                if not isinstance(pa, dict) or not pa.get("file"):
-                    continue
-                sheet_path = (pack_dest / str(pa["file"])).resolve()
-                if not sheet_path.is_file():
-                    continue
-                tok = str((manifest.get("target") or {}).get("skin_name_contains") or "").strip()
-                if not tok:
-                    continue
-                pfx = tok if tok.startswith("Skin_") else "Skin_" + tok
-                portrait_anim_rules[pfx] = {
-                    "file": str(sheet_path),
-                    "cols": int(pa.get("cols", 1)),
-                    "rows": int(pa.get("rows", 1)),
-                    "frames": int(pa.get("frames", 1)),
-                    "fps": float(pa.get("fps", 12.0)),
-                }
+                _collect_pack_portrait_rules(pack_dest, manifest)
 
             spine_trigger_record = sync_spine_trigger_plugin(
                 game,
@@ -2576,6 +2663,8 @@ def install_many(
                 scene_auto_normalize=scene_auto_normalize,
                 has_audio_packs=has_any_audio_packs,
                 portrait_anim_rules=portrait_anim_rules,
+                live_portrait_enabled=live_portrait_enabled,
+                live_portrait_rules=live_portrait_rules,
             )
 
             compatibility = runtime_compatibility_payload(game)

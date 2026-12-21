@@ -864,7 +864,7 @@ class LiteSkinServiceTests(unittest.TestCase):
         captured_calls: list[list[str]] = []
 
         def _fake_deploy_assignments(
-            assignments, game_dir=None, *, pvp_player_only=False, scene_auto_normalize=True
+            assignments, game_dir=None, *, pvp_player_only=False, scene_auto_normalize=True, **_kwargs
         ):
             captured_calls.append([str(ws.state["pack"]["id"]) for ws, _ in assignments])
             return {
@@ -1007,7 +1007,7 @@ class LiteSkinServiceTests(unittest.TestCase):
         captured_builds: list[str] = []
 
         def _fake_deploy_many(
-            workspaces, game_dir=None, *, pvp_player_only=False, scene_auto_normalize=True
+            workspaces, game_dir=None, *, pvp_player_only=False, scene_auto_normalize=True, **_kwargs
         ):
             for mat_ws in workspaces:
                 mat_ws.build_pack()
@@ -1155,6 +1155,15 @@ class LiteSkinServiceTests(unittest.TestCase):
             self.assertFalse(old_exe.exists())
             self.assertFalse(new_exe.exists())
             self.assertFalse(script.exists())
+            # Verify PowerShell self-updater wrote post_update_notice.json and one-shot consumption works
+            self.assertTrue(upd.post_update_notice_path().is_file())
+            ps_notice = upd.consume_post_update_notice(current_version="9.9.9")
+            self.assertIsNotNone(ps_notice)
+            assert ps_notice is not None
+            self.assertEqual(ps_notice.source, "marker")
+            self.assertEqual(ps_notice.to_version, "9.9.9")
+            self.assertEqual(ps_notice.from_version, upd.APP_VERSION)
+            self.assertIsNone(upd.consume_post_update_notice(current_version="9.9.9"))
 
         # Verify _clean_env_for_relaunch strips stale PYFMODEX_DLL_PATH and _MEI* vars
         with patch.dict(
@@ -4495,6 +4504,256 @@ class LiteSkinServiceTests(unittest.TestCase):
             msc._safe_extract(sym_zip, self.tmp_path / "out_msc")
         with self.assertRaises(ValueError):
             smc._safe_extract(sym_zip, self.tmp_path / "out_smc")
+
+    def test_live_spine_portrait_rule_cfg_and_toggle(self) -> None:
+        """v3.1.0: compute_live_portrait_rule prefers pure Idle, skips 3.8/static placeholders,
+        build_spine_trigger_config_text emits @live_portrait rules, and toggle persists."""
+        import json
+        from PIL import Image
+        import bazaar_skin_manager as bsm
+        from core.portrait_3d_generator import compute_live_portrait_rule
+        from core import updater as upd
+
+        self.assertEqual(upd.APP_VERSION, "3.1.0")
+
+        # Build minimal valid Spine 4.2.43 skeleton with both "Idle" (8s) and "idle" (41s)
+        anim_dir = self.tmp_path / "live_spine_42"
+        anim_dir.mkdir(parents=True, exist_ok=True)
+        Image.new("RGBA", (64, 64), (200, 180, 160, 255)).save(anim_dir / "skeleton.png")
+        (anim_dir / "skeleton.atlas").write_text(
+            "skeleton.png\n"
+            "size:64,64\n"
+            "filter:Linear,Linear\n"
+            "pma:true\n"
+            "body_img\n"
+            "  bounds:0,0,32,32\n"
+            "head_img\n"
+            "  bounds:32,0,32,32\n"
+            "bg_img\n"
+            "  bounds:0,32,32,32\n",
+            encoding="utf-8",
+        )
+        skel_42 = {
+            "skeleton": {"spine": "4.2.43", "width": 500, "height": 800},
+            "bones": [
+                {"name": "root"},
+                {"name": "body", "parent": "root", "y": 200},
+                {"name": "head", "parent": "body", "y": 350},
+                {"name": "bg_root", "parent": "root", "y": 100},
+            ],
+            "slots": [
+                {"name": "BG_Sky", "bone": "bg_root", "attachment": "bg_img"},
+                {"name": "body", "bone": "body", "attachment": "body_img"},
+                {"name": "head", "bone": "head", "attachment": "head_img"},
+                {"name": "hair_front", "bone": "head", "attachment": "head_img"},
+            ],
+            "skins": [
+                {
+                    "name": "default",
+                    "attachments": {
+                        "BG_Sky": {"bg_img": {"width": 400, "height": 400}},
+                        "body": {"body_img": {"width": 160, "height": 260}},
+                        "head": {"head_img": {"width": 120, "height": 120}},
+                        "hair_front": {"head_img": {"width": 130, "height": 130}},
+                    },
+                }
+            ],
+            "animations": {
+                "Idle": {"bones": {"head": {"rotate": [{"time": 0, "value": 0}, {"time": 8.0, "value": 5}]}}},
+                "idle": {"bones": {"head": {"rotate": [{"time": 0, "value": 0}, {"time": 41.0, "value": 5}]}}},
+            },
+        }
+        (anim_dir / "skeleton.json").write_text(json.dumps(skel_42), encoding="utf-8")
+
+        rule = compute_live_portrait_rule(anim_dir, offset_x=12.5, offset_y=-8.0, scale=1.15)
+        self.assertIsNotNone(rule)
+        assert rule is not None
+        self.assertEqual(rule["animation"], "Idle")
+        self.assertIn("BG_Sky", rule["hide_slots"])
+        self.assertNotIn("head", rule["hide_slots"])
+        self.assertEqual(rule["offset_x"], 12.5)
+        self.assertEqual(rule["offset_y"], -8.0)
+        self.assertAlmostEqual(rule["scale"], 1.15, places=3)
+        self.assertGreater(rule["ppu_norm"], 0.0)
+
+        # Spine 3.8 folder must be skipped safely
+        dir_38 = self.tmp_path / "live_spine_38"
+        dir_38.mkdir(parents=True, exist_ok=True)
+        (dir_38 / "skeleton.atlas").write_text("skeleton.png\n", encoding="utf-8")
+        (dir_38 / "skeleton.json").write_text(json.dumps({"skeleton": {"spine": "3.8.99"}}), encoding="utf-8")
+        self.assertIsNone(compute_live_portrait_rule(dir_38))
+
+        # 0-second static placeholder without portrait_anim must be skipped
+        dir_static = self.tmp_path / "live_spine_static"
+        dir_static.mkdir(parents=True, exist_ok=True)
+        Image.new("RGBA", (32, 32), (255, 255, 255, 255)).save(dir_static / "skeleton.png")
+        (dir_static / "skeleton.atlas").write_text("skeleton.png\nsize:32,32\nbody_img\n  bounds:0,0,32,32\n", encoding="utf-8")
+        skel_static = {
+            "skeleton": {"spine": "4.2.43"},
+            "bones": [{"name": "root"}],
+            "slots": [{"name": "body", "bone": "root", "attachment": "body_img"}],
+            "skins": [{"name": "default", "attachments": {"body": {"body_img": {"width": 100, "height": 100}}}}],
+            "animations": {"idle": {"bones": {"root": {"rotate": [{"time": 0, "value": 0}]}}}},
+        }
+        (dir_static / "skeleton.json").write_text(json.dumps(skel_static), encoding="utf-8")
+        self.assertIsNone(compute_live_portrait_rule(dir_static, has_portrait_anim=False))
+
+        # Verify rendered bazaar-spine-triggers.cfg lines
+        cfg_text = bsm.build_spine_trigger_config_text(
+            pvp_player_only=False,
+            scene_auto_normalize=True,
+            orig_dir=self.tmp_path / "_orig",
+            active_prefixes={"Skin_VAN_01a"},
+            rules={},
+            scene_rules={},
+            live_portrait_enabled=True,
+            live_portrait_rules={"Skin_VAN_01a": rule},
+        )
+        self.assertIn("@live_portrait_enabled=1", cfg_text)
+        self.assertIn("@live_portrait.Skin_VAN_01a=", cfg_text)
+        self.assertIn("|Idle|", cfg_text)
+        self.assertIn("|12.5|-8.0|1.150|BG_Sky", cfg_text)
+
+        # Verify LiteSkinService always enables HD live Spine portraits by default (no toggle)
+        from core.lite_service import LiteSkinService
+        from core.portrait_frame import build_portrait_frame_layers
+
+        svc = LiteSkinService()
+        self.assertTrue(svc.live_portrait_enabled)
+        underlay, clip_mask, overlay = build_portrait_frame_layers(256, pop_out_top=True)
+        self.assertEqual(underlay.size, (256, 256))
+        self.assertEqual(clip_mask.size, (256, 256))
+        self.assertIsNone(overlay)
+
+    def test_post_update_reinstall_notice_marker_log_fallback_and_dialog(self) -> None:
+        """Self-update writes one-shot notice inside `if ($replaced)`, supports legacy
+        v3.0.1 -> v3.1.0 detection via last_update.log, never repeats, and shows popup."""
+        import json
+        from unittest.mock import patch
+        import app as app_mod
+        from core import updater as upd
+
+        # 0) Fresh state -> no post-update notice
+        self.assertIsNone(upd.consume_post_update_notice(current_version="3.1.0"))
+
+        # 1) Verify apply_update.ps1 writes notice strictly inside `if ($replaced)`
+        fake_src = self.tmp_path / "new_pkg.exe"
+        fake_dst = self.tmp_path / "BazaarSkinManagerLite-v3.2.0.exe"
+        fake_src.write_bytes(b"MZ" + b"\x00" * 64)
+        with patch.object(upd.subprocess, "Popen") as mock_popen:
+            ps_path = upd.launch_self_replace_updater(
+                fake_src,
+                target_exe_override=fake_dst,
+                wait_pids_override=[999999],
+                relaunch=True,
+                new_version="3.2.0",
+                from_version="3.1.0",
+            )
+            self.assertTrue(mock_popen.called)
+        ps_text = ps_path.read_text(encoding="utf-8-sig")
+        idx_if = ps_text.index("if ($replaced) {")
+        idx_else = ps_text.index("} else {")
+        idx_notice = ps_text.index("Set-Content -LiteralPath $noticeFile")
+        idx_start = ps_text.index("Start-Process -FilePath $dst")
+        self.assertTrue(idx_if < idx_notice < idx_start < idx_else)
+
+        # 2) Marker path + matching last_update.log must fire once and not re-fire via log fallback
+        udir = upd.updates_dir()
+        udir.mkdir(parents=True, exist_ok=True)
+        log_path = udir / "last_update.log"
+        log_path.write_text(
+            "2026-12-21 15:00:01 Starting update: C:\\tmp\\BazaarSkinManagerLite-v3.2.0.exe -> "
+            "C:\\app\\BazaarSkinManagerLite-v3.2.0.exe (old=C:\\app\\BazaarSkinManagerLite-v3.1.0.exe, waitPids=123)\n"
+            "2026-12-21 15:00:02 EXE updated successfully: C:\\app\\BazaarSkinManagerLite-v3.2.0.exe\n",
+            encoding="utf-8-sig",
+        )
+        upd.post_update_notice_path().write_text(
+            json.dumps(
+                {
+                    "from_version": "3.1.0",
+                    "to_version": "3.2.0",
+                    "updated_at": "2026-12-21 15:00:02",
+                }
+            ),
+            encoding="utf-8-sig",
+        )
+        notice = upd.consume_post_update_notice(current_version="3.2.0")
+        self.assertIsNotNone(notice)
+        assert notice is not None
+        self.assertEqual(notice.source, "marker")
+        self.assertEqual(notice.from_version, "3.1.0")
+        self.assertEqual(notice.to_version, "3.2.0")
+        self.assertFalse(upd.post_update_notice_path().exists())
+        # Second launch MUST NOT show popup again
+        self.assertIsNone(upd.consume_post_update_notice(current_version="3.2.0"))
+
+        # 3) Legacy fallback (v3.0.1 -> v3.1.0 without JSON marker): fires once from last_update.log
+        log_path.write_text(
+            "2026-12-20 10:00:01 Starting update: C:\\tmp\\BazaarSkinManagerLite-v3.0.1.exe -> "
+            "C:\\app\\BazaarSkinManagerLite-v3.0.1.exe (old=C:\\app\\BazaarSkinManagerLite-v3.0.0.exe, waitPids=100)\n"
+            "2026-12-20 10:00:02 EXE updated successfully: C:\\app\\BazaarSkinManagerLite-v3.0.1.exe\n"
+            "2026-12-21 16:00:01 Starting update: C:\\tmp\\BazaarSkinManagerLite-v3.1.0.exe -> "
+            "C:\\app\\BazaarSkinManagerLite-v3.1.0.exe (old=C:\\app\\BazaarSkinManagerLite-v3.0.1.exe, waitPids=200)\n"
+            "2026-12-21 16:00:02 EXE updated successfully: C:\\app\\BazaarSkinManagerLite-v3.1.0.exe\n"
+            "2026-12-21 16:00:02 Removed superseded EXE: C:\\app\\BazaarSkinManagerLite-v3.0.1.exe\n",
+            encoding="utf-8-sig",
+        )
+        # Running an unrelated version must NOT fire
+        self.assertIsNone(upd.consume_post_update_notice(current_version="3.0.1"))
+        # Running the newly updated v3.1.0 fires once
+        legacy_notice = upd.consume_post_update_notice(current_version="3.1.0")
+        self.assertIsNotNone(legacy_notice)
+        assert legacy_notice is not None
+        self.assertEqual(legacy_notice.source, "update_log")
+        self.assertEqual(legacy_notice.from_version, "3.0.1")
+        self.assertEqual(legacy_notice.to_version, "3.1.0")
+        # Second launch of v3.1.0 must NOT fire again
+        self.assertIsNone(upd.consume_post_update_notice(current_version="3.1.0"))
+
+        # 4) Verify BazaarSkinLiteApp._check_post_update_notice wires to dialog + status_label
+        shown_notices: list[upd.PostUpdateNotice] = []
+
+        class _DummyStatus:
+            def __init__(self) -> None:
+                self.cfg: dict = {}
+
+            def configure(self, **kw) -> None:
+                self.cfg.update(kw)
+
+        dummy = object.__new__(app_mod.BazaarSkinLiteApp)
+        dummy.winfo_exists = lambda: True  # type: ignore[method-assign]
+        dummy._startup_post_update_job = None
+        dummy.status_label = _DummyStatus()
+        dummy._show_post_update_notice_dialog = lambda n: shown_notices.append(n)  # type: ignore[method-assign]
+
+        upd.post_update_notice_path().write_text(
+            json.dumps({"from_version": "3.0.1", "to_version": upd.APP_VERSION}),
+            encoding="utf-8",
+        )
+        app_mod.BazaarSkinLiteApp._check_post_update_notice(dummy)
+        self.assertEqual(len(shown_notices), 1)
+        self.assertEqual(shown_notices[0].to_version, upd.APP_VERSION)
+        self.assertIn("一键安装", str(dummy.status_label.cfg.get("text") or ""))
+
+        # Subsequent check stays quiet
+        shown_notices.clear()
+        app_mod.BazaarSkinLiteApp._check_post_update_notice(dummy)
+        self.assertEqual(len(shown_notices), 0)
+
+        # 5) UI smoke test for PostUpdateNoticeDialog
+        window = app_mod.BazaarSkinLiteApp()
+        try:
+            window.withdraw()
+            dlg = app_mod.PostUpdateNoticeDialog(
+                window,
+                upd.PostUpdateNotice(to_version=upd.APP_VERSION, from_version="3.0.1"),
+            )
+            window.update_idletasks()
+            self.assertIn("一键安装", str(dlg.reminder_label.cget("text") or ""))
+            dlg._on_close()
+            window.update_idletasks()
+        finally:
+            window.destroy()
 
 
 if __name__ == "__main__":

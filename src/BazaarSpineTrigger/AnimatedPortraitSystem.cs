@@ -651,7 +651,7 @@ namespace BazaarSpineTrigger
             }
         }
 
-        private static bool IsOpponentTransform(Transform tr)
+        internal static bool IsOpponentTransform(Transform tr)
         {
             Transform cur = tr;
             while (cur != null)
@@ -703,6 +703,11 @@ namespace BazaarSpineTrigger
                         }
                         AnimatedPortraitClip clip;
                         if (!RegisteredSprites.TryGetValue(sr.sprite.GetInstanceID(), out clip))
+                        {
+                            continue;
+                        }
+                        LiveSpinePortraitDriver liveDrv = sr.GetComponent<LiveSpinePortraitDriver>();
+                        if (liveDrv != null && liveDrv.IsHealthy)
                         {
                             continue;
                         }
@@ -799,7 +804,8 @@ namespace BazaarSpineTrigger
         [HarmonyPriority(Priority.Last)]
         private static void Postfix(object[] __args, object __result)
         {
-            if (__result == null || TriggerConfig.PortraitAnimRuleCount == 0)
+            if (__result == null ||
+                (TriggerConfig.PortraitAnimRuleCount == 0 && TriggerConfig.LivePortraitRuleCount == 0))
             {
                 return;
             }
@@ -810,8 +816,10 @@ namespace BazaarSpineTrigger
             {
                 return;
             }
-            PortraitAnimRule rule;
-            if (!TriggerConfig.TryGetPortraitAnim(skinName, out rule))
+            LivePortraitRule liveRule;
+            PortraitAnimRule animRule;
+            if (!TriggerConfig.TryGetLivePortrait(skinName, out liveRule) &&
+                !TriggerConfig.TryGetPortraitAnim(skinName, out animRule))
             {
                 return;
             }
@@ -902,7 +910,7 @@ namespace BazaarSpineTrigger
                         StringComparison.Ordinal);
                     if (isCustomName)
                     {
-                        AnimatedPortraitHelper.AttachToSpriteRenderer(skinName, sr);
+                        LiveSpinePortraitHelper.AttachToSpriteRenderer(skinName, sr);
                         yield break;
                     }
                     if (firstNonCustomAt < 0f)
@@ -911,7 +919,7 @@ namespace BazaarSpineTrigger
                     }
                     else if ((Time.unscaledTime - firstNonCustomAt) >= 0.45f)
                     {
-                        AnimatedPortraitHelper.AttachToSpriteRenderer(skinName, sr);
+                        LiveSpinePortraitHelper.AttachToSpriteRenderer(skinName, sr);
                         yield break;
                     }
                 }
@@ -951,6 +959,12 @@ namespace BazaarSpineTrigger
             UnityEngine.Object skinObj = __instance as UnityEngine.Object;
             string skinName = skinObj == null ? string.Empty : skinObj.name;
             if (string.IsNullOrEmpty(skinName))
+            {
+                return;
+            }
+            // Skip loading legacy 256px sprite sheet when LiveSpinePortrait handles this skin
+            LivePortraitRule liveRule;
+            if (TriggerConfig.TryGetLivePortrait(skinName, out liveRule))
             {
                 return;
             }

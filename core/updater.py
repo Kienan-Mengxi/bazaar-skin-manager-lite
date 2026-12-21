@@ -21,7 +21,7 @@ from typing import Callable
 from app_logging import get_logger
 from paths import app_dir, data_root
 
-APP_VERSION = "3.0.1"
+APP_VERSION = "3.1.0"
 GITHUB_REPO = "Kienan-Mengxi/bazaar-skin-manager-lite"
 GITHUB_WEB_BASE = "https://github.com"
 GITHUB_RELEASES_PAGE = f"{GITHUB_WEB_BASE}/{GITHUB_REPO}/releases"
@@ -64,6 +64,14 @@ class ReleaseUpdateInfo:
     asset_size: int
     expected_sha256: str | None
     is_newer: bool
+
+
+@dataclass(frozen=True)
+class PostUpdateNotice:
+    to_version: str
+    from_version: str | None = None
+    updated_at: str | None = None
+    source: str = "marker"
 
 
 def parse_version(raw: str) -> tuple[int, ...]:
@@ -557,8 +565,176 @@ def check_latest_release(
         ) from err
 
 
+POST_UPDATE_NOTICE_FILENAME = "post_update_notice.json"
+POST_UPDATE_ACK_FILENAME = "post_update_ack.json"
+
+_LOG_START_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+Starting update:.*?\(old=(.+?),\s*waitPids=",
+    re.IGNORECASE,
+)
+_LOG_SUCCESS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\s+EXE updated successfully:\s+(.+?)\s*$",
+    re.IGNORECASE,
+)
+
+
 def updates_dir() -> Path:
     return data_root() / "updates"
+
+
+def post_update_notice_path() -> Path:
+    return updates_dir() / POST_UPDATE_NOTICE_FILENAME
+
+
+def post_update_ack_path() -> Path:
+    return updates_dir() / POST_UPDATE_ACK_FILENAME
+
+
+def _version_from_exe_path_text(path_text: str | None) -> str | None:
+    if not path_text:
+        return None
+    name = str(path_text).strip().replace("\\", "/").rsplit("/", 1)[-1]
+    m = _VERSIONED_EXE_PATTERN.match(name)
+    return m.group(1) if m else None
+
+
+def _latest_update_log_success(
+    log_path: Path | None = None,
+) -> tuple[str, str, str | None, str] | None:
+    """Return (timestamp, to_version, from_version, sig) for the latest successful self-update log entry."""
+    target_log = log_path or (updates_dir() / "last_update.log")
+    if not target_log.is_file():
+        return None
+    try:
+        text = target_log.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return None
+
+    pending_old: str | None = None
+    last_success: tuple[str, str, str | None] | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m_start = _LOG_START_RE.match(line)
+        if m_start:
+            pending_old = m_start.group(1).strip()
+            continue
+        m_ok = _LOG_SUCCESS_RE.match(line)
+        if m_ok:
+            last_success = (m_ok.group(1).strip(), m_ok.group(2).strip(), pending_old)
+            pending_old = None
+
+    if last_success is None:
+        return None
+    timestamp, dst_path, old_path = last_success
+    to_ver = _version_from_exe_path_text(dst_path)
+    if not to_ver:
+        return None
+    from_ver = _version_from_exe_path_text(old_path)
+    if from_ver and parse_version(from_ver) == parse_version(to_ver):
+        from_ver = None
+    sig = f"{timestamp}|{dst_path.casefold()}"
+    return timestamp, to_ver, from_ver, sig
+
+
+def _read_acknowledged_update_sig() -> str | None:
+    ack_path = post_update_ack_path()
+    if not ack_path.is_file():
+        return None
+    try:
+        data = json.loads(ack_path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if isinstance(data, dict):
+        sig = str(data.get("last_acknowledged_sig") or "").strip()
+        return sig or None
+    return None
+
+
+def _write_acknowledged_update_sig(sig: str, version: str) -> None:
+    ack_path = post_update_ack_path()
+    try:
+        ack_path.parent.mkdir(parents=True, exist_ok=True)
+        ack_path.write_text(
+            json.dumps(
+                {
+                    "last_acknowledged_sig": sig,
+                    "acknowledged_version": version,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def consume_post_update_notice(
+    *,
+    current_version: str = APP_VERSION,
+) -> PostUpdateNotice | None:
+    """Consume a one-shot post-update notice if the app just finished an in-app self-update.
+
+    Supports both:
+    1. Explicit `data/updates/post_update_notice.json` written by v3.1.0+ `apply_update.ps1`.
+    2. Backwards-compatible detection from `data/updates/last_update.log` when upgrading
+       from older releases (e.g. v3.0.1 -> v3.1.0) that did not write the JSON marker.
+    """
+    cur_norm = str(current_version or "").strip().lstrip("vV") or APP_VERSION
+    cur_tuple = parse_version(cur_norm)
+
+    # 1. Primary path: explicit marker written by apply_update.ps1 inside `if ($replaced)`
+    notice_path = post_update_notice_path()
+    if notice_path.is_file():
+        payload: dict | None = None
+        try:
+            raw = json.loads(notice_path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                payload = raw
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            payload = None
+        try:
+            notice_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        # Acknowledge matching last_update.log entry so next launch won't re-trigger via fallback
+        log_entry = _latest_update_log_success()
+        if log_entry is not None and parse_version(log_entry[1]) == cur_tuple:
+            _write_acknowledged_update_sig(log_entry[3], log_entry[1])
+
+        if payload is not None:
+            to_ver = str(payload.get("to_version") or "").strip().lstrip("vV") or cur_norm
+            from_ver = str(payload.get("from_version") or "").strip().lstrip("vV") or None
+            updated_at = str(payload.get("updated_at") or "").strip() or None
+            if from_ver and parse_version(from_ver) == parse_version(to_ver):
+                from_ver = None
+            if parse_version(to_ver) == cur_tuple:
+                return PostUpdateNotice(
+                    to_version=to_ver,
+                    from_version=from_ver,
+                    updated_at=updated_at,
+                    source="marker",
+                )
+
+    # 2. Fallback path: detect successful self-update to current_version from last_update.log
+    log_entry = _latest_update_log_success()
+    if log_entry is None:
+        return None
+    timestamp, log_ver, from_ver, sig = log_entry
+    if parse_version(log_ver) != cur_tuple:
+        return None
+    if _read_acknowledged_update_sig() == sig:
+        return None
+    _write_acknowledged_update_sig(sig, log_ver)
+    return PostUpdateNotice(
+        to_version=log_ver,
+        from_version=from_ver,
+        updated_at=timestamp,
+        source="update_log",
+    )
 
 
 def cleanup_redundant_installers(
@@ -771,6 +947,7 @@ def launch_self_replace_updater(
     relaunch: bool = True,
     wait_pids_override: list[int] | None = None,
     new_version: str | None = None,
+    from_version: str = APP_VERSION,
 ) -> Path:
     """Spawn a detached PowerShell helper that updates the EXE to BazaarSkinManagerLite-v<ver>.exe and restarts it."""
     if target_exe_override is None and not is_frozen_exe():
@@ -781,9 +958,11 @@ def launch_self_replace_updater(
         raise FileNotFoundError(f"找不到已下载的更新文件：{downloaded_exe}")
 
     if new_version:
+        resolved_new_version = str(new_version).strip().lstrip("vV")
         target_name = canonical_exe_filename(new_version)
     else:
         m = _VERSIONED_EXE_PATTERN.match(downloaded_exe.name)
+        resolved_new_version = m.group(1) if m else ""
         target_name = canonical_exe_filename(m.group(1)) if m else old_exe.name
     target_exe = (old_exe.parent / target_name).resolve()
 
@@ -791,6 +970,8 @@ def launch_self_replace_updater(
     upd_dir.mkdir(parents=True, exist_ok=True)
     script_path = upd_dir / "apply_update.ps1"
     log_path = upd_dir / "last_update.log"
+    notice_path = post_update_notice_path()
+    resolved_from_version = str(from_version or "").strip().lstrip("vV")
 
     # PyInstaller --onefile runs a parent bootloader process + child Python process;
     # the parent bootloader holds the lock on the EXE until _MEIPASS cleanup completes.
@@ -820,6 +1001,9 @@ def launch_self_replace_updater(
         f"$oldExe = {_ps_quote(str(old_exe))}\r\n"
         f"$dst = {_ps_quote(str(target_exe))}\r\n"
         f"$log = {_ps_quote(str(log_path))}\r\n"
+        f"$noticeFile = {_ps_quote(str(notice_path))}\r\n"
+        f"$fromVer = {_ps_quote(resolved_from_version)}\r\n"
+        f"$toVer = {_ps_quote(resolved_new_version)}\r\n"
         "$self = $MyInvocation.MyCommand.Path\r\n"
         "function Write-UpdLog($msg) {\r\n"
         "    try { Add-Content -LiteralPath $log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $msg) -Encoding UTF8 } catch {}\r\n"
@@ -860,6 +1044,7 @@ def launch_self_replace_updater(
         "    }\r\n"
         "    Remove-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue\r\n"
         "    Get-ChildItem -LiteralPath (Split-Path -Parent $src) -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -in @('.exe', '.part') } | Remove-Item -Force -ErrorAction SilentlyContinue\r\n"
+        "    try { (@{ from_version = $fromVer; to_version = $toVer; updated_at = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') } | ConvertTo-Json -Compress) | Set-Content -LiteralPath $noticeFile -Encoding UTF8 } catch {}\r\n"
         f"{relaunch_block}"
         "} else {\r\n"
         "    Write-UpdLog 'Failed to replace EXE after retries.'\r\n"

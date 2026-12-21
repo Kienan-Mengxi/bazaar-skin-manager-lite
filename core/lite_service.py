@@ -377,6 +377,7 @@ class LiteSkinService:
                         "custom_skin_slots": clean_custom_slots,
                         "pvp_player_only": bool(loaded.get("pvp_player_only", False)),
                         "scene_auto_normalize": bool(loaded.get("scene_auto_normalize", True)),
+                        "live_portrait_enabled": bool(loaded.get("live_portrait_enabled", True)),
                         "store_use_mirror": bool(loaded.get("store_use_mirror", True)),
                         "store_catalog_url": str(loaded.get("store_catalog_url") or "").strip(),
                     }
@@ -389,6 +390,7 @@ class LiteSkinService:
             "custom_skin_slots": [],
             "pvp_player_only": False,
             "scene_auto_normalize": True,
+            "live_portrait_enabled": True,
             "store_use_mirror": True,
             "store_catalog_url": "",
         }
@@ -435,6 +437,10 @@ class LiteSkinService:
         self._settings["scene_auto_normalize"] = bool(enabled)
         self.save_settings()
         return self.sync_live_trigger_config()
+
+    @property
+    def live_portrait_enabled(self) -> bool:
+        return True
 
     @property
     def game_dir_override(self) -> Path | None:
@@ -1466,6 +1472,7 @@ class LiteSkinService:
             "scene_placements": _expand_scenes(raw_scenes),
             "scene_placements_default": _expand_scenes(raw_scenes_default),
             "scene_auto_normalize": self.scene_auto_normalize,
+            "live_portrait_enabled": self.live_portrait_enabled,
             "has_portrait": portrait_path is not None,
             "portrait_path": portrait_path,
             "portrait_background_path": portrait_background_path,
@@ -1551,6 +1558,7 @@ class LiteSkinService:
         rules: dict[str, str] = {}
         scene_rules: dict[tuple[str, str], dict[str, float]] = {}
         portrait_anim_rules: dict[str, dict] = {}
+        live_portrait_rules: dict[str, dict] = {}
         active_prefixes: set[str] = set()
 
         # Map deployed adapter_id -> prefix from spine_replacements record
@@ -1607,18 +1615,30 @@ class LiteSkinService:
                 scene_rules[(pfx, sk)] = scfg
             deployed_dir = Path(str(p.get("path") or ""))
             pa = ws.state.get("portrait_animation")
-            if isinstance(pa, dict) and pa.get("file") and deployed_dir.is_dir():
-                sheet_path = (deployed_dir / str(pa["file"])).resolve()
-                if sheet_path.is_file():
-                    portrait_anim_rules[pfx] = {
-                        "file": str(sheet_path),
-                        "cols": int(pa.get("cols", 1)),
-                        "rows": int(pa.get("rows", 1)),
-                        "frames": int(pa.get("frames", 1)),
-                        "fps": float(pa.get("fps", 12.0)),
-                    }
+            has_pa = isinstance(pa, dict) and bool(pa.get("file"))
+            # Legacy low-FPS sprite-sheet portraits (@portrait_anim) are retired in v3.1.0;
+            # dynamic Spine 4.x skins always render full-FPS HD live portraits (@live_portrait).
+            if deployed_dir.is_dir():
+                anim_dir = deployed_dir / "animation"
+                if anim_dir.is_dir():
+                    try:
+                        from portrait_3d_generator import compute_live_portrait_rule
+                    except ImportError:
+                        from core.portrait_3d_generator import compute_live_portrait_rule
+                    p_cfg = (ws.state.get("lite_transforms") or {}).get("portrait_gameplay") or {}
+                    ws_orig_pg = ws.visual_path("portrait_gameplay")
+                    lp_rule = compute_live_portrait_rule(
+                        anim_dir,
+                        offset_x=float(p_cfg.get("offset_x", 0.0)),
+                        offset_y=float(p_cfg.get("offset_y", 0.0)),
+                        scale=float(p_cfg.get("scale", 1.0)),
+                        has_portrait_anim=has_pa,
+                        portrait_png_path=ws_orig_pg,
+                    )
+                    if lp_rule is not None:
+                        live_portrait_rules[pfx] = lp_rule
 
-        if not active_prefixes and not portrait_anim_rules:
+        if not active_prefixes and not portrait_anim_rules and not live_portrait_rules:
             return False
 
         # Ensure trigger DLL is up to date when game is closed
@@ -1644,6 +1664,8 @@ class LiteSkinService:
             rules=rules,
             scene_rules=scene_rules,
             portrait_anim_rules=portrait_anim_rules,
+            live_portrait_enabled=self.live_portrait_enabled,
+            live_portrait_rules=live_portrait_rules,
         )
         try:
             config_dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1690,9 +1712,10 @@ class LiteSkinService:
             )
 
         get_logger().info(
-            "Live-synced bazaar-spine-triggers.cfg (prefixes=%d, scene_rules=%d, plugin_current=%s)",
+            "Live-synced bazaar-spine-triggers.cfg (prefixes=%d, scene_rules=%d, live_portraits=%d, plugin_current=%s)",
             len(active_prefixes),
             len(scene_rules),
+            len(live_portrait_rules),
             plugin_current,
         )
         return plugin_current
@@ -1772,6 +1795,8 @@ class LiteSkinService:
                 ws.state["animation"] = anim
 
         transforms = dict(ws.state.get("lite_transforms") or {})
+        is_spine_pack = (ws.state.get("animation") or {}).get("mode") == "spine"
+        portrait_changed = False
         if portrait is not None:
             p_scale = float(portrait.get("scale", 1.0))
             if not (0.2 <= p_scale <= 3.5):
@@ -1788,7 +1813,12 @@ class LiteSkinService:
                     (transforms.get("portrait_gameplay") or {})["pop_out_top"]
                 )
             if transforms.get("portrait_gameplay") != new_portrait:
-                base_changed = True
+                portrait_changed = True
+                if is_spine_pack:
+                    # Live Spine 4.x portrait offset/scale hot-syncs directly via trigger cfg
+                    runtime_changed = True
+                else:
+                    base_changed = True
             transforms["portrait_gameplay"] = new_portrait
         if standing is not None:
             s_scale = float(standing.get("scale", 1.0))
@@ -1809,7 +1839,12 @@ class LiteSkinService:
 
         deployed_map, _, _ = self._deployed_pack_map()
         is_deployed = pack_id.casefold() in deployed_map
-        live_synced = self.sync_live_trigger_config() if (is_deployed and (runtime_changed or scene_placements is not None)) else False
+        portrait_live_applicable = bool(portrait_changed and is_spine_pack)
+        live_synced = (
+            self.sync_live_trigger_config()
+            if (is_deployed and (runtime_changed or scene_placements is not None or portrait_live_applicable))
+            else False
+        )
 
         requires_reinstall = bool(base_changed or (runtime_changed and not live_synced))
         if requires_reinstall:
@@ -1988,6 +2023,26 @@ class LiteSkinService:
         used_game_metrics = True
         metrics_warning: str | None = None
 
+        live_portrait_rule: dict | None = None
+        try:
+            try:
+                from portrait_3d_generator import compute_live_portrait_rule
+            except ImportError:
+                from core.portrait_3d_generator import compute_live_portrait_rule
+            pa_meta = ws.state.get("portrait_animation")
+            has_pa = isinstance(pa_meta, dict) and bool(pa_meta.get("file"))
+            live_portrait_rule = compute_live_portrait_rule(
+                ws.directory / "animation",
+                offset_x=0.0,
+                offset_y=0.0,
+                scale=1.0,
+                has_portrait_anim=has_pa,
+                portrait_png_path=ws.visual_path("portrait_gameplay"),
+            )
+        except Exception as exc:
+            get_logger().warning("Could not compute live portrait rule for preview (%s): %s", pack_id, exc)
+            live_portrait_rule = None
+
         return {
             "package": package,
             "runtime": runtime,
@@ -2000,6 +2055,7 @@ class LiteSkinService:
             "has_assigned_hero": has_assigned_hero,
             "used_game_metrics": used_game_metrics,
             "metrics_warning": metrics_warning,
+            "live_portrait_rule": live_portrait_rule,
         }
 
     def export_pack_zip(self, pack_id: str, destination: Path) -> Path:
@@ -2738,6 +2794,19 @@ class LiteSkinService:
         if not all_assignments:
             raise RuntimeError("请先为至少一个角色皮肤槽位绑定皮肤。")
 
+        portrait_transforms: dict[str, dict] = {}
+        for aid_cf, (ws_item, _tgt_payload) in assignments_by_aid.items():
+            p_tr = (ws_item.state.get("lite_transforms") or {}).get("portrait_gameplay") or {}
+            ws_orig_pg = ws_item.visual_path("portrait_gameplay")
+            entry: dict[str, object] = {
+                "offset_x": float(p_tr.get("offset_x", 0.0)),
+                "offset_y": float(p_tr.get("offset_y", 0.0)),
+                "scale": float(p_tr.get("scale", 1.0)),
+            }
+            if ws_orig_pg is not None and ws_orig_pg.is_file():
+                entry["orig_portrait_path"] = str(ws_orig_pg.resolve())
+            portrait_transforms[aid_cf] = entry
+
         plan, incremental_state = self._compute_deploy_plan(
             slot_assignments, game=game, workspaces=workspaces
         )
@@ -2754,6 +2823,8 @@ class LiteSkinService:
                     game_dir=game.game_dir,
                     pvp_player_only=self.pvp_player_only,
                     scene_auto_normalize=self.scene_auto_normalize,
+                    live_portrait_enabled=self.live_portrait_enabled,
+                    portrait_transforms=portrait_transforms,
                     incremental_state=incremental_state,
                 )
                 used_incremental = True
@@ -2767,6 +2838,8 @@ class LiteSkinService:
                     game_dir=game.game_dir,
                     pvp_player_only=self.pvp_player_only,
                     scene_auto_normalize=self.scene_auto_normalize,
+                    live_portrait_enabled=self.live_portrait_enabled,
+                    portrait_transforms=portrait_transforms,
                 )
         else:
             result = StudioWorkspace.deploy_assignments(
@@ -2774,6 +2847,8 @@ class LiteSkinService:
                 game_dir=game.game_dir,
                 pvp_player_only=self.pvp_player_only,
                 scene_auto_normalize=self.scene_auto_normalize,
+                live_portrait_enabled=self.live_portrait_enabled,
+                portrait_transforms=portrait_transforms,
             )
 
         # Clear pending-reinstall dirty markers only for workspaces whose slots
@@ -3028,6 +3103,7 @@ class LiteSkinService:
             "python_version": platform.python_version(),
             "pvp_player_only": self.pvp_player_only,
             "scene_auto_normalize": self.scene_auto_normalize,
+            "live_portrait_enabled": self.live_portrait_enabled,
             "game": {
                 "found": status.found,
                 "game_dir": str(status.game_dir) if status.game_dir else "",

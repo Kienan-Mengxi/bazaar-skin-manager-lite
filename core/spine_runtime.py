@@ -464,7 +464,8 @@ class DrawItem:
     triangles: list[int] | None = None  # triangle indices into vertices/uvs
     triangles_arr: array.array | None = None  # pre-packed uint32 array for zero-copy OpenGL
     region_name: str = ""
-    raw_uvs: list[float] | None = None  # attachment-local UVs for PIL fallback
+    raw_uvs: list[float] | None = None
+    slot_name: str = ""  # attachment-local UVs for PIL fallback
 
 
 @dataclass
@@ -1243,29 +1244,28 @@ class SpineSkeletonRuntime:
         if len(b_indices) == 1:
             bone = self.bones[b_indices[0]]
             pa = self.bones[bone.parent] if bone.parent >= 0 else None
-            if pa is not None:
-                pa_a, pa_b, pa_c, pa_d = pa.a, pa.b, pa.c, pa.d
-                det = pa_a * pa_d - pa_b * pa_c
-                if abs(det) < 1e-8:
-                    return
-                inv = 1.0 / det
-                dx = target.wx - bone.wx
-                dy = target.wy - bone.wy
-                lx = (dx * pa_d - dy * pa_b) * inv
-                ly = (dy * pa_a - dx * pa_c) * inv
-            else:
-                lx = target.wx - bone.wx
-                ly = target.wy - bone.wy
-            rot_ik = math.atan2(ly, lx) * RAD_TO_DEG - bone.shx - bone.rot
+            dx = target.wx - bone.wx
+            dy = target.wy - bone.wy
+            cur_len_scale = math.hypot(bone.a, bone.c)
+            if cur_len_scale < 1e-8:
+                return
+            cur_ang = math.atan2(bone.c, bone.a)
+            tgt_ang = math.atan2(dy, dx)
+            sign = 1.0
+            if pa is not None and bone.inherit in ("normal", "noScale"):
+                if (pa.a * pa.d - pa.b * pa.c) < 0.0:
+                    sign = -1.0
+            rot_ik = (tgt_ang - cur_ang) * RAD_TO_DEG * sign
             rot_ik -= (16384 - int(16384.499999999996 - rot_ik / 360.0)) * 360.0
             bone.rot += rot_ik * alpha
             if (st["compress"] or st["stretch"]) and bone.length > 0.0001:
-                dist = math.hypot(lx, ly)
-                s = dist / bone.length
+                dist = math.hypot(dx, dy)
+                s = dist / (bone.length * cur_len_scale)
                 if (st["compress"] and s < 1.0) or (st["stretch"] and s > 1.0):
-                    bone.sx *= 1.0 + (s - 1.0) * alpha
+                    factor = 1.0 + (s - 1.0) * alpha
+                    bone.sx *= factor
                     if st["uniform"]:
-                        bone.sy *= 1.0 + (s - 1.0) * alpha
+                        bone.sy *= factor
             self._update_subtree(b_indices[0])
             return
 
@@ -1640,6 +1640,7 @@ class SpineSkeletonRuntime:
                                             triangles_arr=info["triangles_arr"],
                                             region_name=info["region_name"],
                                             raw_uvs=info["raw_uvs"],
+                                            slot_name=sname,
                                         )
                                     )
             if active_clip_end == sidx:

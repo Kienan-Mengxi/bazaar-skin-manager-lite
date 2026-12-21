@@ -41,6 +41,19 @@ namespace BazaarSpineTrigger
         public float Fps;
     }
 
+    internal struct LivePortraitRule
+    {
+        public string SkelDir;
+        public string Animation;
+        public float RxNorm;
+        public float RyNorm;
+        public float PpuNorm;
+        public float OffsetX;
+        public float OffsetY;
+        public float Scale;
+        public string[] HideSlots;
+    }
+
     internal static class TriggerConfig
     {
         private static readonly object Sync = new object();
@@ -50,6 +63,8 @@ namespace BazaarSpineTrigger
             new Dictionary<string, ScenePlacementRule>(StringComparer.OrdinalIgnoreCase);
         private static readonly Dictionary<string, PortraitAnimRule> PortraitAnimRules =
             new Dictionary<string, PortraitAnimRule>(StringComparer.OrdinalIgnoreCase);
+        private static readonly Dictionary<string, LivePortraitRule> LivePortraitRules =
+            new Dictionary<string, LivePortraitRule>(StringComparer.OrdinalIgnoreCase);
         private static readonly HashSet<string> ActivePrefixes =
             new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -59,6 +74,7 @@ namespace BazaarSpineTrigger
         private static bool _loadedOnce;
         private static bool _pvpPlayerOnly;
         private static bool _autoNormalizeScenes = true;
+        private static bool _livePortraitEnabled = true;
         private static string _origDir = string.Empty;
 
         private const long StatThrottleTicks = 300 * TimeSpan.TicksPerMillisecond;
@@ -103,6 +119,29 @@ namespace BazaarSpineTrigger
                 lock (Sync)
                 {
                     return PortraitAnimRules.Count;
+                }
+            }
+        }
+
+        public static int LivePortraitRuleCount
+        {
+            get
+            {
+                lock (Sync)
+                {
+                    return LivePortraitRules.Count;
+                }
+            }
+        }
+
+        public static bool LivePortraitEnabled
+        {
+            get
+            {
+                ReloadIfNeeded();
+                lock (Sync)
+                {
+                    return _livePortraitEnabled;
                 }
             }
         }
@@ -152,6 +191,7 @@ namespace BazaarSpineTrigger
                     _pvpPlayerOnly ||
                     SceneRules.Count > 0 ||
                     PortraitAnimRules.Count > 0 ||
+                    LivePortraitRules.Count > 0 ||
                     (_autoNormalizeScenes && ActivePrefixes.Count > 0);
             }
         }
@@ -403,6 +443,133 @@ namespace BazaarSpineTrigger
             return true;
         }
 
+        public static bool TryGetLivePortrait(string skinAssetName, out LivePortraitRule rule)
+        {
+            rule = default(LivePortraitRule);
+            if (string.IsNullOrEmpty(skinAssetName))
+            {
+                return false;
+            }
+            ReloadIfNeeded();
+            string norm = NormalizeSkinPrefix(skinAssetName);
+            string canon = TryCanonicalSkinToken(skinAssetName);
+            lock (Sync)
+            {
+                if (!_livePortraitEnabled || LivePortraitRules.Count == 0)
+                {
+                    return false;
+                }
+                if (LivePortraitRules.TryGetValue(norm, out rule))
+                {
+                    return !string.IsNullOrEmpty(rule.SkelDir);
+                }
+                foreach (KeyValuePair<string, LivePortraitRule> kv in LivePortraitRules)
+                {
+                    if (skinAssetName.IndexOf(kv.Key, StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        rule = kv.Value;
+                        return !string.IsNullOrEmpty(rule.SkelDir);
+                    }
+                    if (!string.IsNullOrEmpty(canon) &&
+                        string.Equals(TryCanonicalSkinToken(kv.Key), canon, StringComparison.OrdinalIgnoreCase))
+                    {
+                        rule = kv.Value;
+                        return !string.IsNullOrEmpty(rule.SkelDir);
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static bool TryParseLivePortraitValue(string val, out LivePortraitRule rule)
+        {
+            rule = default(LivePortraitRule);
+            if (string.IsNullOrEmpty(val))
+            {
+                return false;
+            }
+            // Format: skel_dir|anim|rx_norm|ry_norm|ppu_norm[|offset_x|offset_y|scale[|hide_slots_csv]]
+            string[] parts = val.Split('|');
+            if (parts.Length < 5)
+            {
+                return false;
+            }
+            string skelDir = parts[0].Trim();
+            string anim = parts[1].Trim();
+            float rxNorm;
+            float ryNorm;
+            float ppuNorm;
+            if (string.IsNullOrEmpty(skelDir) ||
+                !float.TryParse(parts[2].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out rxNorm) ||
+                !float.TryParse(parts[3].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out ryNorm) ||
+                !float.TryParse(parts[4].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out ppuNorm))
+            {
+                return false;
+            }
+            if (float.IsNaN(rxNorm) || float.IsInfinity(rxNorm) ||
+                float.IsNaN(ryNorm) || float.IsInfinity(ryNorm) ||
+                float.IsNaN(ppuNorm) || float.IsInfinity(ppuNorm) ||
+                ppuNorm <= 1e-6f || ppuNorm > 1.0f)
+            {
+                return false;
+            }
+
+            float offsetX = 0f;
+            float offsetY = 0f;
+            float scale = 1f;
+            if (parts.Length >= 8)
+            {
+                float parsedX;
+                float parsedY;
+                float parsedScale;
+                if (float.TryParse(parts[5].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out parsedX) &&
+                    !float.IsNaN(parsedX) && !float.IsInfinity(parsedX))
+                {
+                    offsetX = Math.Max(-1024f, Math.Min(1024f, parsedX));
+                }
+                if (float.TryParse(parts[6].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out parsedY) &&
+                    !float.IsNaN(parsedY) && !float.IsInfinity(parsedY))
+                {
+                    offsetY = Math.Max(-1024f, Math.Min(1024f, parsedY));
+                }
+                if (float.TryParse(parts[7].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out parsedScale) &&
+                    !float.IsNaN(parsedScale) && !float.IsInfinity(parsedScale))
+                {
+                    scale = Math.Max(0.1f, Math.Min(4.0f, parsedScale));
+                }
+            }
+
+            string[] hideSlots = null;
+            if (parts.Length >= 9 && !string.IsNullOrEmpty(parts[8]))
+            {
+                string[] rawSlots = parts[8].Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+                List<string> cleaned = new List<string>(rawSlots.Length);
+                for (int i = 0; i < rawSlots.Length; i++)
+                {
+                    string s = rawSlots[i].Trim();
+                    if (s.Length > 0)
+                    {
+                        cleaned.Add(s);
+                    }
+                }
+                if (cleaned.Count > 0)
+                {
+                    hideSlots = cleaned.ToArray();
+                }
+            }
+
+            rule.SkelDir = skelDir;
+            rule.Animation = string.IsNullOrEmpty(anim) ? "Idle" : anim;
+            rule.RxNorm = rxNorm;
+            rule.RyNorm = ryNorm;
+            rule.PpuNorm = ppuNorm;
+            rule.OffsetX = offsetX;
+            rule.OffsetY = offsetY;
+            rule.Scale = scale;
+            rule.HideSlots = hideSlots;
+            return true;
+        }
+
         public static string NormalizeSkinPrefix(string name)
         {
             string p = NormalizePrefix(name);
@@ -490,15 +657,17 @@ namespace BazaarSpineTrigger
                 if (!File.Exists(path))
                 {
                     bool hadData = _loadedOnce &&
-                        (Rules.Count > 0 || SceneRules.Count > 0 || PortraitAnimRules.Count > 0 || ActivePrefixes.Count > 0 || _pvpPlayerOnly);
+                        (Rules.Count > 0 || SceneRules.Count > 0 || PortraitAnimRules.Count > 0 || LivePortraitRules.Count > 0 || ActivePrefixes.Count > 0 || _pvpPlayerOnly);
                     if (_loadedOnce)
                     {
                         Rules.Clear();
                         SceneRules.Clear();
                         PortraitAnimRules.Clear();
+                        LivePortraitRules.Clear();
                         ActivePrefixes.Clear();
                         _pvpPlayerOnly = false;
                         _autoNormalizeScenes = true;
+                        _livePortraitEnabled = true;
                         _origDir = string.Empty;
                     }
                     _loadedOnce = true;
@@ -520,9 +689,11 @@ namespace BazaarSpineTrigger
                 Rules.Clear();
                 SceneRules.Clear();
                 PortraitAnimRules.Clear();
+                LivePortraitRules.Clear();
                 ActivePrefixes.Clear();
                 _pvpPlayerOnly = false;
                 _autoNormalizeScenes = true;
+                _livePortraitEnabled = true;
                 _origDir = string.Empty;
                 try
                 {
@@ -552,6 +723,10 @@ namespace BazaarSpineTrigger
                         else if (string.Equals(key, "@scene_auto_normalize", StringComparison.OrdinalIgnoreCase))
                         {
                             _autoNormalizeScenes = ParseBool(val, true);
+                        }
+                        else if (string.Equals(key, "@live_portrait_enabled", StringComparison.OrdinalIgnoreCase))
+                        {
+                            _livePortraitEnabled = ParseBool(val, true);
                         }
                         else if (string.Equals(key, "@active_prefixes", StringComparison.OrdinalIgnoreCase))
                         {
@@ -594,6 +769,15 @@ namespace BazaarSpineTrigger
                                 PortraitAnimRules[pfx] = prule;
                             }
                         }
+                        else if (key.StartsWith("@live_portrait.", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string pfx = NormalizeSkinPrefix(key.Substring("@live_portrait.".Length));
+                            LivePortraitRule lrule;
+                            if (pfx.Length > 0 && TryParseLivePortraitValue(val, out lrule))
+                            {
+                                LivePortraitRules[pfx] = lrule;
+                            }
+                        }
                         else if (key.Length > 0 && val.Length > 0 && key[0] != '@')
                         {
                             Rules[key] = val;
@@ -606,7 +790,10 @@ namespace BazaarSpineTrigger
                     {
                         Plugin.Log.LogInfo(
                             "Hot-reloaded bazaar-spine-triggers.cfg (" +
-                            SceneRules.Count + " scene rule(s), autoNormalize=" + _autoNormalizeScenes + ").");
+                            SceneRules.Count + " scene rule(s), " +
+                            LivePortraitRules.Count + " live portrait(s), " +
+                            "autoNormalize=" + _autoNormalizeScenes +
+                            ", livePortrait=" + _livePortraitEnabled + ").");
                     }
                     return wasLoaded;
                 }

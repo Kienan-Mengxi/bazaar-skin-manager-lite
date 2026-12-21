@@ -220,6 +220,54 @@ def apply_portrait_transform_and_clip(
     return apply_arched_portrait_mask(transformed, pop_out_top=pop_out_top)
 
 
+def build_portrait_frame_layers(
+    preview_size: int = 360,
+    *,
+    pop_out_top: bool = True,
+    background_image: Image.Image | None = None,
+) -> tuple[Image.Image, Image.Image, Image.Image | None]:
+    """Build reusable preview layers for live Spine portrait rendering.
+
+    Returns ``(underlay_rgba, clip_mask_L, overlay_frame_rgba_or_None)`` where:
+    - ``underlay_rgba`` is an opaque (preview_size, preview_size) dark checkerboard
+      with optional arch-clipped ``background_image`` and (when ``pop_out_top`` is True)
+      the gold arch frame drawn behind the character.
+    - ``clip_mask_L`` is the open-top or closed-arch clip mask matching in-game geometry.
+    - ``overlay_frame`` is ``None`` for open-top mode, or the gold arch frame on
+      transparent RGBA to composite on top in closed-arch mode.
+    """
+    underlay = Image.new("RGBA", (preview_size, preview_size), (19, 24, 34, 255))
+    draw = ImageDraw.Draw(underlay, "RGBA")
+    tile = 16
+    for y in range(0, preview_size, tile):
+        for x in range(0, preview_size, tile):
+            if ((x // tile) + (y // tile)) % 2:
+                draw.rectangle([x, y, x + tile, y + tile], fill=(24, 30, 42, 255))
+
+    arch_mask = build_arched_portrait_mask((preview_size, preview_size), supersample=2)
+    if background_image is not None:
+        bg_resized = background_image.convert("RGBA").resize(
+            (preview_size, preview_size), Image.Resampling.LANCZOS
+        )
+        bg_resized.putalpha(ImageChops.multiply(bg_resized.getchannel("A"), arch_mask))
+        underlay.alpha_composite(bg_resized)
+
+    pts = _arch_outline_points(float(preview_size), float(preview_size))
+    pts.append(pts[0])
+
+    if pop_out_top:
+        fdraw = ImageDraw.Draw(underlay, "RGBA")
+        fdraw.line(pts, fill=(180, 108, 12, 235), width=7)
+        fdraw.line(pts, fill=(245, 168, 28, 245), width=3)
+        clip_mask = build_open_top_portrait_mask((preview_size, preview_size), supersample=2)
+        return underlay, clip_mask, None
+
+    overlay = Image.new("RGBA", (preview_size, preview_size), (0, 0, 0, 0))
+    odraw = ImageDraw.Draw(overlay, "RGBA")
+    odraw.line(pts, fill=(245, 158, 11, 230), width=3)
+    return underlay, arch_mask, overlay
+
+
 def render_portrait_preview_with_frame(
     source: Image.Image,
     *,

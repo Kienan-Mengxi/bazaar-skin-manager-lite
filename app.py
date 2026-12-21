@@ -62,9 +62,11 @@ from core.skin_store import StoreDownloadManager
 from core.updater import (
     APP_VERSION,
     GITHUB_RELEASES_PAGE,
+    PostUpdateNotice,
     ReleaseUpdateInfo,
     check_latest_release,
     cleanup_redundant_installers,
+    consume_post_update_notice,
 )
 from ui.animations import (
     FRAME_MS,
@@ -129,10 +131,17 @@ from ui.theme import (
     pil_font,
     truncate_display_text,
 )
-from ui.update_dialog import UpdateDialog
+from ui.update_dialog import PostUpdateNoticeDialog, UpdateDialog
 
 # Re-export for callers/tests importing from app
-__all__ = ["BazaarSkinLiteApp", "SkinSettingsDialog", "SkinStoreDialog", "UpdateDialog", "main"]
+__all__ = [
+    "BazaarSkinLiteApp",
+    "PostUpdateNoticeDialog",
+    "SkinSettingsDialog",
+    "SkinStoreDialog",
+    "UpdateDialog",
+    "main",
+]
 
 _pil_font = pil_font
 
@@ -231,7 +240,9 @@ class BazaarSkinLiteApp(
         self._update_poll_job: str | None = None
         self._startup_update_job: str | None = None
         self._update_dialog: UpdateDialog | None = None
+        self._post_update_notice_dialog: PostUpdateNoticeDialog | None = None
         self._startup_cleanup_job: str | None = None
+        self._startup_post_update_job: str | None = None
         self._grid_resize_job: str | None = None
         self._drag_tick_job: str | None = None
         self._ghost_fly_jobs: list[tuple[tk.Toplevel, str]] = []
@@ -283,6 +294,7 @@ class BazaarSkinLiteApp(
         self.status_label.configure(text="正在检测游戏目录与皮肤列表…", text_color=TEXT_SECONDARY)
         self._startup_refresh_job = self.after(20, self.refresh_async)
         self._startup_cleanup_job = self.after(350, self._run_startup_cleanup)
+        self._startup_post_update_job = self.after(450, self._check_post_update_notice)
         if os.environ.get("BAZAAR_SKIN_LITE_DISABLE_UPDATE_CHECK") != "1":
             self._startup_update_job = self.after(
                 200, lambda: self.check_updates_async(silent=True, prompt_on_update=True)
@@ -310,6 +322,7 @@ class BazaarSkinLiteApp(
             "_startup_refresh_job",
             "_refresh_poll_job",
             "_startup_cleanup_job",
+            "_startup_post_update_job",
             "_startup_update_job",
             "_update_poll_job",
             "_grid_resize_job",
@@ -2680,6 +2693,35 @@ class BazaarSkinLiteApp(
                     text_color=TEXT_SECONDARY,
                 )
 
+    def _check_post_update_notice(self) -> None:
+        self._startup_post_update_job = None
+        if not self.winfo_exists():
+            return
+        try:
+            notice = consume_post_update_notice(current_version=APP_VERSION)
+        except Exception as exc:
+            get_logger().info("检查更新后提示跳过: %s", exc)
+            return
+        if notice is None:
+            return
+        self.status_label.configure(
+            text=f"已更新至 v{notice.to_version}，请重新点击「一键安装」",
+            text_color=TAG_WARN_TEXT,
+        )
+        self._show_post_update_notice_dialog(notice)
+
+    def _show_post_update_notice_dialog(self, notice: PostUpdateNotice) -> None:
+        if self._post_update_notice_dialog is not None:
+            try:
+                if self._post_update_notice_dialog.winfo_exists():
+                    self._post_update_notice_dialog.lift()
+                    self._post_update_notice_dialog.focus_force()
+                    return
+            except Exception:
+                pass
+            self._post_update_notice_dialog = None
+        self._post_update_notice_dialog = PostUpdateNoticeDialog(self, notice)
+
     def check_updates_async(
         self,
         *,
@@ -3026,7 +3068,10 @@ def _run_self_check(output_file: Path | None = None) -> int:
     from ui.settings_dialog import SkinSettingsDialog as _Dlg  # noqa: F401
     from ui.skin_store_dialog import SkinStoreDialog as _StoreDlg  # noqa: F401
     from ui.theme import APP_TITLE as _Title  # noqa: F401
-    from ui.update_dialog import UpdateDialog as _UpdDlg  # noqa: F401
+    from ui.update_dialog import (
+        PostUpdateNoticeDialog as _PostUpdDlg,  # noqa: F401
+        UpdateDialog as _UpdDlg,  # noqa: F401
+    )
 
     svc = LiteSkinService()
     report = {

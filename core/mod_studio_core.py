@@ -1726,6 +1726,8 @@ class StudioWorkspace:
         *,
         pvp_player_only: bool = False,
         scene_auto_normalize: bool = True,
+        live_portrait_enabled: bool = True,
+        portrait_transforms: dict[str, dict] | None = None,
         incremental_state: dict | None = None,
     ) -> dict:
         """Materialize reusable packs for target-specific verified adapters."""
@@ -1852,7 +1854,10 @@ class StudioWorkspace:
             deploy_kwargs: dict = {
                 "pvp_player_only": pvp_player_only,
                 "scene_auto_normalize": scene_auto_normalize,
+                "live_portrait_enabled": live_portrait_enabled,
             }
+            if portrait_transforms:
+                deploy_kwargs["portrait_transforms"] = portrait_transforms
             if incremental_state is not None:
                 deploy_kwargs["incremental_state"] = incremental_state
             return StudioWorkspace.deploy_many(
@@ -1868,6 +1873,8 @@ class StudioWorkspace:
         *,
         pvp_player_only: bool = False,
         scene_auto_normalize: bool = True,
+        live_portrait_enabled: bool = True,
+        portrait_transforms: dict[str, dict] | None = None,
         incremental_state: dict | None = None,
     ) -> dict:
         if not workspaces and incremental_state is None:
@@ -1943,7 +1950,10 @@ class StudioWorkspace:
                 "spine_requests": spine_requests,
                 "pvp_player_only": pvp_player_only,
                 "scene_auto_normalize": scene_auto_normalize,
+                "live_portrait_enabled": live_portrait_enabled,
             }
+            if portrait_transforms:
+                install_kwargs["portrait_transforms"] = portrait_transforms
             if incremental_state is not None:
                 install_kwargs["incremental_state"] = incremental_state
             return install_many(

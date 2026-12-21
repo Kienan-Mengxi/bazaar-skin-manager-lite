@@ -110,6 +110,7 @@ class SpineGLRenderer:
         self._fbo_h = 0
         self._page_textures: list[int] = []
         self._bg_texture: int = 0
+        self._custom_bg_texture: int = 0
         self._read_buf = None
 
         # Use dedicated WinDLL handles so argtypes/restype mutations never collide
@@ -418,6 +419,17 @@ class SpineGLRenderer:
             else:
                 gl.glBlendFunc(src, GL_ONE_MINUS_SRC_ALPHA)
 
+    def set_custom_background(self, image: Image.Image | None) -> None:
+        """Upload or clear a secondary background texture (used for live portrait preview)."""
+        if self._closed:
+            return
+        self._make_current()
+        if self._custom_bg_texture:
+            self._gl.glDeleteTextures(1, ctypes.byref(ctypes.c_uint(self._custom_bg_texture)))
+            self._custom_bg_texture = 0
+        if image is not None:
+            self._custom_bg_texture = self._upload_pil_image(image.convert("RGBA"))
+
     def render_viewport(
         self,
         frame: EvaluatedFrame,
@@ -429,6 +441,7 @@ class SpineGLRenderer:
         pixels_per_spine_unit: float,
         bg_rect: tuple[int, int, int, int] | None = None,
         clear_rgba: tuple[float, float, float, float] = (17 / 255, 21 / 255, 28 / 255, 1.0),
+        use_custom_bg: bool = False,
     ) -> Image.Image:
         """Render background + Spine frame directly into a (width, height) RGBA PIL image."""
         self._make_current()
@@ -452,11 +465,12 @@ class SpineGLRenderer:
         gl.glEnable(GL_BLEND)
         gl.glDisable(GL_STENCIL_TEST)
 
-        # 1. Draw hero-select background quad if available
-        if self._bg_texture and bg_rect is not None:
+        # 1. Draw background quad if available
+        active_bg_tex = self._custom_bg_texture if use_custom_bg else self._bg_texture
+        if active_bg_tex and bg_rect is not None:
             bx, by, bw, bh = bg_rect
             gl.glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-            gl.glBindTexture(GL_TEXTURE_2D, self._bg_texture)
+            gl.glBindTexture(GL_TEXTURE_2D, active_bg_tex)
             gl.glColor4f(1.0, 1.0, 1.0, 1.0)
             gl.glBegin(GL_QUADS)
             gl.glTexCoord2f(0.0, 0.0)
@@ -571,6 +585,8 @@ class SpineGLRenderer:
                     self._gl.glDeleteTextures(1, ctypes.byref(ctypes.c_uint(tid)))
                 if self._bg_texture:
                     self._gl.glDeleteTextures(1, ctypes.byref(ctypes.c_uint(self._bg_texture)))
+                if self._custom_bg_texture:
+                    self._gl.glDeleteTextures(1, ctypes.byref(ctypes.c_uint(self._custom_bg_texture)))
                 self._gl.wglMakeCurrent(None, None)
                 self._gl.wglDeleteContext(self._hrc)
         except Exception:

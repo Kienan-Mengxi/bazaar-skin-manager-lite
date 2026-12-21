@@ -18,7 +18,7 @@ namespace BazaarSpineTrigger
     {
         public const string PluginGuid = "bazaar-skin-lite.spine-pvp-trigger";
         public const string PluginName = "Bazaar Spine PvP Trigger";
-        public const string PluginVersion = "1.6.6";
+        public const string PluginVersion = "1.8.2";
 
         internal static BepInEx.Logging.ManualLogSource Log;
         internal static Plugin Instance;
@@ -49,7 +49,9 @@ namespace BazaarSpineTrigger
                     "BazaarSpineTrigger v" + PluginVersion + " ready (" + TriggerConfig.RuleCount +
                     " PvP rule(s), " + TriggerConfig.SceneRuleCount +
                     " scene rule(s), " + TriggerConfig.PortraitAnimRuleCount +
-                    " portrait anim(s), autoNormalize=" + TriggerConfig.AutoNormalizeScenes +
+                    " portrait anim(s), " + TriggerConfig.LivePortraitRuleCount +
+                    " live portrait(s), autoNormalize=" + TriggerConfig.AutoNormalizeScenes +
+                    ", livePortrait=" + TriggerConfig.LivePortraitEnabled +
                     ", pvpPlayerOnly=" + TriggerConfig.PvpPlayerOnly + ").");
             }
             catch (Exception ex)
@@ -79,6 +81,7 @@ namespace BazaarSpineTrigger
                 {
                     _appliedConfigGeneration = currentGen;
                     ScenePlacementHelper.ReapplyAllLive();
+                    LiveSpinePortraitHelper.ReapplyAllLive();
                     AnimatedPortraitHelper.PreheatAsync();
                 }
             }
@@ -98,6 +101,7 @@ namespace BazaarSpineTrigger
         private void OnDestroy()
         {
             SceneManager.sceneLoaded -= OnSceneLoaded;
+            LiveSpinePortraitHelper.ClearAll();
             AnimatedPortraitHelper.ClearAll();
             SpineAnimationHelper.ClearCache();
             if (_harmony != null)

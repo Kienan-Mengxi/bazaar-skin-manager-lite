@@ -15,6 +15,7 @@ from core.app_logging import get_logger
 from core.single_instance import release_active_instance
 from core.updater import (
     APP_VERSION,
+    PostUpdateNotice,
     ReleaseUpdateInfo,
     download_release_exe,
     is_frozen_exe,
@@ -35,6 +36,8 @@ from ui.theme import (
     TAG_DEPLOYED_TEXT,
     TAG_HERO_BG,
     TAG_HERO_TEXT,
+    TAG_WARN_BG,
+    TAG_WARN_TEXT,
     TEXT_MUTED,
     TEXT_PRIMARY,
     TEXT_SECONDARY,
@@ -354,7 +357,9 @@ class UpdateDialog(ctk.CTkToplevel):
         if not is_frozen_exe():
             messagebox.showinfo(
                 "下载完成",
-                f"新版 EXE 已下载至：\n{downloaded_path}\n\n（当前为源码运行模式，不会自动覆盖 python.exe。）",
+                f"新版 EXE 已下载至：\n{downloaded_path}\n\n"
+                "（当前为源码运行模式，不会自动覆盖 python.exe。）\n"
+                "启动新版程序后，请重新点击一遍「一键安装」以确保最新插件与配置生效。",
                 parent=self,
             )
             if os.name == "nt":
@@ -375,7 +380,11 @@ class UpdateDialog(ctk.CTkToplevel):
             return
 
         try:
-            launch_self_replace_updater(downloaded_path, new_version=self.info.version)
+            launch_self_replace_updater(
+                downloaded_path,
+                new_version=self.info.version,
+                from_version=APP_VERSION,
+            )
         except Exception as exc:
             get_logger().error("启动自动更新脚本失败: %s", exc, exc_info=True)
             messagebox.showerror(
@@ -395,3 +404,150 @@ class UpdateDialog(ctk.CTkToplevel):
         except Exception:
             pass
         os._exit(0)
+
+
+class PostUpdateNoticeDialog(ctk.CTkToplevel):
+    """Modal reminder shown once after a self-update completes, asking the user to click One-Click Install again."""
+
+    def __init__(self, parent, notice: PostUpdateNotice) -> None:
+        super().__init__(parent)
+        self.parent_app = parent
+        self.notice = notice
+        self._closed = False
+
+        dlg_w = 480
+        dlg_h = 276
+        self.title("更新完成 — 请重新一键安装")
+        self.geometry(f"{dlg_w}x{dlg_h}")
+        self.minsize(420, 240)
+        self.configure(fg_color=BG_ROOT)
+        self.transient(parent)
+        try:
+            self.grab_set()
+        except Exception:
+            pass
+        apply_window_icon(self)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Escape>", lambda _e: self._on_close())
+        self.bind("<Return>", lambda _e: self._on_close())
+
+        self._build_ui()
+        self._center_on_parent(parent, dlg_w, dlg_h)
+        self.lift()
+        self.focus_force()
+
+    def _build_ui(self) -> None:
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 10))
+        header.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            header,
+            text="软件更新已完成",
+            font=(FONT_FAMILY, 16, "bold"),
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w")
+
+        version_text = (
+            f"v{self.notice.from_version}  →  v{self.notice.to_version}"
+            if self.notice.from_version
+            else f"当前版本 v{self.notice.to_version}"
+        )
+        ctk.CTkLabel(
+            header,
+            text=version_text,
+            font=(FONT_FAMILY, 11, "bold"),
+            fg_color=TAG_DEPLOYED_BG,
+            text_color=TAG_DEPLOYED_TEXT,
+            corner_radius=6,
+            padx=8,
+            pady=2,
+        ).grid(row=0, column=1, sticky="e")
+
+        body_card = ctk.CTkFrame(
+            self,
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color=BORDER_SUBTLE,
+            corner_radius=12,
+        )
+        body_card.grid(row=1, column=0, sticky="nsew", padx=20, pady=(0, 12))
+        body_card.grid_columnconfigure(0, weight=1)
+
+        callout = ctk.CTkFrame(
+            body_card,
+            fg_color=TAG_WARN_BG,
+            border_width=1,
+            border_color="#8C5822",
+            corner_radius=8,
+        )
+        callout.grid(row=0, column=0, sticky="ew", padx=14, pady=(14, 10))
+        callout.grid_columnconfigure(0, weight=1)
+
+        self.reminder_label = ctk.CTkLabel(
+            callout,
+            text="请重新点击一遍主界面左侧的「一键安装」",
+            font=(FONT_FAMILY, 13, "bold"),
+            text_color=TAG_WARN_TEXT,
+            anchor="w",
+            justify="left",
+        )
+        self.reminder_label.grid(row=0, column=0, sticky="ew", padx=12, pady=9)
+
+        ctk.CTkLabel(
+            body_card,
+            text=(
+                "新版本可能包含游戏运行时插件或配置升级，重新点击一次「一键安装」可确保最新功能同步生效。\n\n"
+                "您原有的皮肤库、角色绑定与个性化设置均已完整保留。"
+            ),
+            font=(FONT_FAMILY, 11),
+            text_color=TEXT_SECONDARY,
+            anchor="w",
+            justify="left",
+            wraplength=410,
+        ).grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 14))
+
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.grid(row=2, column=0, sticky="ew", padx=20, pady=(0, 18))
+        footer.grid_columnconfigure(0, weight=1)
+
+        self.btn_ok = ctk.CTkButton(
+            footer,
+            text="我知道了",
+            width=116,
+            height=34,
+            font=(FONT_FAMILY, 12, "bold"),
+            fg_color=ACCENT_BLUE,
+            hover_color=ACCENT_BLUE_HOVER,
+            text_color="#FFFFFF",
+            corner_radius=9,
+            command=self._on_close,
+        )
+        self.btn_ok.grid(row=0, column=1, sticky="e")
+
+    def _center_on_parent(self, parent, dlg_w: int, dlg_h: int) -> None:
+        self.update_idletasks()
+        try:
+            screen_h = max(600, int(self.winfo_screenheight() or 900))
+            screen_w = max(800, int(self.winfo_screenwidth() or 1280))
+            px = parent.winfo_rootx() + (parent.winfo_width() - dlg_w) // 2
+            py = parent.winfo_rooty() + (parent.winfo_height() - dlg_h) // 2
+            px = max(20, min(px, screen_w - dlg_w - 20))
+            py = max(20, min(py, screen_h - dlg_h - 60))
+            self.geometry(f"{dlg_w}x{dlg_h}+{px}+{py}")
+        except Exception:
+            pass
+
+    def _on_close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        self.destroy()

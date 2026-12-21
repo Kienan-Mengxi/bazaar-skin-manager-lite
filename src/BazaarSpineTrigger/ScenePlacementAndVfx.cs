@@ -236,6 +236,7 @@ namespace BazaarSpineTrigger
                 {
                     continue;
                 }
+                LiveSpinePortraitHelper.TryCaptureMaterialFromSkeleton(skeleton);
                 UnityEngine.Object dataAsset = SpineAnimationHelper.GetSkeletonDataAsset(skeleton);
                 if (dataAsset == null)
                 {
@@ -364,6 +365,7 @@ namespace BazaarSpineTrigger
                 {
                     continue;
                 }
+                LiveSpinePortraitHelper.TryCaptureMaterialFromSkeleton(skeleton);
                 UnityEngine.Object dataAsset = SpineAnimationHelper.GetSkeletonDataAsset(skeleton);
                 if (dataAsset == null || string.IsNullOrEmpty(dataAsset.name))
                 {
