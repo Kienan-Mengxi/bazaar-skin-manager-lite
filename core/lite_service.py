@@ -21,6 +21,7 @@ _SPINE_PREVIEW_LOCK = threading.Lock()
 from adapter_registry import AdapterRecord, AdapterRegistry
 from app_logging import get_logger, translate_runtime_warning
 from bazaar_skin_manager import (
+    DEFAULT_RUNTIME,
     DEFAULT_SPINE_TRIGGER_DLL,
     SCENE_PLACEMENT_KEYS,
     SPINE_TRIGGER_CONFIG_FILENAME,
@@ -193,6 +194,7 @@ class DeployPlan:
     removed_adapter_ids: tuple[str, ...] = ()
     co_resident_adapter_ids: tuple[str, ...] = ()
     full_reinstall_reason: str | None = None
+    outdated_plugins: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -205,6 +207,7 @@ class DeployResult:
     skipped_packs: list[str] = field(default_factory=list)
     removed_count: int = 0
     incremental: bool = False
+    updated_plugins: list[str] = field(default_factory=list)
 
 
 def is_game_running() -> bool:
@@ -2707,6 +2710,10 @@ class LiteSkinService:
             for aid_cf in removed_aids
         )
 
+        outdated_plugins = self.outdated_deployed_plugins(
+            game=game,
+            previous_record=previous_record,
+        )
         plan = DeployPlan(
             total_slots=len(desired),
             incremental=True,
@@ -2714,6 +2721,7 @@ class LiteSkinService:
             to_skip=to_skip_pairs,
             removed_adapter_ids=removed_display_aids,
             co_resident_adapter_ids=tuple(co_resident_aids),
+            outdated_plugins=outdated_plugins,
         )
         incremental_state = {
             "kept_pack_records": kept_pack_records,
@@ -2724,6 +2732,67 @@ class LiteSkinService:
             "previous_catalog_patch": prev_catalog,
         }
         return plan, incremental_state
+
+    def outdated_deployed_plugins(
+        self,
+        *,
+        game: GameInstall | None = None,
+        previous_record: dict | None = None,
+    ) -> tuple[str, ...]:
+        """Return filenames of deployed core BepInEx plugins that differ from bundled DLLs.
+
+        Used to catch manual / netdisk EXE upgrades where the user launched a newer
+        manager binary without running One-Click Install yet, leaving an older
+        BazaarSkinManager.Runtime.dll or BazaarSpineTrigger.dll in the game directory.
+        """
+        record = previous_record if previous_record is not None else existing_install_record()
+        if not record:
+            return ()
+        if not (record.get("packs") or record.get("spine_replacements")):
+            return ()
+        resolved_game = game if game is not None else self.resolve_game()
+        if resolved_game is None or not resolved_game.complete:
+            return ()
+        rec_dir = str((record.get("game") or {}).get("game_dir") or "").strip()
+        if not rec_dir:
+            return ()
+        try:
+            if (
+                str(Path(rec_dir).resolve()).casefold()
+                != str(resolved_game.game_dir.resolve()).casefold()
+            ):
+                return ()
+        except OSError:
+            return ()
+
+        plugin_dir = (
+            resolved_game.game_dir
+            / "BepInEx"
+            / "plugins"
+            / "BazaarSkinManagerRuntime"
+        )
+
+        def _is_outdated(src: Path, dst: Path) -> bool:
+            if not src.is_file():
+                return False
+            if not dst.is_file():
+                return True
+            try:
+                return sha256_file(src).lower() != sha256_file(dst).lower()
+            except OSError:
+                return True
+
+        outdated: list[str] = []
+        if _is_outdated(DEFAULT_RUNTIME, plugin_dir / DEFAULT_RUNTIME.name):
+            outdated.append(DEFAULT_RUNTIME.name)
+
+        spine_dst = plugin_dir / DEFAULT_SPINE_TRIGGER_DLL.name
+        if (bool(record.get("spine_trigger_plugin")) or spine_dst.is_file()) and _is_outdated(
+            DEFAULT_SPINE_TRIGGER_DLL, spine_dst
+        ):
+            outdated.append(DEFAULT_SPINE_TRIGGER_DLL.name)
+
+        return tuple(outdated)
 
     def plan_deploy_slots(
         self, slot_assignments: list[tuple[str, str]]
@@ -2929,6 +2998,7 @@ class LiteSkinService:
             skipped_packs=skipped_names,
             removed_count=removed_count,
             incremental=used_incremental,
+            updated_plugins=list(plan.outdated_plugins),
         )
 
     def deploy_packs(self, pack_ids: list[str]) -> DeployResult:

@@ -716,8 +716,12 @@ class PostUpdateNoticeDialog(ctk.CTkToplevel):
         self._closed = False
 
         dlg_w = 480
-        dlg_h = 276
-        self.title("更新完成 — 请重新一键安装")
+        dlg_h = 286 if notice.source == "plugin_outdated" else 276
+        self.title(
+            "检测到游戏插件版本落后 — 请重新一键安装"
+            if notice.source == "plugin_outdated"
+            else "更新完成 — 请重新一键安装"
+        )
         self.geometry(f"{dlg_w}x{dlg_h}")
         self.minsize(420, 240)
         self.configure(fg_color=BG_ROOT)
@@ -744,9 +748,10 @@ class PostUpdateNoticeDialog(ctk.CTkToplevel):
         header.grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 10))
         header.grid_columnconfigure(0, weight=1)
 
+        is_plugin_outdated = self.notice.source == "plugin_outdated"
         ctk.CTkLabel(
             header,
-            text="软件更新已完成",
+            text="游戏核心插件需要更新" if is_plugin_outdated else "软件更新已完成",
             font=(FONT_FAMILY, 16, "bold"),
             text_color=TEXT_PRIMARY,
             anchor="w",
@@ -790,7 +795,11 @@ class PostUpdateNoticeDialog(ctk.CTkToplevel):
 
         self.reminder_label = ctk.CTkLabel(
             callout,
-            text="请重新点击一遍主界面左侧的「一键安装」",
+            text=(
+                "请关闭游戏后，点击一遍主界面左侧的「一键安装」"
+                if is_plugin_outdated
+                else "请重新点击一遍主界面左侧的「一键安装」"
+            ),
             font=(FONT_FAMILY, 13, "bold"),
             text_color=TAG_WARN_TEXT,
             anchor="w",
@@ -798,12 +807,18 @@ class PostUpdateNoticeDialog(ctk.CTkToplevel):
         )
         self.reminder_label.grid(row=0, column=0, sticky="ew", padx=12, pady=9)
 
-        ctk.CTkLabel(
-            body_card,
-            text=(
+        body_text = (
+            "检测到游戏目录内已安装的核心运行插件版本低于当前管理器（例如通过网盘手动替换新版程序后尚未重新同步），旧插件可能导致语音替换或头像修复未生效。\n\n"
+            "请关闭游戏后点击一次「一键安装」即可快速更新插件，原有皮肤库与设置会完整保留。"
+            if is_plugin_outdated
+            else (
                 "新版本可能包含游戏运行时插件或配置升级，重新点击一次「一键安装」可确保最新功能同步生效。\n\n"
                 "您原有的皮肤库、角色绑定与个性化设置均已完整保留。"
-            ),
+            )
+        )
+        ctk.CTkLabel(
+            body_card,
+            text=body_text,
             font=(FONT_FAMILY, 11),
             text_color=TEXT_SECONDARY,
             anchor="w",

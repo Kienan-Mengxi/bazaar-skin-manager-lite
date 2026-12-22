@@ -4669,7 +4669,7 @@ class LiteSkinServiceTests(unittest.TestCase):
         from core.portrait_3d_generator import compute_live_portrait_rule
         from core import updater as upd
 
-        self.assertEqual(upd.APP_VERSION, "3.2.0")
+        self.assertEqual(upd.APP_VERSION, "3.2.1")
 
         # Build minimal valid Spine 4.2.43 skeleton with both "Idle" (8s) and "idle" (41s)
         anim_dir = self.tmp_path / "live_spine_42"
@@ -4949,6 +4949,246 @@ class LiteSkinServiceTests(unittest.TestCase):
                 store_dlg.destroy()
 
             window.update_idletasks()
+        finally:
+            window.destroy()
+
+    def test_outdated_deployed_plugins_detection_plan_startup_and_confirm_dialog(self) -> None:
+        """Manual/netdisk EXE upgrades leaving stale core DLLs must trigger startup notice,
+        surface in incremental DeployPlan, and show an explicit plugin-upgrade confirm dialog."""
+        from unittest.mock import patch
+        import app as app_mod
+        from core import bazaar_skin_manager as bsm
+        from core import updater as upd
+        from core.lite_service import DeployPlan, GameStatus, PackInfo
+
+        # 0) Verify bundled Runtime DLL metadata matches v1.6.5 artifact on disk
+        rt_meta = json.loads(
+            (bsm.DEFAULT_RUNTIME_METADATA).read_text(encoding="utf-8-sig")
+        )
+        self.assertEqual(rt_meta["version"], "1.6.5")
+        self.assertEqual(
+            rt_meta["sha256"].lower(),
+            bsm.sha256_file(bsm.DEFAULT_RUNTIME).lower(),
+        )
+
+        # 1) Create a synthetic complete game dir + install record
+        fake_game_dir = self.tmp_path / "fake_game_plugin_check"
+        managed_dir = fake_game_dir / "TheBazaar_Data" / "Managed"
+        managed_dir.mkdir(parents=True, exist_ok=True)
+        (fake_game_dir / "TheBazaar.exe").write_bytes(b"MZ" + b"\x00" * 16)
+        (managed_dir / "Assembly-CSharp.dll").write_bytes(b"stub-asm")
+        # Install real bundled BepInEx into fake_game_dir so bepinex_status().ready is True
+        bsm.ensure_bepinex(fake_game_dir)
+
+        fake_game = bsm.GameInstall(
+            game_dir=fake_game_dir,
+            manifest=fake_game_dir / "appmanifest.acf",
+            build_id="999999",
+            complete=True,
+        )
+        plugin_dir = (
+            fake_game_dir / "BepInEx" / "plugins" / "BazaarSkinManagerRuntime"
+        )
+        plugin_dir.mkdir(parents=True, exist_ok=True)
+        rt_dst = plugin_dir / bsm.DEFAULT_RUNTIME.name
+        st_dst = plugin_dir / bsm.DEFAULT_SPINE_TRIGGER_DLL.name
+
+        # No install record yet -> empty
+        self.assertEqual(self.service.outdated_deployed_plugins(game=fake_game), ())
+
+        # Create a minimal workspace + installed pack dir + install-record.json (schema 4)
+        ws = StudioWorkspace.create(
+            "test_plugin_pack",
+            root=self.tmp_path / "workspaces",
+            name="TestPack",
+            version="1.0.0",
+            hero="Vanessa",
+            skin="Skin_VAN_01/A",
+            skin_name_contains="Skin_VAN_01a",
+        )
+        ws.state["lite_settings_dirty"] = False
+        ws.save()
+        installed_pack_dir = bsm.mods_root() / "test_plugin_pack"
+        installed_pack_dir.mkdir(parents=True, exist_ok=True)
+        (installed_pack_dir / "mod.json").write_text("{}", encoding="utf-8")
+
+        adapter = self.service._registry.find_by_id("vanessa-default")
+        self.assertIsNotNone(adapter)
+        assert adapter is not None
+        from core.mod_studio_core import compute_slot_input_sha256
+
+        slot_sha = compute_slot_input_sha256(ws, adapter)
+        record = {
+            "schema_version": 4,
+            "game": {"game_dir": str(fake_game_dir)},
+            "game_fingerprint": bsm.fingerprint(fake_game),
+            "spine_trigger_plugin": {"plugin": str(st_dst)},
+            "packs": [
+                {
+                    "id": "test_plugin_pack",
+                    "path": str(installed_pack_dir),
+                    "target": {"hero": "Vanessa", "skin": "Skin_VAN_01/A"},
+                    "source_pack": {
+                        "id": "test_plugin_pack",
+                        "slot_input_sha256": slot_sha,
+                    },
+                }
+            ],
+            "spine_replacements": [],
+            "native_patches": [],
+        }
+        rec_path = bsm.manager_root() / "install-manifest.json"
+        rec_path.parent.mkdir(parents=True, exist_ok=True)
+        rec_path.write_text(json.dumps(record), encoding="utf-8")
+
+        # 2) Stale Runtime DLL + stale SpineTrigger DLL -> both detected
+        rt_dst.write_bytes(b"old-runtime-v1.6.3")
+        st_dst.write_bytes(b"old-spine-trigger")
+        outdated = self.service.outdated_deployed_plugins(game=fake_game)
+        self.assertEqual(
+            outdated,
+            (bsm.DEFAULT_RUNTIME.name, bsm.DEFAULT_SPINE_TRIGGER_DLL.name),
+        )
+
+        # Incremental DeployPlan should report outdated_plugins even when all slots are clean
+        plan, _ = self.service._compute_deploy_plan(
+            [("vanessa-default", "test_plugin_pack")],
+            game=fake_game,
+            workspaces={"test_plugin_pack": ws},
+        )
+        self.assertTrue(plan.incremental)
+        self.assertEqual(plan.to_install, ())
+        self.assertEqual(plan.to_skip, (("vanessa-default", "test_plugin_pack"),))
+        self.assertEqual(
+            plan.outdated_plugins,
+            (bsm.DEFAULT_RUNTIME.name, bsm.DEFAULT_SPINE_TRIGGER_DLL.name),
+        )
+
+        # 3) Copy current bundled DLLs -> outdated_deployed_plugins becomes empty
+        shutil.copy2(bsm.DEFAULT_RUNTIME, rt_dst)
+        shutil.copy2(bsm.DEFAULT_SPINE_TRIGGER_DLL, st_dst)
+        self.assertEqual(self.service.outdated_deployed_plugins(game=fake_game), ())
+        plan_clean, _ = self.service._compute_deploy_plan(
+            [("vanessa-default", "test_plugin_pack")],
+            game=fake_game,
+            workspaces={"test_plugin_pack": ws},
+        )
+        self.assertEqual(plan_clean.outdated_plugins, ())
+
+        # 4) Startup fallback: without post_update_notice.json (manual EXE overwrite),
+        #    outdated plugin DLL still triggers PostUpdateNotice(source="plugin_outdated")
+        rt_dst.write_bytes(b"old-runtime-v1.6.3")
+        shown_notices: list[upd.PostUpdateNotice] = []
+
+        class _DummyStatus:
+            def __init__(self) -> None:
+                self.cfg: dict = {}
+
+            def configure(self, **kw) -> None:
+                self.cfg.update(kw)
+
+        class _StubService:
+            def __init__(self, res: tuple[str, ...]) -> None:
+                self._res = res
+
+            def outdated_deployed_plugins(self) -> tuple[str, ...]:
+                return self._res
+
+        dummy = object.__new__(app_mod.BazaarSkinLiteApp)
+        dummy.winfo_exists = lambda: True  # type: ignore[method-assign]
+        dummy._startup_post_update_job = None
+        dummy.status_label = _DummyStatus()
+        dummy.service = _StubService((bsm.DEFAULT_RUNTIME.name,))  # type: ignore[assignment]
+        dummy._show_post_update_notice_dialog = lambda n: shown_notices.append(n)  # type: ignore[method-assign]
+
+        app_mod.BazaarSkinLiteApp._check_post_update_notice(dummy)
+        self.assertEqual(len(shown_notices), 1)
+        self.assertEqual(shown_notices[0].source, "plugin_outdated")
+        self.assertIn("核心插件", str(dummy.status_label.cfg.get("text") or ""))
+
+        # Once plugins are up-to-date, startup stays quiet
+        shown_notices.clear()
+        dummy.service = _StubService(())  # type: ignore[assignment]
+        app_mod.BazaarSkinLiteApp._check_post_update_notice(dummy)
+        self.assertEqual(len(shown_notices), 0)
+
+        # 5) Confirm dialog shows explicit plugin upgrade title/button/item when slots are clean
+        captured_confirm: dict = {}
+
+        def _fake_confirm(_parent, **kwargs):
+            captured_confirm.update(kwargs)
+            return False
+
+        class _ConfirmStubService:
+            pvp_player_only = False
+
+            def get_game_status(self) -> GameStatus:
+                return GameStatus(
+                    found=True,
+                    game_dir=fake_game_dir,
+                    build_id="999999",
+                    bepinex_ready=True,
+                    bepinex_version="5.4.23.5",
+                    deployed=True,
+                )
+
+            def plan_deploy_slots(self, _pairs) -> DeployPlan:
+                return DeployPlan(
+                    total_slots=1,
+                    incremental=True,
+                    to_install=(),
+                    to_skip=(("vanessa-default", "test_plugin_pack"),),
+                    outdated_plugins=(bsm.DEFAULT_RUNTIME.name,),
+                )
+
+            def slot_display_name(self, aid: str) -> str:
+                return aid
+
+        dummy_confirm = object.__new__(app_mod.BazaarSkinLiteApp)
+        dummy_confirm.service = _ConfirmStubService()  # type: ignore[assignment]
+        dummy_pack = PackInfo(
+            pack_id="test_plugin_pack",
+            name="TestPack",
+            version="1.0.0",
+            source_hero="Vanessa",
+            source_hero_display="Vanessa",
+            source_skin="Skin_VAN_01/A",
+            assigned_adapter_id="vanessa-default",
+            assigned_hero="Vanessa",
+            assigned_hero_display="Vanessa",
+            visual_slot_count=0,
+            has_spine=False,
+            audio_route_count=0,
+            thumbnail_path=None,
+            workspace_dir=ws.directory,
+        )
+        with patch.object(app_mod, "ask_scrollable_confirm", side_effect=_fake_confirm):
+            app_mod.BazaarSkinLiteApp._confirm_and_deploy(
+                dummy_confirm, [("vanessa-default", dummy_pack)]
+            )
+        self.assertEqual(captured_confirm.get("title"), "更新核心运行插件")
+        self.assertEqual(captured_confirm.get("confirm_text"), "更新插件")
+        self.assertIn("核心插件落后", str(captured_confirm.get("header") or ""))
+        self.assertTrue(
+            any("[插件升级]" in item for item in (captured_confirm.get("items") or []))
+        )
+
+        # 6) UI smoke test for PostUpdateNoticeDialog(source="plugin_outdated")
+        window = app_mod.BazaarSkinLiteApp()
+        try:
+            window.withdraw()
+            dlg = app_mod.PostUpdateNoticeDialog(
+                window,
+                upd.PostUpdateNotice(
+                    to_version=upd.APP_VERSION,
+                    from_version=None,
+                    source="plugin_outdated",
+                ),
+            )
+            window.update_idletasks()
+            self.assertIn("插件版本落后", str(dlg.title() or ""))
+            self.assertIn("一键安装", str(dlg.reminder_label.cget("text") or ""))
+            dlg._on_close()
         finally:
             window.destroy()
 

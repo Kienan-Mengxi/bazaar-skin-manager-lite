@@ -2402,6 +2402,11 @@ class BazaarSkinLiteApp(
         if plan.incremental and plan.to_skip:
             co_res = {aid.casefold() for aid in plan.co_resident_adapter_ids}
             summary_lines: list[str] = []
+            if plan.outdated_plugins:
+                plugin_list = "、".join(plan.outdated_plugins)
+                summary_lines.append(
+                    f"• [插件升级] 更新核心运行插件（{plugin_list}），同步最新语音与头像修复"
+                )
             for aid, _pid in plan.to_install:
                 p = pack_by_aid.get(aid.casefold())
                 pname = p.name if p is not None else _pid
@@ -2424,6 +2429,7 @@ class BazaarSkinLiteApp(
                 summary_lines = [
                     f"• 当前 {len(plan.to_skip)} 个已绑定槽位均已是最新安装状态，无需重复写入游戏包。"
                 ]
+            dialog_title = "增量安装皮肤"
             if plan.to_install:
                 header_line = (
                     f"确认关闭游戏并增量安装 {len(plan.to_install)} 个变更槽位"
@@ -2436,6 +2442,13 @@ class BazaarSkinLiteApp(
                     f"（保留其余 {len(plan.to_skip)} 个已安装槽位不变）？"
                 )
                 confirm_btn = "确认更新"
+            elif plan.outdated_plugins:
+                dialog_title = "更新核心运行插件"
+                header_line = (
+                    f"检测到游戏内核心插件落后于当前版本，确认关闭游戏并更新插件"
+                    f"（其余 {len(plan.to_skip)} 个已安装皮肤将直接保留）？"
+                )
+                confirm_btn = "更新插件"
             else:
                 header_line = (
                     f"全部 {len(plan.to_skip)} 个已绑定槽位均为最新状态，是否仅同步运行配置？"
@@ -2448,7 +2461,6 @@ class BazaarSkinLiteApp(
             notes.append(
                 f"增量模式：其余 {len(plan.to_skip)} 个已安装皮肤槽位不会重复安装。"
             )
-            dialog_title = "增量安装皮肤"
         else:
             summary_lines = [
                 f"• {self.service.slot_display_name(aid)}  ←  {p.name}"
@@ -2504,11 +2516,29 @@ class BazaarSkinLiteApp(
                         f"已卸载 {result.removed_count} 个已解绑槽位"
                         f"（其余 {len(result.skipped_packs)} 个已安装槽位未重复安装）："
                     )
+                elif result.updated_plugins:
+                    display_items = [
+                        f"• [已升级] {name}" for name in result.updated_plugins
+                    ]
+                    status_txt = (
+                        f"已更新核心运行插件（保留 {len(result.skipped_packs)} 个已安装皮肤）"
+                    )
+                    header_ok = (
+                        f"已成功更新游戏核心运行插件"
+                        f"（其余 {len(result.skipped_packs)} 个已安装皮肤无需重装）："
+                    )
                 else:
                     display_items = [f"• {item}" for item in result.skipped_packs]
                     status_txt = f"全部 {len(result.skipped_packs)} 个槽位均为最新状态"
                     header_ok = (
                         f"全部 {len(result.skipped_packs)} 个已安装皮肤槽位均无需重装（已同步运行配置）："
+                    )
+                if result.updated_plugins and (
+                    result.updated_packs or result.removed_count
+                ):
+                    warn_notes.insert(
+                        0,
+                        f"同时已升级核心运行插件：{'、'.join(result.updated_plugins)}。",
                     )
                 if result.removed_count and result.updated_packs:
                     warn_notes.insert(0, f"同时已恢复 {result.removed_count} 个已解绑的旧皮肤槽位为原版。")
@@ -2749,6 +2779,25 @@ class BazaarSkinLiteApp(
             get_logger().info("检查更新后提示跳过: %s", exc)
             return
         if notice is None:
+            service = self.__dict__.get("service")
+            outdated: tuple[str, ...] = ()
+            if service is not None and hasattr(service, "outdated_deployed_plugins"):
+                try:
+                    outdated = tuple(service.outdated_deployed_plugins())
+                except Exception as exc:
+                    get_logger().info("检查已部署插件版本跳过: %s", exc)
+            if not outdated:
+                return
+            notice = PostUpdateNotice(
+                to_version=APP_VERSION,
+                from_version=None,
+                source="plugin_outdated",
+            )
+            self.status_label.configure(
+                text="检测到游戏核心插件版本落后，请关闭游戏后点击「一键安装」更新",
+                text_color=TAG_WARN_TEXT,
+            )
+            self._show_post_update_notice_dialog(notice)
             return
         self.status_label.configure(
             text=f"已更新至 v{notice.to_version}，请重新点击「一键安装」",
