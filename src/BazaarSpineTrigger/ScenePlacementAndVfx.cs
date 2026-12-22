@@ -274,22 +274,28 @@ namespace BazaarSpineTrigger
 
                 float mainMenuScaleY = GetMainMenuOrigScaleY(skinRoot, skelType, prefix);
                 ApplyRuleToAnchor(anchor, mainMenuScaleY);
-                SuppressNativeVfxUnder(skeleton.transform);
+                SuppressNativeVfxUnder(placementNode);
             }
         }
 
         private static Type _particleRendererType;
         private static Type _particleSystemType;
         private static MethodInfo _particleStopMethod;
-        private static bool _particleTypesResolved;
+        private static Type _skeletonRendererType;
+        private static Type _skeletonGraphicType;
+        private static Type _skeletonPartsRendererType;
+        private static Type _vfxTriggerType;
+        private static Type _vfxEventHandlerType;
+        private static Type _boneFollowerType;
+        private static bool _vfxTypesResolved;
 
-        private static void EnsureParticleTypes()
+        private static void EnsureVfxTypes()
         {
-            if (_particleTypesResolved)
+            if (_vfxTypesResolved)
             {
                 return;
             }
-            _particleTypesResolved = true;
+            _vfxTypesResolved = true;
             _particleRendererType = AccessTools.TypeByName("UnityEngine.ParticleSystemRenderer");
             _particleSystemType = AccessTools.TypeByName("UnityEngine.ParticleSystem");
             if (_particleSystemType != null)
@@ -297,6 +303,93 @@ namespace BazaarSpineTrigger
                 _particleStopMethod = AccessTools.Method(
                     _particleSystemType, "Stop", new Type[] { typeof(bool) });
             }
+            _skeletonRendererType = AccessTools.TypeByName("Spine.Unity.SkeletonRenderer");
+            _skeletonGraphicType = AccessTools.TypeByName("Spine.Unity.SkeletonGraphic");
+            _skeletonPartsRendererType = AccessTools.TypeByName("Spine.Unity.SkeletonPartsRenderer");
+            _vfxTriggerType = AccessTools.TypeByName("SkeletonAnimationVfxTrigger");
+            _vfxEventHandlerType = AccessTools.TypeByName("SpineAnimationVFXEventHandler");
+            _boneFollowerType = AccessTools.TypeByName("Spine.Unity.BoneFollower");
+        }
+
+        private static bool IsPlacementRootName(string name)
+        {
+            if (string.IsNullOrEmpty(name))
+            {
+                return false;
+            }
+            return string.Equals(name, "MainMenu", StringComparison.Ordinal) ||
+                string.Equals(name, "PvpScreen", StringComparison.Ordinal) ||
+                string.Equals(name, "EndOfDayScreen", StringComparison.Ordinal) ||
+                string.Equals(name, "EndOfGameScreen", StringComparison.Ordinal) ||
+                string.Equals(name, "CollectionsScreen", StringComparison.Ordinal);
+        }
+
+        internal static Transform ResolvePlacementContainer(Transform node)
+        {
+            if (node == null)
+            {
+                return null;
+            }
+            Transform cur = node;
+            for (int depth = 0; depth < 4 && cur != null; depth++)
+            {
+                if (IsPlacementRootName(cur.gameObject.name))
+                {
+                    return cur;
+                }
+                if (cur.gameObject.name != null &&
+                    cur.gameObject.name.EndsWith("_SE_P", StringComparison.Ordinal))
+                {
+                    break;
+                }
+                cur = cur.parent;
+            }
+            return node;
+        }
+
+        private static void MarkProtectedSubtree(
+            GameObject go,
+            Transform stopAt,
+            HashSet<GameObject> protectedObjects,
+            HashSet<GameObject> protectedAncestors)
+        {
+            if (go == null)
+            {
+                return;
+            }
+            protectedObjects.Add(go);
+            Transform cur = go.transform;
+            while (cur != null)
+            {
+                protectedAncestors.Add(cur.gameObject);
+                if (cur == stopAt)
+                {
+                    break;
+                }
+                cur = cur.parent;
+            }
+        }
+
+        private static bool HasComponentNamed(GameObject go, string typeName)
+        {
+            if (go == null || string.IsNullOrEmpty(typeName))
+            {
+                return false;
+            }
+            Component[] comps = go.GetComponents<Component>();
+            if (comps == null)
+            {
+                return false;
+            }
+            for (int i = 0; i < comps.Length; i++)
+            {
+                Component c = comps[i];
+                if (c != null && string.Equals(c.GetType().Name, typeName, StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
 
         internal static void SuppressNativeVfxUnder(Transform root)
@@ -305,20 +398,85 @@ namespace BazaarSpineTrigger
             {
                 return;
             }
-            EnsureParticleTypes();
+            EnsureVfxTypes();
             try
             {
+                // 1. Protect the custom Spine skeleton's own renderer(s) and standing overlays.
+                HashSet<GameObject> protectedObjects = new HashSet<GameObject>();
+                HashSet<GameObject> protectedAncestors = new HashSet<GameObject>();
+                Type[] protectedTypes = new Type[]
+                {
+                    SpineAnimationHelper.SkeletonAnimationType,
+                    _skeletonRendererType,
+                    _skeletonGraphicType,
+                    _skeletonPartsRendererType
+                };
+                for (int i = 0; i < protectedTypes.Length; i++)
+                {
+                    Type pt = protectedTypes[i];
+                    if (pt == null)
+                    {
+                        continue;
+                    }
+                    Component[] found = root.GetComponentsInChildren(pt, true);
+                    if (found == null)
+                    {
+                        continue;
+                    }
+                    for (int j = 0; j < found.Length; j++)
+                    {
+                        if (found[j] != null)
+                        {
+                            MarkProtectedSubtree(
+                                found[j].gameObject,
+                                root,
+                                protectedObjects,
+                                protectedAncestors);
+                        }
+                    }
+                }
+
+                Renderer[] allRenderers = root.GetComponentsInChildren<Renderer>(true);
+                if (allRenderers != null)
+                {
+                    for (int i = 0; i < allRenderers.Length; i++)
+                    {
+                        Renderer r = allRenderers[i];
+                        if (r == null)
+                        {
+                            continue;
+                        }
+                        if (string.Equals(r.gameObject.name, "LivePortraitDisplay", StringComparison.Ordinal) ||
+                            HasComponentNamed(r.gameObject, "WorldStandingOverlayMarker"))
+                        {
+                            MarkProtectedSubtree(
+                                r.gameObject,
+                                root,
+                                protectedObjects,
+                                protectedAncestors);
+                        }
+                    }
+                }
+
+                // 2. Stop all ParticleSystems & disable ParticleSystemRenderers.
                 if (_particleRendererType != null)
                 {
                     Component[] renderers = root.GetComponentsInChildren(_particleRendererType, true);
                     if (renderers != null)
                     {
-                        foreach (Component c in renderers)
+                        for (int i = 0; i < renderers.Length; i++)
                         {
-                            Renderer r = c as Renderer;
-                            if (r != null && r.enabled)
+                            Renderer r = renderers[i] as Renderer;
+                            if (r != null && !protectedObjects.Contains(r.gameObject))
                             {
-                                r.enabled = false;
+                                if (r.enabled)
+                                {
+                                    r.enabled = false;
+                                }
+                                if (!protectedAncestors.Contains(r.gameObject) && r.gameObject.activeSelf)
+                                {
+                                    r.gameObject.SetActive(false);
+                                }
                             }
                         }
                     }
@@ -328,11 +486,83 @@ namespace BazaarSpineTrigger
                     Component[] systems = root.GetComponentsInChildren(_particleSystemType, true);
                     if (systems != null)
                     {
-                        foreach (Component ps in systems)
+                        for (int i = 0; i < systems.Length; i++)
                         {
+                            Component ps = systems[i];
                             if (ps != null)
                             {
                                 _particleStopMethod.Invoke(ps, new object[] { true });
+                                if (!protectedAncestors.Contains(ps.gameObject) && ps.gameObject.activeSelf)
+                                {
+                                    ps.gameObject.SetActive(false);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Disable non-particle native VFX Renderers (MeshRenderer/SpriteRenderer/TrailRenderer/etc.)
+                //    such as Founder skins' FX_SerpentSigils, FX_AetherCoils, FX_IonWake, FX_PrismSweep,
+                //    FX_FrostChord, FX_Fireflies, BeastEyes, FX_Heartstone, FX_NeonVisor, etc.
+                if (allRenderers != null)
+                {
+                    for (int i = 0; i < allRenderers.Length; i++)
+                    {
+                        Renderer r = allRenderers[i];
+                        if (r == null || protectedObjects.Contains(r.gameObject))
+                        {
+                            continue;
+                        }
+                        if (r.enabled)
+                        {
+                            r.enabled = false;
+                        }
+                        if (!protectedAncestors.Contains(r.gameObject) && r.gameObject.activeSelf)
+                        {
+                            r.gameObject.SetActive(false);
+                        }
+                    }
+                }
+
+                // 4. Disable Spine VFX event triggers so animations cannot re-activate native VFX later.
+                Type[] triggerTypes = new Type[] { _vfxTriggerType, _vfxEventHandlerType };
+                for (int i = 0; i < triggerTypes.Length; i++)
+                {
+                    Type tt = triggerTypes[i];
+                    if (tt == null)
+                    {
+                        continue;
+                    }
+                    Component[] triggers = root.GetComponentsInChildren(tt, true);
+                    if (triggers == null)
+                    {
+                        continue;
+                    }
+                    for (int j = 0; j < triggers.Length; j++)
+                    {
+                        Behaviour beh = triggers[j] as Behaviour;
+                        if (beh != null && beh.enabled)
+                        {
+                            beh.enabled = false;
+                        }
+                    }
+                }
+
+                // 5. Deactivate non-protected BoneFollower containers (Follow snake23 / Follow root / etc.).
+                if (_boneFollowerType != null)
+                {
+                    Component[] followers = root.GetComponentsInChildren(_boneFollowerType, true);
+                    if (followers != null)
+                    {
+                        for (int i = 0; i < followers.Length; i++)
+                        {
+                            Component bf = followers[i];
+                            if (bf != null &&
+                                !protectedObjects.Contains(bf.gameObject) &&
+                                !protectedAncestors.Contains(bf.gameObject) &&
+                                bf.gameObject.activeSelf)
+                            {
+                                bf.gameObject.SetActive(false);
                             }
                         }
                     }
@@ -503,7 +733,11 @@ namespace BazaarSpineTrigger
                 }
                 float mainMenuScaleY = GetMainMenuOrigScaleY(anchor.SkinRoot, skelType, anchor.Prefix);
                 ApplyRuleToAnchor(anchor, mainMenuScaleY);
-                SuppressNativeVfxUnder(anchor.transform);
+                Transform plcNode =
+                    (anchor.SkinRoot != null && !string.IsNullOrEmpty(anchor.PlacementName))
+                        ? anchor.SkinRoot.transform.Find(anchor.PlacementName)
+                        : null;
+                SuppressNativeVfxUnder(plcNode != null ? plcNode : anchor.transform);
             }
         }
     }
@@ -549,8 +783,57 @@ namespace BazaarSpineTrigger
                 if (ScenePlacementHelper.HasManagedCustomSkeleton(__0))
                 {
                     __1 = false;
-                    ScenePlacementHelper.SuppressNativeVfxUnder(__0.transform);
+                    ScenePlacementHelper.SuppressNativeVfxUnder(
+                        ScenePlacementHelper.ResolvePlacementContainer(__0.transform));
                 }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    [HarmonyPatch]
+    internal static class SkinEditSetPlacementVfxPatch
+    {
+        private static MethodBase TargetMethod()
+        {
+            Type skinEditType = AccessTools.TypeByName("SkinEdit.SkinEditComponent");
+            if (skinEditType == null)
+            {
+                return null;
+            }
+            return AccessTools.Method(skinEditType, "SetPlacement");
+        }
+
+        private static bool Prepare()
+        {
+            return TargetMethod() != null;
+        }
+
+        private static void Postfix(Component __instance, object[] __args)
+        {
+            if (__instance == null || !TriggerConfig.HasAnyFeatureEnabled())
+            {
+                return;
+            }
+            string placementName =
+                __args != null && __args.Length > 0 && __args[0] != null
+                    ? __args[0].ToString()
+                    : string.Empty;
+            if (string.IsNullOrEmpty(placementName) ||
+                string.Equals(placementName, "PvpScreen", StringComparison.Ordinal))
+            {
+                // PvpScreen waits for AnimateMaterialsIn so _isHero proves local ownership.
+                return;
+            }
+            try
+            {
+                // Synchronously apply scene placement & suppress native VFX (including
+                // MeshRenderer VFX on Founder skins) the instant SetPlacement activates
+                // EndOfDayScreen / EndOfGameScreen / MainMenu / CollectionsScreen,
+                // eliminating even a 1-frame VFX flash on settlement screens.
+                ScenePlacementHelper.ApplyToScreenRoot(__instance.gameObject, placementName, true);
             }
             catch
             {

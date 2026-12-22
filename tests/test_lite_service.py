@@ -4669,7 +4669,7 @@ class LiteSkinServiceTests(unittest.TestCase):
         from core.portrait_3d_generator import compute_live_portrait_rule
         from core import updater as upd
 
-        self.assertEqual(upd.APP_VERSION, "3.2.1")
+        self.assertEqual(upd.APP_VERSION, "3.2.2")
 
         # Build minimal valid Spine 4.2.43 skeleton with both "Idle" (8s) and "idle" (41s)
         anim_dir = self.tmp_path / "live_spine_42"
@@ -4961,11 +4961,11 @@ class LiteSkinServiceTests(unittest.TestCase):
         from core import updater as upd
         from core.lite_service import DeployPlan, GameStatus, PackInfo
 
-        # 0) Verify bundled Runtime DLL metadata matches v1.6.5 artifact on disk
+        # 0) Verify bundled Runtime DLL metadata matches v1.6.6 artifact on disk
         rt_meta = json.loads(
             (bsm.DEFAULT_RUNTIME_METADATA).read_text(encoding="utf-8-sig")
         )
-        self.assertEqual(rt_meta["version"], "1.6.5")
+        self.assertEqual(rt_meta["version"], "1.6.6")
         self.assertEqual(
             rt_meta["sha256"].lower(),
             bsm.sha256_file(bsm.DEFAULT_RUNTIME).lower(),
