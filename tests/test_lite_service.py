@@ -2254,12 +2254,16 @@ class LiteSkinServiceTests(unittest.TestCase):
         p2, _ = self.service.import_zip(z2)
         p3, _ = self.service.import_zip(z3)
 
+        self.service.add_custom_skin_slot("vanessa-skin_van_02a")
+        self.service.add_custom_skin_slot("mak-skin_mak_02a")
         self.service.assign_pack(p1.pack_id, "vanessa-default")
-        self.service.assign_pack(p2.pack_id, "mak-default")
+        self.service.assign_pack(p2.pack_id, "vanessa-skin_van_02a")
+        self.service.assign_pack(p3.pack_id, "mak-default")
         assigned = [p for p in self.service.list_packs() if p.enabled]
-        self.assertEqual(len(assigned), 2)
+        self.assertEqual(len(assigned), 3)
 
         # 1. undeploy_all restores game files (mocked) AND unassigns all left-side hero slots
+        #    while preserving user-added custom skin slots (both previously bound and empty)
         with (
             patch.object(ls_mod, "is_game_running", return_value=False),
             patch.object(ls_mod, "installation_diagnostics", return_value={"installed": True}),
@@ -2271,6 +2275,17 @@ class LiteSkinServiceTests(unittest.TestCase):
         packs_after = self.service.list_packs()
         self.assertEqual(len(packs_after), 3)
         self.assertTrue(all(not p.enabled and p.assigned_adapter_id is None for p in packs_after))
+        self.assertEqual(
+            self.service._settings.get("custom_skin_slots"),
+            ["vanessa-skin_van_02a", "mak-skin_mak_02a"],
+        )
+        # Reload from disk to confirm custom_skin_slots persisted cleanly with no bindings
+        self.service.load_settings()
+        van_slots = self.service.list_hero_skin_slots("vanessa-default")
+        mak_slots = self.service.list_hero_skin_slots("mak-default")
+        self.assertEqual([s.adapter_id for s in van_slots], ["vanessa-default", "vanessa-skin_van_02a"])
+        self.assertEqual([s.adapter_id for s in mak_slots], ["mak-default", "mak-skin_mak_02a"])
+        self.assertTrue(all(s.assigned_pack_id is None for s in van_slots + mak_slots))
 
         # 2. Batch delete removes multiple selected packs in one call
         deleted = self.service.delete_packs([p1.pack_id, p2.pack_id])
@@ -3490,13 +3505,6 @@ class LiteSkinServiceTests(unittest.TestCase):
         (fake_game_dir / "TheBazaar.exe").write_bytes(b"EXE")
         (fake_game_dir / "TheBazaar_Data" / "Managed" / "TheBazaarRuntime.dll").write_bytes(b"DLL")
         (fake_game_dir / "TheBazaar_Data" / "StreamingAssets" / "aa" / "catalog.hash").write_bytes(b"HASH")
-        for rel in bsm.BEPINEX_REQUIRED_PATHS:
-            p = fake_game_dir / Path(rel)
-            p.parent.mkdir(parents=True, exist_ok=True)
-            if p.name == "doorstop_config.ini":
-                p.write_text("enabled=true\ntarget_assembly=BepInEx\\core\\BepInEx.Preloader.dll\n", encoding="utf-8")
-            else:
-                p.write_bytes(b"BEP")
 
         fake_game = bsm.GameInstall(
             game_dir=fake_game_dir,
@@ -3520,12 +3528,13 @@ class LiteSkinServiceTests(unittest.TestCase):
                 self.service.enable_owned_skin_sync()
             self.assertIn("请先关闭游戏", str(ctx.exception))
 
-        # 3. Bootstrap with zero skins installed deploys ONLY runtime DLL + config + compat (no install-manifest!)
+        # 3. Real end-to-end bootstrap with ZERO skins installed and ZERO pre-existing BepInEx:
+        #    must deploy BepInEx + runtime DLL + config + compat (no install-manifest!)
         with patch.object(self.service, "resolve_game", return_value=fake_game), \
-             patch("core.lite_service.is_game_running", return_value=False), \
-             patch.object(bsm, "ensure_bepinex", return_value={"version": "5.4.23.5", "source": "existing", "installed_by_manager": False}):
+             patch("core.lite_service.is_game_running", return_value=False):
             res = self.service.enable_owned_skin_sync()
             self.assertFalse(res["already_ready"])
+            self.assertTrue(bsm.bepinex_status(fake_game_dir)["ready"])
             self.assertTrue(Path(res["plugin"]).is_file())
             self.assertTrue(Path(res["runtime_config"]).is_file())
             self.assertFalse((bsm.manager_root() / "install-manifest.json").exists())
@@ -3536,6 +3545,17 @@ class LiteSkinServiceTests(unittest.TestCase):
             # Game status must still show deployed=False (no custom skin installed)
             gs = self.service.get_game_status()
             self.assertFalse(gs.deployed)
+
+            # Repair path: if config had Enabled = false, enable_owned_skin_sync re-enables it
+            cfg_path = Path(res["runtime_config"])
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8").replace("Enabled = true", "Enabled = false"),
+                encoding="utf-8",
+            )
+            self.assertFalse(self.service.owned_skin_sync_status()["runtime_ready"])
+            res_repaired = self.service.enable_owned_skin_sync()
+            self.assertFalse(res_repaired["already_ready"])
+            self.assertTrue(self.service.owned_skin_sync_status()["runtime_ready"])
 
             # Second call is idempotent even if game is now running!
             with patch("core.lite_service.is_game_running", return_value=True):
@@ -3575,6 +3595,7 @@ class LiteSkinServiceTests(unittest.TestCase):
                     {"runtime_ready": False, "snapshot_mtime_ns": 0},
                 )
                 self.assertEqual(dlg.btn_sync_primary.cget("text"), "一键启用读取")
+                self.assertIn("无需先安装皮肤", dlg.sync_status_lbl.cget("text"))
 
                 dlg._apply_loaded_entries(
                     [sample_entry],
@@ -4648,7 +4669,7 @@ class LiteSkinServiceTests(unittest.TestCase):
         from core.portrait_3d_generator import compute_live_portrait_rule
         from core import updater as upd
 
-        self.assertEqual(upd.APP_VERSION, "3.1.1")
+        self.assertEqual(upd.APP_VERSION, "3.2.0")
 
         # Build minimal valid Spine 4.2.43 skeleton with both "Idle" (8s) and "idle" (41s)
         anim_dir = self.tmp_path / "live_spine_42"

@@ -1375,12 +1375,11 @@ class LiteSkinService:
         return deleted
 
     def unassign_all_packs(self) -> list[str]:
-        """Unassign all skins from left-side hero slots, returning their pack_ids."""
+        """Unassign all skins from left-side hero slots while preserving added custom skin slots."""
         enabled_map = self._settings.get("enabled_packs") or {}
         removed_ids = [str(pid) for pid in enabled_map.values() if pid]
-        if enabled_map or self._settings.get("custom_skin_slots"):
+        if enabled_map:
             self._settings["enabled_packs"] = {}
-            self._settings["custom_skin_slots"] = []
             self.save_settings()
         return removed_ids
 

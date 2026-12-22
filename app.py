@@ -2572,10 +2572,10 @@ class BazaarSkinLiteApp(
         if deployed:
             prompt = (
                 "确认关闭游戏并恢复原版文件？\n\n"
-                "同时会将左侧已绑定的皮肤全部脱下移回右侧皮肤库（本地皮肤包会保留）。"
+                "同时会将左侧已绑定的皮肤全部脱下移回右侧皮肤库（本地皮肤包与已添加的皮肤槽会保留）。"
             )
         else:
-            prompt = "当前尚未写入游戏文件，是否将左侧已绑定的皮肤全部脱下移回右侧皮肤库？"
+            prompt = "当前尚未写入游戏文件，是否将左侧已绑定的皮肤全部脱下移回右侧皮肤库？（已添加的皮肤槽会保留）"
         if not messagebox.askyesno("一键还原", prompt, parent=self):
             return
 

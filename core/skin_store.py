@@ -32,7 +32,7 @@ CHINA_MIRROR_PREFIXES: tuple[str, ...] = (
     "https://hk.gh-proxy.com/",
 )
 
-_USER_AGENT = "BazaarSkinManagerLite-Store/3.1.1"
+_USER_AGENT = "BazaarSkinManagerLite-Store/3.2.0"
 _PREFERRED_MIRROR_LOCK = threading.Lock()
 _PREFERRED_MIRROR: str | None = None
 

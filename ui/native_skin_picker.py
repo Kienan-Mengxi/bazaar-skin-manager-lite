@@ -442,7 +442,7 @@ class NativeSkinPickerDialog(ctk.CTkToplevel):
             self.btn_sync_refresh.pack(side="right")
         else:
             self.sync_status_lbl.configure(
-                text="点击右上角「一键启用读取」后，保持本软件运行时启动游戏本体即可自动读取已有皮肤列表",
+                text="点击右上角「一键启用读取」（无需先安装皮肤），随后保持本软件运行时启动游戏本体即可自动读取已有皮肤列表",
                 text_color=TAG_WARN_TEXT,
             )
             self.owned_only_chk.configure(state="disabled")

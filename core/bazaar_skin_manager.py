@@ -324,6 +324,9 @@ def configure_runtime_mods_root(game: "GameInstall") -> Path:
     root_value = str(mods_root().resolve())
     if config_path.is_file():
         text = config_path.read_text(encoding="utf-8-sig")
+        enabled_pattern = re.compile(r"(?im)^Enabled\s*=.*$")
+        if enabled_pattern.search(text):
+            text = enabled_pattern.sub("Enabled = true", text, count=1)
         pattern = re.compile(r"(?m)^ModsRoot\s*=.*$")
         if pattern.search(text):
             text = pattern.sub(
@@ -413,7 +416,7 @@ def bootstrap_owned_skin_sync(
     if not runtime.is_file():
         raise FileNotFoundError(f"Runtime plugin not found: {runtime}")
 
-    bepinex = ensure_bepinex(game)
+    bepinex = ensure_bepinex(game.game_dir)
     mods_root().mkdir(parents=True, exist_ok=True)
     manager_root().mkdir(parents=True, exist_ok=True)
     repair_inherited_acl(mods_root())
